@@ -1,0 +1,47 @@
+// MOKSHA — model architecture mapper (Qwen2/3-MoE, Mixtral, OLMoE, DeepSeek, Mellum).
+#ifndef MOKSHA_GGUF_ARCH_REGISTRY_H
+#define MOKSHA_GGUF_ARCH_REGISTRY_H
+
+#include "core/types.h"
+#include "gguf/gguf_reader.h"
+
+namespace moksha {
+
+// Hard ceiling on simultaneously routed experts: the forward pass keeps the
+// selection ids and weights in fixed-size stack arrays. Files asking for more
+// are refused at load instead of being silently clamped.
+inline constexpr u32 kMaxRoute = 16;
+
+struct ModelConfig {
+    char arch[32] = {0};
+    u32 n_layer = 0;
+    u32 n_embd = 0;
+    u32 n_head = 0;
+    u32 n_head_kv = 0;
+    u32 n_head_dim = 0;
+    u32 n_ff = 0;
+    u32 n_expert = 0;
+    u32 n_expert_used = 0;
+    u32 n_expert_shared = 0;
+    u32 n_ctx_train = 0;
+    u32 n_vocab = 0;
+    f32 rope_theta = 10000.0f;
+    f32 rms_eps = 1e-5f;
+    // llama.cpp reads `<arch>.expert_weights_norm` with a false default and only
+    // Qwen3-MoE style files set it; defaulting to true rescaled the routing of
+    // every file that omits the key (both Qwen2.5-MoE and Tiny-Moe do).
+    bool norm_topk_prob = false;
+    bool experts_packed = true;
+    bool has_output_weight = true;
+    bool has_attention_bias = false;
+};
+
+bool arch_supported(const char* arch);
+// If the architecture is a known family that this build cannot execute, returns
+// the missing subsystem description; nullptr when executable or unknown.
+const char* arch_requirement(const char* arch);
+bool arch_resolve(const GgufFile& g, ModelConfig* cfg, char* err, u64 err_len);
+
+}  // namespace moksha
+
+#endif  // MOKSHA_GGUF_ARCH_REGISTRY_H
