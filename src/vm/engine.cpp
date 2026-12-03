@@ -1,0 +1,751 @@
+// MOKSHA — engine implementation: tensor binding + decoder forward pass.
+#include "vm/engine.h"
+
+#include <algorithm>
+#include <cmath>
+#include <cstdio>
+#include <cstring>
+
+#include "core/telemetry.h"
+#include "pal/pal.h"
+
+namespace moksha {
+namespace {
+
+u64 align64(u64 v) { return (v + 63) / 64 * 64; }
+
+struct GemvJob {
+    TensorType t = TensorType::Unknown;
+    const u8* w = nullptr;
+    const f32* x = nullptr;
+    f32* y = nullptr;
+    u32 rows = 0;
+    u32 cols = 0;
+    u32 chunk = 1;
+    u64 row_bytes = 0;
+};
+
+void gemv_task(void* raw, u32 idx, u32) {
+    GemvJob* j = static_cast<GemvJob*>(raw);
+    const u32 r0 = idx * j->chunk;
+    if (r0 >= j->rows) return;
+    const u32 nr = std::min(j->chunk, j->rows - r0);
+    kern::matvec(j->t, j->w + static_cast<u64>(r0) * j->row_bytes, j->x, j->y + r0, nr,
+                 j->cols);
+}
+
+struct AttnCtx {
+    const f32* q = nullptr;
+    const f32* k = nullptr;   // layer base (pos 0)
+    const f32* v = nullptr;
+    f32* out = nullptr;
+    f32* scores = nullptr;    // n_workers * n_ctx
+    u32 n_head = 0;
+    u32 n_head_kv = 0;
+    u32 hd = 0;
+    u32 stride = 0;
+    u32 n_ctx = 0;
+    u32 pos = 0;
+    f32 scale = 1.0f;
+};
+
+void attn_task(void* raw, u32 h, u32 worker) {
+    AttnCtx* c = static_cast<AttnCtx*>(raw);
+    const u32 rep = c->n_head / c->n_head_kv;
+    const u32 kvh = h / (rep ? rep : 1);
+    const f32* qh = c->q + static_cast<u64>(h) * c->hd;
+    f32* sc = c->scores + static_cast<u64>(worker) * c->n_ctx;
+    const u32 n = c->pos + 1;
+    for (u32 t = 0; t < n; ++t) {
+        const f32* kh = c->k + static_cast<u64>(t) * c->stride + static_cast<u64>(kvh) * c->hd;
+        sc[t] = kern::dot_f32(qh, kh, c->hd) * c->scale;
+    }
+    kern::softmax_inplace(sc, n);
+    f32* oh = c->out + static_cast<u64>(h) * c->hd;
+    for (u32 i = 0; i < c->hd; ++i) oh[i] = 0.0f;
+    for (u32 t = 0; t < n; ++t) {
+        const f32 w = sc[t];
+        const f32* vh = c->v + static_cast<u64>(t) * c->stride + static_cast<u64>(kvh) * c->hd;
+        for (u32 i = 0; i < c->hd; ++i) oh[i] += w * vh[i];
+    }
+}
+
+}  // namespace
+
+bool Engine::load(const char* path, const EngineOpts& opts, char* err, u64 err_len) {
+    unload();
+    if (err && err_len) err[0] = 0;
+    // Keep a more specific message produced by a subsystem (e.g. the arch
+    // requirement diagnostics) instead of overwriting it with a generic one.
+    auto fail = [&](const char* msg) {
+        if (err && err_len && err[0] == 0) std::snprintf(err, err_len, "engine: %s", msg);
+        unload();
+        return false;
+    };
+    opts_ = opts;
+
+    if (!meta_arena_.init(256ull << 20)) return fail("cannot reserve metadata arena");
+    if (!gguf_.open(path, meta_arena_, err, err_len)) {
+        unload();
+        return false;
+    }
+    if (!arch_resolve(gguf_, &cfg_, err, err_len)) return fail("architecture resolution failed");
+    if (const GgufTensor* bad = gguf_.first_unsupported()) {
+        if (err && err_len) {
+            std::snprintf(err, err_len,
+                          "engine: tensor '%.*s' uses %s quantisation which this build cannot "
+                          "execute (%llu such tensor(s); try --inspect to see the layout)",
+                          static_cast<int>(bad->name.len), bad->name.data, type_name(bad->type),
+                          static_cast<unsigned long long>(gguf_.n_unsupported()));
+        }
+        unload();
+        return false;
+    }
+    if (!tok_.init(gguf_, meta_arena_, err, err_len)) return fail("tokenizer init failed");
+    const bool dense = cfg_.n_expert == 0;
+    if (!dense && !experts_.build(gguf_, cfg_, meta_arena_, err, err_len)) {
+        return fail("expert index failed");
+    }
+    if (!dense && !logical_.init(cfg_, meta_arena_, err, err_len)) {
+        return fail("logical cache failed");
+    }
+
+    q_dim_ = cfg_.n_head * cfg_.n_head_dim;
+    kv_dim_ = cfg_.n_head_kv * cfg_.n_head_dim;
+    if (q_dim_ == 0 || kv_dim_ == 0) return fail("invalid attention dimensions");
+    if (cfg_.n_head % cfg_.n_head_kv != 0) return fail("head_count is not a multiple of head_count_kv");
+    n_max_ff_ = dense ? cfg_.n_ff : experts_.n_ff();
+    if (n_max_ff_ == 0) return fail(dense ? "invalid feed-forward width" : "invalid expert feed-forward width");
+
+    const u32 nt = std::max<u32>(1, std::min<u32>(opts.n_threads, 64));
+    pool_.init(nt);
+    // Build the kernel table (topology probe, ISA dispatch) now rather than on
+    // the first matvec, so the decode path performs no one-time allocation.
+    (void)kern::table();
+
+    // Slot geometry (mirrors PhysicalStore's layout).
+    u64 max_part = 0;
+    for (u32 l = 0; l < experts_.n_layer(); ++l) {
+        for (u32 p = 0; p < kExpertParts; ++p) {
+            const GgufTensor* t = experts_.tensor(l, p);
+            if (t && t->expert_stride > max_part) max_part = t->expert_stride;
+        }
+    }
+    const u64 slot_bytes = align64(max_part) * kExpertParts;
+
+    u32 slots = opts.slots;
+    if (opts.paged && !opts.zero_copy) {
+        if (slots == 0) {
+            const u64 budget = pal::mem_available_bytes() / 10;
+            const u64 s = slot_bytes ? budget / slot_bytes : 0;
+            slots = static_cast<u32>(std::min<u64>(s > 4096 ? 4096 : (s < 4 ? 4 : s), 4096));
+        }
+    }
+    if (slots == 0) slots = 4;
+
+    // Weight-tied looping geometry. The looped span keeps one KV row per
+    // (layer, pass); everything outside the span runs once.
+    u32 loops = opts.loops ? opts.loops : 1;
+    if (loops > kMaxLoops) {
+        if (err && err_len) {
+            std::snprintf(err, err_len, "engine: loop count %u exceeds the supported maximum %u",
+                          loops, kMaxLoops);
+        }
+        unload();
+        return false;
+    }
+    const u32 lb = opts.loop_begin;
+    const u32 le = opts.loop_end ? opts.loop_end : cfg_.n_layer;
+    if (lb >= le || le > cfg_.n_layer) {
+        if (err && err_len) {
+            std::snprintf(err, err_len,
+                          "engine: loop span [%u, %u) is empty or outside the %u-layer model", lb,
+                          le, cfg_.n_layer);
+        }
+        unload();
+        return false;
+    }
+    loops_ = loops;
+    loop_begin_ = lb;
+    loop_end_ = le;
+    kv_slots_ = cfg_.n_layer + (loops - 1) * (le - lb);
+
+    // Context budget: KV is FP32 today, so fit it to a third of free memory.
+    u32 n_ctx = opts.n_ctx ? opts.n_ctx : std::min<u32>(cfg_.n_ctx_train, 4096);
+    n_ctx = std::min<u32>(n_ctx, cfg_.n_ctx_train ? cfg_.n_ctx_train : 4096);
+    const u64 kv_per_pos = 2ull * kv_slots_ * kv_dim_ * sizeof(f32);
+    const u64 kv_budget = pal::mem_available_bytes() / 3;
+    if (kv_per_pos && kv_per_pos * n_ctx > kv_budget) {
+        n_ctx = static_cast<u32>(std::max<u64>(64, kv_budget / kv_per_pos));
+    }
+    if (n_ctx > 131072) n_ctx = 131072;
+    if (n_ctx < 16) return fail("context too small for available RAM");
+    n_ctx_ = n_ctx;
+
+    u64 need = 0;
+    need += 2ull * kv_slots_ * n_ctx_ * kv_dim_ * sizeof(f32);
+    need += align64((u64)slots * slot_bytes) + (u64)slots * 128ull;
+    need += align64((u64)cfg_.n_vocab * sizeof(f32));
+    need += align64((u64)n_ctx * sizeof(f32) * nt);
+    need += 32ull << 20;  // activations, route tables, norms, alignment slack
+    if (!arena_.init(need)) return fail("cannot reserve engine arena");
+
+    layers_ = arena_.alloc_array<Layer>(cfg_.n_layer);
+    if (!layers_) return fail("out of arena for layers");
+    for (u32 i = 0; i < cfg_.n_layer; ++i) layers_[i] = Layer{};
+
+    if (!kv_.init(arena_, kv_slots_, n_ctx_, cfg_.n_head_kv, cfg_.n_head_dim, err, err_len)) {
+        return fail("kv cache init failed");
+    }
+
+    if (!dense) {
+        StoreConfig sc;
+        sc.paged = opts.paged;
+        sc.zero_copy = opts.zero_copy;
+        sc.n_slots = slots;
+        sc.evict = opts.evict;
+        if (!store_.init(gguf_, experts_, arena_, sc, err, err_len)) {
+            return fail("expert store init failed");
+        }
+    }
+
+    if (!resolve_tensors(err, err_len)) return fail("tensor binding failed");
+
+    // Activations.
+    x_ = arena_.alloc_array<f32>(cfg_.n_embd);
+    xb_ = arena_.alloc_array<f32>(cfg_.n_embd);
+    proj_ = arena_.alloc_array<f32>(cfg_.n_embd);
+    moe_out_ = arena_.alloc_array<f32>(cfg_.n_embd);
+    down_ = arena_.alloc_array<f32>(cfg_.n_embd);
+    q_ = arena_.alloc_array<f32>(q_dim_);
+    k_ = arena_.alloc_array<f32>(kv_dim_);
+    v_ = arena_.alloc_array<f32>(kv_dim_);
+    attn_ = arena_.alloc_array<f32>(q_dim_);
+    gu_ = arena_.alloc_array<f32>(n_max_ff_);
+    uu_ = arena_.alloc_array<f32>(n_max_ff_);
+    act_ = arena_.alloc_array<f32>(n_max_ff_);
+    // Dense models have no experts; allocate one slot so the pointers stay valid
+    // (arena allocations of size 0 return null).
+    router_ = arena_.alloc_array<f32>(std::max<u32>(1, cfg_.n_expert));
+    used_ = arena_.alloc_array<u8>(std::max<u32>(1, cfg_.n_expert));
+    logits_ = arena_.alloc_array<f32>(cfg_.n_vocab);
+    scores_ = arena_.alloc_array<f32>(static_cast<u64>(n_ctx_) * nt);
+    pred_ = arena_.alloc_array<u32>(kMaxRoute);
+    route_lists_ = arena_.alloc_array<u32*>(cfg_.n_layer);
+    route_counts_ = arena_.alloc_array<u32>(cfg_.n_layer);
+    if (!x_ || !xb_ || !proj_ || !moe_out_ || !down_ || !q_ || !k_ || !v_ || !attn_ || !gu_ ||
+        !uu_ || !act_ || !router_ || !used_ || !logits_ || !scores_ || !pred_ || !route_lists_ ||
+        !route_counts_) {
+        return fail("out of arena for activations");
+    }
+    std::memset(route_counts_, 0, static_cast<u64>(cfg_.n_layer) * sizeof(u32));
+    for (u32 l = 0; l < cfg_.n_layer; ++l) {
+        route_lists_[l] = arena_.alloc_array<u32>(kMaxRoute);
+        if (!route_lists_[l]) return fail("out of arena for route tables");
+    }
+    std::memset(logits_, 0, static_cast<u64>(cfg_.n_vocab) * sizeof(f32));
+
+    stats_.arena_bytes = arena_.used();
+    stats_.kv_bytes = kv_.bytes();
+    stats_.slot_bytes = slot_bytes;
+    stats_.slots = opts.paged && !opts.zero_copy ? slots : 0;
+    stats_.load_s = 0;
+    stats_.tokens = 0;
+    pos_ = 0;
+    pred_n_ = 0;
+
+    if (opts_.telemetry) telemetry().open(opts_.telemetry);
+    ready_ = true;
+    return true;
+}
+
+void Engine::unload() {
+    ready_ = false;
+    pool_.shutdown();
+    store_.reset();
+    logical_ = LogicalCache{};
+    experts_ = ExpertIndex{};
+    tok_ = Tokenizer{};
+    gguf_.close();
+    arena_.release();
+    meta_arena_.release();
+    layers_ = nullptr;
+    tok_embd_ = Mat{};
+    out_w_ = Mat{};
+    out_norm_ = nullptr;
+    x_ = xb_ = proj_ = moe_out_ = down_ = q_ = k_ = v_ = attn_ = nullptr;
+    gu_ = uu_ = act_ = router_ = nullptr;
+    used_ = nullptr;
+    logits_ = scores_ = nullptr;
+    pred_ = nullptr;
+    route_lists_ = nullptr;
+    route_counts_ = nullptr;
+    q_dim_ = kv_dim_ = n_ctx_ = pos_ = 0;
+    loops_ = 1;
+    loop_begin_ = loop_end_ = kv_slots_ = 0;
+    n_max_ff_ = 0;
+    cfg_ = ModelConfig{};
+    stats_ = EngineStats{};
+    out_tied_ = false;
+}
+
+void Engine::vector_from_tensor(const GgufTensor* t, f32*& dst, u32 expect) {
+    dst = nullptr;
+    if (!t || !expect) return;
+    dst = arena_.alloc_array<f32>(expect);
+    if (!dst) return;
+    const u32 n = static_cast<u32>(std::min<u64>(expect, t->n_elements));
+    kern::dequant_row(t->type, t->data, dst, n);
+    for (u32 i = n; i < expect; ++i) dst[i] = 0.0f;
+}
+
+bool Engine::resolve_tensors(char* err, u64 err_len) {
+    auto fail = [&](const char* msg) {
+        if (err && err_len) std::snprintf(err, err_len, "engine: %s", msg);
+        return false;
+    };
+
+    const GgufTensor* te = gguf_.tensor("token_embd.weight");
+    if (!te || te->ne[0] != cfg_.n_embd) return fail("missing token_embd.weight");
+    tok_embd_ = Mat{te->data, te->type, static_cast<u32>(te->ne[1]), static_cast<u32>(te->ne[0])};
+
+    const GgufTensor* ow = gguf_.tensor("output.weight");
+    if (ow) {
+        if (ow->ne[0] != cfg_.n_embd || ow->ne[1] != cfg_.n_vocab) {
+            return fail("output.weight shape mismatch");
+        }
+        out_w_ = Mat{ow->data, ow->type, static_cast<u32>(ow->ne[1]), static_cast<u32>(ow->ne[0])};
+        out_tied_ = false;
+    } else {
+        out_w_ = tok_embd_;
+        out_tied_ = true;
+    }
+
+    const GgufTensor* on = gguf_.tensor("output_norm.weight");
+    if (!on) return fail("missing output_norm.weight");
+    vector_from_tensor(on, out_norm_, cfg_.n_embd);
+    if (!out_norm_) return fail("out of arena for output_norm");
+
+    auto bind = [&](const GgufTensor* t, Mat& m, u32 cols, u32 rows, const char* what) -> bool {
+        if (!t) {
+            if (err && err_len) std::snprintf(err, err_len, "engine: missing %s", what);
+            return false;
+        }
+        const u64 got_rows = t->n_dims >= 2 ? t->ne[1] : 1;  // 1-D vectors are 1-row
+        if (t->n_dims < 1 || t->ne[0] != cols || got_rows != rows) {
+            if (err && err_len) {
+                std::snprintf(err, err_len, "engine: %s shape mismatch (got %llux%llu)", what,
+                              static_cast<unsigned long long>(t->ne[0]),
+                              static_cast<unsigned long long>(t->ne[1]));
+            }
+            return false;
+        }
+        m.p = t->data;
+        m.t = t->type;
+        m.cols = cols;
+        m.rows = rows;
+        return true;
+    };
+
+    for (u32 l = 0; l < cfg_.n_layer; ++l) {
+        Layer& L = layers_[l];
+        char name[160];
+
+        std::snprintf(name, sizeof(name), "blk.%u.attn_norm.weight", l);
+        vector_from_tensor(gguf_.tensor(name), L.attn_norm, cfg_.n_embd);
+        std::snprintf(name, sizeof(name), "blk.%u.ffn_norm.weight", l);
+        vector_from_tensor(gguf_.tensor(name), L.ffn_norm, cfg_.n_embd);
+        if (!L.attn_norm || !L.ffn_norm) return fail("missing layer norms");
+
+        std::snprintf(name, sizeof(name), "blk.%u.attn_q.weight", l);
+        if (!bind(gguf_.tensor(name), L.wq, cfg_.n_embd, q_dim_, "attn_q")) return false;
+        std::snprintf(name, sizeof(name), "blk.%u.attn_k.weight", l);
+        if (!bind(gguf_.tensor(name), L.wk, cfg_.n_embd, kv_dim_, "attn_k")) return false;
+        std::snprintf(name, sizeof(name), "blk.%u.attn_v.weight", l);
+        if (!bind(gguf_.tensor(name), L.wv, cfg_.n_embd, kv_dim_, "attn_v")) return false;
+        std::snprintf(name, sizeof(name), "blk.%u.attn_output.weight", l);
+        if (!bind(gguf_.tensor(name), L.wo, q_dim_, cfg_.n_embd, "attn_output")) return false;
+
+        if (cfg_.n_expert) {
+            std::snprintf(name, sizeof(name), "blk.%u.ffn_gate_inp.weight", l);
+            const GgufTensor* gi = gguf_.tensor(name);
+            if (!gi) return fail("missing ffn_gate_inp.weight (metadata says MoE)");
+            if (!bind(gi, L.gate_inp, cfg_.n_embd, cfg_.n_expert, "ffn_gate_inp")) return false;
+        } else {
+            std::snprintf(name, sizeof(name), "blk.%u.ffn_gate.weight", l);
+            const GgufTensor* fg = gguf_.tensor(name);
+            std::snprintf(name, sizeof(name), "blk.%u.ffn_up.weight", l);
+            const GgufTensor* fu = gguf_.tensor(name);
+            std::snprintf(name, sizeof(name), "blk.%u.ffn_down.weight", l);
+            const GgufTensor* fd = gguf_.tensor(name);
+            if (!fg || !fu || !fd) return fail("missing dense FFN tensors (ffn_gate/up/down)");
+            const u32 ff = static_cast<u32>(fg->ne[1]);
+            if (!bind(fg, L.ffn_gate, cfg_.n_embd, ff, "ffn_gate") ||
+                !bind(fu, L.ffn_up, cfg_.n_embd, ff, "ffn_up") ||
+                !bind(fd, L.ffn_down, ff, cfg_.n_embd, "ffn_down")) {
+                return false;
+            }
+            L.has_dense_ffn = true;
+            if (ff > n_max_ff_) n_max_ff_ = ff;
+        }
+
+        // Optional per-head QK norms (Qwen3 family).
+        std::snprintf(name, sizeof(name), "blk.%u.attn_q_norm.weight", l);
+        vector_from_tensor(gguf_.tensor(name), L.q_norm, cfg_.n_head_dim);
+        std::snprintf(name, sizeof(name), "blk.%u.attn_k_norm.weight", l);
+        vector_from_tensor(gguf_.tensor(name), L.k_norm, cfg_.n_head_dim);
+
+        // Optional attention biases (Qwen2 family).
+        std::snprintf(name, sizeof(name), "blk.%u.attn_q.bias", l);
+        vector_from_tensor(gguf_.tensor(name), L.bq, q_dim_);
+        std::snprintf(name, sizeof(name), "blk.%u.attn_k.bias", l);
+        vector_from_tensor(gguf_.tensor(name), L.bk, kv_dim_);
+        std::snprintf(name, sizeof(name), "blk.%u.attn_v.bias", l);
+        vector_from_tensor(gguf_.tensor(name), L.bv, kv_dim_);
+
+        // Optional shared expert.
+        std::snprintf(name, sizeof(name), "blk.%u.ffn_gate_shexp.weight", l);
+        const GgufTensor* sg = gguf_.tensor(name);
+        if (sg) {
+            std::snprintf(name, sizeof(name), "blk.%u.ffn_up_shexp.weight", l);
+            const GgufTensor* su = gguf_.tensor(name);
+            std::snprintf(name, sizeof(name), "blk.%u.ffn_down_shexp.weight", l);
+            const GgufTensor* sd = gguf_.tensor(name);
+            const u32 ff = static_cast<u32>(sg->ne[1]);
+            if (!su || !sd || !bind(sg, L.shexp_gate, cfg_.n_embd, ff, "ffn_gate_shexp") ||
+                !bind(su, L.shexp_up, cfg_.n_embd, ff, "ffn_up_shexp") ||
+                !bind(sd, L.shexp_down, ff, cfg_.n_embd, "ffn_down_shexp")) {
+                return fail("shared expert shape mismatch");
+            }
+            std::snprintf(name, sizeof(name), "blk.%u.ffn_gate_inp_shexp.weight", l);
+            const GgufTensor* sr = gguf_.tensor(name);
+            if (sr) {
+                if (!bind(sr, L.shexp_router, cfg_.n_embd, 1, "ffn_gate_inp_shexp")) return false;
+            }
+            L.has_shexp = true;
+            if (ff > n_max_ff_) n_max_ff_ = ff;
+        }
+    }
+    return true;
+}
+
+void Engine::gemv(TensorType t, const void* w, const f32* x, f32* y, u32 rows, u32 cols) {
+    if (rows == 0 || cols == 0) return;
+    const u64 row_bytes = type_row_bytes(t, cols);
+    const u64 work = static_cast<u64>(rows) * cols;
+    if (pool_.size() <= 1 || work < 1ull << 17 || row_bytes == 0) {
+        kern::matvec(t, w, x, y, rows, cols);
+        return;
+    }
+    GemvJob job;
+    job.t = t;
+    job.w = static_cast<const u8*>(w);
+    job.x = x;
+    job.y = y;
+    job.rows = rows;
+    job.cols = cols;
+    job.row_bytes = row_bytes;
+    const u32 want = pool_.size() * 4;
+    job.chunk = std::max<u32>(1, (rows + want - 1) / want);
+    const u32 tasks = (rows + job.chunk - 1) / job.chunk;
+    pool_.run(gemv_task, &job, tasks);
+}
+
+void Engine::attention(u32 kv_slot, u32 pos) {
+    AttnCtx c;
+    c.q = q_;
+    c.k = kv_.k(kv_slot, 0);
+    c.v = kv_.v(kv_slot, 0);
+    c.out = attn_;
+    c.scores = scores_;
+    c.n_head = cfg_.n_head;
+    c.n_head_kv = cfg_.n_head_kv;
+    c.hd = cfg_.n_head_dim;
+    c.stride = kv_dim_;
+    c.n_ctx = n_ctx_;
+    c.pos = pos;
+    c.scale = 1.0f / std::sqrt(static_cast<f32>(cfg_.n_head_dim));
+    pool_.run(attn_task, &c, cfg_.n_head);
+}
+
+bool Engine::moe(u32 layer, const f32* xin) {
+    Layer& L = layers_[layer];
+
+    // Dense decoder (llama/mistral-style): one SwiGLU FFN, no routing.
+    if (!cfg_.n_expert) {
+        const u32 ff = L.ffn_gate.rows;
+        gemv(L.ffn_gate.t, L.ffn_gate.p, xin, gu_, ff, cfg_.n_embd);
+        gemv(L.ffn_up.t, L.ffn_up.p, xin, uu_, ff, cfg_.n_embd);
+        kern::swiglu(act_, gu_, uu_, ff);
+        gemv(L.ffn_down.t, L.ffn_down.p, act_, down_, cfg_.n_embd, ff);
+        kern::vec_add(x_, down_, cfg_.n_embd);
+        route_counts_[layer] = 0;
+        return true;
+    }
+
+    gemv(L.gate_inp.t, L.gate_inp.p, xin, router_, cfg_.n_expert, cfg_.n_embd);
+    for (u32 d = 0; d < cfg_.n_expert; ++d) {
+        if (!std::isfinite(router_[d])) router_[d] = 0.0f;
+    }
+    kern::softmax_inplace(router_, cfg_.n_expert);
+
+    u32 k = cfg_.n_expert_used ? cfg_.n_expert_used : 1;
+    if (k > cfg_.n_expert) k = cfg_.n_expert;
+    // arch_resolve() already refuses files above this limit; never clamp here.
+    if (k > kMaxRoute) return false;
+
+    std::memset(used_, 0, cfg_.n_expert);
+    u32 sel[kMaxRoute];
+    f32 w[kMaxRoute];
+    for (u32 i = 0; i < k; ++i) {
+        f32 best = -1.0f;
+        u32 best_id = cfg_.n_expert;
+        for (u32 e = 0; e < cfg_.n_expert; ++e) {
+            if (used_[e]) continue;
+            if (router_[e] > best) {
+                best = router_[e];
+                best_id = e;
+            }
+        }
+        if (best_id >= cfg_.n_expert) best_id = 0;  // never emit an invalid id
+        used_[best_id] = 1;
+        sel[i] = best_id;
+        w[i] = best;
+    }
+    if (cfg_.norm_topk_prob) {
+        f32 sum = 0.0f;
+        for (u32 i = 0; i < k; ++i) sum += w[i];
+        if (sum > 0.0f) {
+            for (u32 i = 0; i < k; ++i) w[i] /= sum;
+        }
+    }
+    LogicalCache::order_ascending(sel, w, k);
+
+    // Hint diagnostics (cache-only accounting, no effect on the result). The
+    // previous pass over this layer is still in route_lists_[layer].
+    const u32 prev_n = route_counts_[layer];
+    if (prev_n) {
+        for (u32 i = 0; i < k; ++i) {
+            for (u32 j = 0; j < prev_n; ++j) {
+                if (route_lists_[layer][j] == sel[i]) {
+                    ++stats_.reuse_hits;
+                    break;
+                }
+            }
+        }
+        stats_.reuse_slots += k;
+    }
+    if (pred_n_) {
+        const u32 pn = std::min(pred_n_, k);
+        for (u32 i = 0; i < k; ++i) {
+            for (u32 j = 0; j < pn; ++j) {
+                if (pred_[j] == sel[i]) {
+                    ++stats_.lookahead_hits;
+                    break;
+                }
+            }
+        }
+        stats_.lookahead_slots += k;
+    }
+
+    // Next-use hints for the slot eviction rule, before anything can evict: the
+    // experts this layer actually needs plus the ones the Fate predictor expected
+    // for it. Slots holding either are the last to be chosen as victims.
+    //
+    // Note what this can and cannot buy: the store only protects slots whose
+    // layer is the one running (physical_store.cpp pick_victim), and a slot that
+    // a later token could reuse at this layer is evicted long before the layer
+    // runs again. Feeding the previous pass's selection in as well was measured
+    // on both real checkpoints and changed no miss or eviction count, so it is
+    // not done here — see README "Measured on real checkpoints".
+    store_.hint(layer, sel, k);
+
+    // Fate lookahead prefetch computed at the previous layer. The eviction hint
+    // only takes the top `k` predictions: that is how many experts the layer can
+    // consume, so protecting more would protect slots that cannot be used before
+    // the next eviction anyway. Prefetch still warms the full predicted list.
+    if (pred_n_) {
+        store_.hint(layer, pred_, std::min(pred_n_, k));
+        store_.prefetch(layer, pred_, pred_n_, &pool_);
+        pred_n_ = 0;
+    }
+
+    std::memset(moe_out_, 0, static_cast<u64>(cfg_.n_embd) * sizeof(f32));
+    const TensorType tg = experts_.tensor(layer, 0)->type;
+    const TensorType tu = experts_.tensor(layer, 1)->type;
+    const TensorType td = experts_.tensor(layer, 2)->type;
+
+    for (u32 i = 0; i < k; ++i) {
+        const u32 e = sel[i];
+        const u8* wg = store_.acquire(layer, e, 0);
+        const u8* wu = store_.acquire(layer, e, 1);
+        const u8* wd = store_.acquire(layer, e, 2);
+        if (!wg || !wu || !wd) {
+            // A rejected part means the expert index is inconsistent. Abort the
+            // token instead of summing a partial set and returning plausible
+            // but wrong logits.
+            return false;
+        }
+        // Read exactly this layer's width: layers may differ, and using the
+        // model-wide maximum here would read past the expert slab.
+        const u32 ff = experts_.n_ff_layer(layer);
+        gemv(tg, wg, xin, gu_, ff, cfg_.n_embd);
+        gemv(tu, wu, xin, uu_, ff, cfg_.n_embd);
+        kern::swiglu(act_, gu_, uu_, ff);
+        gemv(td, wd, act_, down_, cfg_.n_embd, ff);
+        const f32 weight = w[i];
+        for (u32 d = 0; d < cfg_.n_embd; ++d) moe_out_[d] += weight * down_[d];
+    }
+
+    if (L.has_shexp) {
+        f32 sw = 1.0f;
+        if (L.shexp_router.ok()) {
+            f32 r = 0.0f;
+            gemv(L.shexp_router.t, L.shexp_router.p, xin, &r, 1, cfg_.n_embd);
+            sw = 1.0f / (1.0f + std::exp(-r));
+        }
+        const u32 ff = L.shexp_gate.rows;
+        gemv(L.shexp_gate.t, L.shexp_gate.p, xin, gu_, ff, cfg_.n_embd);
+        gemv(L.shexp_up.t, L.shexp_up.p, xin, uu_, ff, cfg_.n_embd);
+        kern::swiglu(act_, gu_, uu_, ff);
+        gemv(L.shexp_down.t, L.shexp_down.p, act_, down_, cfg_.n_embd, ff);
+        for (u32 d = 0; d < cfg_.n_embd; ++d) moe_out_[d] += sw * down_[d];
+    }
+
+    kern::vec_add(x_, moe_out_, cfg_.n_embd);
+
+    logical_.record(layer, sel, k);
+    route_counts_[layer] = k;
+    if (route_lists_[layer]) std::memcpy(route_lists_[layer], sel, k * sizeof(u32));
+    pred_n_ = logical_.predict(layer + 1, pred_, kMaxRoute);
+    return true;
+}
+
+bool Engine::forward(u32 token, u32 pos) {
+    if (token >= cfg_.n_vocab) return false;
+    if (pos >= n_ctx_) return false;
+    const u32 hd = cfg_.n_head_dim;
+
+    const u8* row =
+        static_cast<const u8*>(tok_embd_.p) + static_cast<u64>(token) * tok_embd_.row_bytes();
+    kern::dequant_row(tok_embd_.t, row, x_, cfg_.n_embd);
+
+    // One layer pass. `kv_slot` picks the KV row: a looped span keeps one row
+    // per (layer, pass), so a repeated layer attends to the keys that pass
+    // wrote instead of overwriting them at the same position.
+    auto run_layer = [&](u32 l, u32 kv_slot) -> bool {
+        Layer& L = layers_[l];
+        kern::rmsnorm(xb_, x_, L.attn_norm, cfg_.n_embd, cfg_.rms_eps);
+
+        gemv(L.wq.t, L.wq.p, xb_, q_, q_dim_, cfg_.n_embd);
+        gemv(L.wk.t, L.wk.p, xb_, k_, kv_dim_, cfg_.n_embd);
+        gemv(L.wv.t, L.wv.p, xb_, v_, kv_dim_, cfg_.n_embd);
+        if (L.bq) kern::vec_add(q_, L.bq, q_dim_);
+        if (L.bk) kern::vec_add(k_, L.bk, kv_dim_);
+        if (L.bv) kern::vec_add(v_, L.bv, kv_dim_);
+        if (L.q_norm) {
+            for (u32 h = 0; h < cfg_.n_head; ++h) {
+                kern::rmsnorm(q_ + static_cast<u64>(h) * hd, q_ + static_cast<u64>(h) * hd,
+                              L.q_norm, hd, cfg_.rms_eps);
+            }
+        }
+        if (L.k_norm) {
+            for (u32 h = 0; h < cfg_.n_head_kv; ++h) {
+                kern::rmsnorm(k_ + static_cast<u64>(h) * hd, k_ + static_cast<u64>(h) * hd,
+                              L.k_norm, hd, cfg_.rms_eps);
+            }
+        }
+
+        kern::rope_inplace(q_, k_, cfg_.n_head, cfg_.n_head_kv, hd, pos, cfg_.rope_theta);
+
+        std::memcpy(kv_.k(kv_slot, pos), k_, static_cast<u64>(kv_dim_) * sizeof(f32));
+        std::memcpy(kv_.v(kv_slot, pos), v_, static_cast<u64>(kv_dim_) * sizeof(f32));
+
+        attention(kv_slot, pos);
+        gemv(L.wo.t, L.wo.p, attn_, proj_, cfg_.n_embd, q_dim_);
+        kern::vec_add(x_, proj_, cfg_.n_embd);
+
+        kern::rmsnorm(xb_, x_, L.ffn_norm, cfg_.n_embd, cfg_.rms_eps);
+        return moe(l, xb_);
+    };
+
+    const u32 span = loop_end_ - loop_begin_;
+    for (u32 l = 0; l < loop_begin_; ++l) {
+        if (!run_layer(l, l)) return false;
+    }
+    for (u32 r = 0; r < loops_; ++r) {
+        for (u32 i = 0; i < span; ++i) {
+            if (!run_layer(loop_begin_ + i, loop_begin_ + i * loops_ + r)) return false;
+        }
+    }
+    for (u32 l = loop_end_; l < cfg_.n_layer; ++l) {
+        if (!run_layer(l, loop_begin_ + span * loops_ + (l - loop_end_))) return false;
+    }
+
+    kern::rmsnorm(xb_, x_, out_norm_, cfg_.n_embd, cfg_.rms_eps);
+    gemv(out_w_.t, out_w_.p, xb_, logits_, cfg_.n_vocab, cfg_.n_embd);
+    ++stats_.tokens;
+    ++pos_;
+    return true;
+}
+
+bool Engine::eval(u32 token, u32 pos) {
+    if (!ready_) return false;
+    if (pos != pos_) {
+        // Positions must be fed monotonically; accept explicit pos only if it
+        // matches the internal cursor (prevents silent KV corruption).
+        return false;
+    }
+    const f64 t0 = now_s();
+    const bool ok = forward(token, pos);
+    stats_.decode_s += now_s() - t0;
+    return ok;
+}
+
+bool Engine::prefill(const u32* ids, u32 n, char* err, u64 err_len) {
+    if (!ready_) {
+        if (err && err_len) std::snprintf(err, err_len, "engine: not loaded");
+        return false;
+    }
+    if (!ids || n == 0) {
+        if (err && err_len) std::snprintf(err, err_len, "engine: empty prompt");
+        return false;
+    }
+    if (pos_ + n > n_ctx_) {
+        if (err && err_len) {
+            std::snprintf(err, err_len, "engine: prompt (%u) exceeds context (%u at pos %u)", n,
+                          n_ctx_, pos_);
+        }
+        return false;
+    }
+    const f64 t0 = now_s();
+    for (u32 i = 0; i < n; ++i) {
+        if (!forward(ids[i], pos_)) {
+            if (err && err_len) std::snprintf(err, err_len, "engine: eval failed");
+            return false;
+        }
+    }
+    stats_.prefill_s += now_s() - t0;
+    telemetry().event("prefill", "tokens", static_cast<f64>(n));
+    return true;
+}
+
+void Engine::reset() {
+    pos_ = 0;
+    pred_n_ = 0;
+    kv_.reset();
+    logical_.reset();
+}
+
+u32 Engine::last_routes(u32 layer, const u32** routes) const {
+    if (!route_lists_ || layer >= cfg_.n_layer) {
+        if (routes) *routes = nullptr;
+        return 0;
+    }
+    if (routes) *routes = route_lists_[layer];
+    return route_counts_ ? route_counts_[layer] : 0;
+}
+
+u32 Engine::n_route(u32 layer) const { return last_routes(layer, nullptr); }
+
+}  // namespace moksha
