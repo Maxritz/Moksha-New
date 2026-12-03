@@ -1,0 +1,335 @@
+// MOKSHA — Physical Store implementation.
+#include "moe/physical_store.h"
+
+#include <algorithm>
+#include <cstdio>
+#include <cstring>
+
+#include "pal/pal.h"
+
+namespace moksha {
+namespace {
+
+constexpr u64 kAlign = 64;
+
+// A slot's frequency score loses one bit per kLfuHalfLife evictions since it was
+// last materialised. Decay is per slot and lazy (slot_score), not a halving pass
+// over every counter on every eviction: with hundreds of evictions per token on a
+// real MoE, the global halving pushed every counter to 0 within a few evictions
+// and the "LFU" ranking degenerated to slot order.
+constexpr u64 kLfuHalfLife = 4096;
+
+u64 align_up(u64 v) { return (v + kAlign - 1) / kAlign * kAlign; }
+
+struct LoadCtx {
+    PhysicalStore* store = nullptr;
+    struct Item {
+        u32 slot;
+        u32 layer;
+        u32 expert;
+    } items[512];
+    u32 n = 0;
+    int fd = -1;
+    std::atomic<u64> total{0};
+};
+
+}  // namespace
+
+bool PhysicalStore::init(const GgufFile& g, const ExpertIndex& idx, Arena& arena,
+                         const StoreConfig& cfg, char* err, u64 err_len) {
+    if (err && err_len) err[0] = 0;
+    auto fail = [&](const char* msg) {
+        if (err && err_len) std::snprintf(err, err_len, "expert-store: %s", msg);
+        return false;
+    };
+    idx_ = &idx;
+    fd_ = g.fd();
+    cfg_ = cfg;
+
+    // Largest single expert part across the model sets the slot layout.
+    max_part_bytes_ = 0;
+    for (u32 l = 0; l < idx.n_layer(); ++l) {
+        for (u32 p = 0; p < kExpertParts; ++p) {
+            const GgufTensor* t = idx.tensor(l, p);
+            if (t && t->expert_stride > max_part_bytes_) max_part_bytes_ = t->expert_stride;
+        }
+    }
+    if (max_part_bytes_ == 0) return fail("no expert payloads indexed");
+    for (u32 p = 0; p < kExpertParts; ++p) {
+        part_off_[p] = static_cast<u64>(p) * align_up(max_part_bytes_);
+    }
+    slot_bytes_ = align_up(max_part_bytes_) * kExpertParts;
+
+    if (!cfg_.paged) {
+        // Resident mode always executes over the mapping, so a copy request has
+        // no meaning there: refuse it instead of silently ignoring zero_copy.
+        if (!cfg_.zero_copy) return fail("copy mode requires paged streaming");
+        return true;
+    }
+    if (cfg_.n_slots == 0) {
+        const u64 avail = pal::mem_available_bytes();
+        const u64 budget = avail / 10;
+        const u64 slots = slot_bytes_ ? budget / slot_bytes_ : 0;
+        cfg_.n_slots = static_cast<u32>(slots > 4096 ? 4096 : (slots < 4 ? 4 : slots));
+    }
+    if (cfg_.n_slots > 65536) return fail("slot count too large");
+
+    slots_ = arena.alloc_array<Slot>(cfg_.n_slots);
+    if (!slots_) return fail("out of arena for slot table");
+    for (u32 i = 0; i < cfg_.n_slots; ++i) slots_[i] = Slot{};
+
+    if (!cfg_.zero_copy) {
+        const u64 bytes = static_cast<u64>(cfg_.n_slots) * slot_bytes_;
+        u8* base = static_cast<u8*>(arena.alloc0(bytes, 64));
+        if (!base) return fail("out of arena for expert slots");
+        for (u32 i = 0; i < cfg_.n_slots; ++i) {
+            slots_[i].mem = base + static_cast<u64>(i) * slot_bytes_;
+        }
+        // Next-use protection needs one flag per expert id, not per slot.
+        hint_ = static_cast<u8*>(arena.alloc0(idx.n_expert(), 64));
+        if (!hint_) return fail("out of arena for the next-use hint table");
+    }
+    return true;
+}
+
+void PhysicalStore::reset() {
+    if (slots_) {
+        for (u32 i = 0; i < cfg_.n_slots; ++i) slots_[i] = Slot{};
+    }
+    resident_ = 0;
+    stamp_ = 0;
+    hint_layer_ = 0;
+    hint_set_ = false;
+    if (hint_) std::memset(hint_, 0, idx_->n_expert());
+    stats_.hits.store(0);
+    stats_.misses.store(0);
+    stats_.loads.store(0);
+    stats_.bytes_read.store(0);
+    stats_.evictions.store(0);
+    stats_.prefetched.store(0);
+    stats_.protected_evictions.store(0);
+}
+
+bool PhysicalStore::has_expert(u32 layer, u32 expert) const {
+    return find_slot(layer, expert) >= 0;
+}
+
+i64 PhysicalStore::find_slot(u32 layer, u32 expert) const {
+    if (!slots_) return -1;
+    for (u32 i = 0; i < cfg_.n_slots; ++i) {
+        if (slots_[i].valid && slots_[i].layer == layer && slots_[i].expert == expert) {
+            return static_cast<i64>(i);
+        }
+    }
+    return -1;
+}
+
+void PhysicalStore::release_slot(u32 slot) {
+    if (!slots_ || slot >= cfg_.n_slots) return;
+    if (slots_[slot].valid && resident_ > 0) --resident_;
+    slots_[slot].valid = false;
+}
+
+void PhysicalStore::hint(u32 layer, const u32* experts, u32 n) {
+    // Regime A has no slots to protect, and a zero-copy run never evicts.
+    if (!hint_ || !cfg_.paged || cfg_.zero_copy || !experts || !n) return;
+    if (!hint_set_ || hint_layer_ != layer) {
+        std::memset(hint_, 0, idx_->n_expert());
+        hint_layer_ = layer;
+        hint_set_ = true;
+    }
+    for (u32 i = 0; i < n; ++i) {
+        if (experts[i] < idx_->n_expert()) hint_[experts[i]] = 1;
+    }
+}
+
+u32 PhysicalStore::slot_score(const Slot& s) const {
+    const u64 age = stamp_ > s.stamp ? stamp_ - s.stamp : 0;
+    const u64 halves = age / kLfuHalfLife;
+    return halves >= 31 ? 0 : s.lfu >> halves;
+}
+
+// Victim among live slots. Next-use treats "needed by the layer being executed"
+// as the nearest possible next use and skips those slots while any other slot
+// is a candidate; every remaining slot has an unknown next use, so LFU with
+// per-slot aging orders them exactly as plain LFU does. This is not Belady (a
+// single stream has no future tokens), and it can only move cache state, never
+// outputs. It is opt-in: on the two real files both rules now choose the same
+// victim (README).
+u32 PhysicalStore::pick_victim() {
+    u32 victim = cfg_.n_slots;
+    u32 best = ~0u;
+    u64 best_stamp = ~0ull;
+    // Lowest score wins; among equal scores the slot touched longest ago goes
+    // first, so a ring of never-reused slots is not drained in index order.
+    auto consider = [&](u32 i) {
+        const u32 score = slot_score(slots_[i]);
+        if (score < best || (score == best && slots_[i].stamp < best_stamp)) {
+            best = score;
+            best_stamp = slots_[i].stamp;
+            victim = i;
+        }
+    };
+    if (cfg_.evict == EvictPolicy::NextUse && hint_ && hint_set_) {
+        for (u32 i = 0; i < cfg_.n_slots; ++i) {
+            if (!slots_[i].valid) continue;
+            if (slots_[i].layer == hint_layer_ && hint_[slots_[i].expert]) continue;
+            consider(i);
+        }
+        if (victim < cfg_.n_slots) return victim;
+        // Every slot is protected: the hint is wider than the ring, so the rule
+        // has no candidate and must give ground to plain LFU.
+        stats_.protected_evictions.fetch_add(1);
+        victim = cfg_.n_slots;
+        best = ~0u;
+        best_stamp = ~0ull;
+    }
+    for (u32 i = 0; i < cfg_.n_slots; ++i) {
+        if (!slots_[i].valid) continue;
+        consider(i);
+    }
+    return victim < cfg_.n_slots ? victim : 0;
+}
+
+u32 PhysicalStore::alloc_slot(u32 layer, u32 expert) {
+    if (!slots_ || cfg_.n_slots == 0) return 0;
+    u32 victim = cfg_.n_slots;
+    for (u32 i = 0; i < cfg_.n_slots; ++i) {
+        if (!slots_[i].valid) {
+            victim = i;
+            ++resident_;
+            break;
+        }
+    }
+    if (victim >= cfg_.n_slots) {
+        victim = pick_victim();
+        stats_.evictions.fetch_add(1);
+        ++stamp_;  // one tick of aging for every live slot, applied lazily
+    }
+    slots_[victim].layer = layer;
+    slots_[victim].expert = expert;
+    slots_[victim].lfu = 1;
+    slots_[victim].stamp = stamp_;
+    slots_[victim].valid = true;
+    return victim;
+}
+
+u8* PhysicalStore::slot_part(u32 slot, u32 part) const {
+    if (!slots_ || slot >= cfg_.n_slots || !slots_[slot].mem) return nullptr;
+    return slots_[slot].mem + part_off_[part];
+}
+
+u64 PhysicalStore::load_into(u8* dst, u32 layer, u32 expert, int fd) {
+    if (!dst) return 0;
+    u64 got_total = 0;
+    for (u32 p = 0; p < kExpertParts; ++p) {
+        const ExpertExtent& e = idx_->extent(layer, expert, p);
+        const i64 got = pal::pread_exact(fd, dst + part_off_[p], e.bytes, e.file_off);
+        if (got < 0 || static_cast<u64>(got) != e.bytes) return got_total;
+        got_total += e.bytes;
+    }
+    return got_total;
+}
+
+const u8* PhysicalStore::acquire(u32 layer, u32 expert, u32 part) {
+    if (layer >= idx_->n_layer() || expert >= idx_->n_expert() || part >= kExpertParts) {
+        return nullptr;
+    }
+    const ExpertExtent& e = idx_->extent(layer, expert, part);
+    if (!cfg_.paged || cfg_.zero_copy) {
+        // Regime A: execute directly over the mapped GGUF pages.
+        pal::advise_willneed_map(const_cast<u8*>(e.map_ptr), e.bytes);
+        stats_.loads.fetch_add(1);
+        return e.map_ptr;
+    }
+    i64 s = find_slot(layer, expert);
+    if (s >= 0) {
+        stats_.hits.fetch_add(1);
+        Slot& slot = slots_[s];
+        slot.lfu = slot_score(slot) + 1;
+        slot.stamp = stamp_;
+        return slot_part(static_cast<u32>(s), part);
+    }
+    stats_.misses.fetch_add(1);
+    const u32 slot = alloc_slot(layer, expert);
+    u8* dst = slot_part(slot, 0);
+    if (!dst || load_into(dst, layer, expert, fd_) != idx_->expert_bytes(layer, expert)) {
+        // Never expose a partially loaded slot: fall back to the mapping.
+        release_slot(slot);
+        stats_.loads.fetch_add(1);
+        return e.map_ptr;
+    }
+    stats_.loads.fetch_add(1);
+    stats_.bytes_read.fetch_add(idx_->expert_bytes(layer, expert));
+    return slot_part(slot, part);
+}
+
+void PhysicalStore::prefetch(u32 layer, const u32* experts, u32 n, ThreadPool* pool) {
+    if (!n || layer >= idx_->n_layer()) return;
+    if (!cfg_.paged) {
+        for (u32 i = 0; i < n; ++i) {
+            for (u32 p = 0; p < kExpertParts; ++p) {
+                const ExpertExtent& e = idx_->extent(layer, experts[i], p);
+                pal::advise_willneed(fd_, e.file_off, e.bytes);
+            }
+        }
+        stats_.prefetched.fetch_add(n);
+        return;
+    }
+    if (cfg_.zero_copy) {
+        for (u32 i = 0; i < n; ++i) {
+            for (u32 p = 0; p < kExpertParts; ++p) {
+                const ExpertExtent& e = idx_->extent(layer, experts[i], p);
+                pal::advise_willneed_map(const_cast<u8*>(e.map_ptr), e.bytes);
+            }
+        }
+        stats_.prefetched.fetch_add(n);
+        return;
+    }
+
+    // Prefetch only into free slots: never evict a live expert for a guess, and
+    // never let two items of one batch alias the same slot (parallel loads).
+    const u32 free_slots = cfg_.n_slots - resident_;
+    if (free_slots == 0) return;
+
+    LoadCtx ctx;
+    ctx.store = this;
+    ctx.fd = fd_;
+    const u32 limit = std::min<u32>(n, std::min<u32>(free_slots, 512));
+    for (u32 i = 0; i < limit; ++i) {
+        const u32 expert = experts[i];
+        if (expert >= idx_->n_expert() || has_expert(layer, expert)) continue;
+        bool dup = false;
+        for (u32 k = 0; k < ctx.n; ++k) {
+            if (ctx.items[k].expert == expert) {
+                dup = true;
+                break;
+            }
+        }
+        if (dup) continue;
+        const u32 slot = alloc_slot(layer, expert);
+        ctx.items[ctx.n++] = LoadCtx::Item{slot, layer, expert};
+    }
+    if (ctx.n == 0) return;
+
+    auto task = [](void* raw, u32 index, u32) {
+        LoadCtx* c = static_cast<LoadCtx*>(raw);
+        const LoadCtx::Item& it = c->items[index];
+        u8* dst = c->store->slot_part(it.slot, 0);
+        const u64 got = c->store->load_into(dst, it.layer, it.expert, c->fd);
+        if (got != c->store->idx_->expert_bytes(it.layer, it.expert)) {
+            c->store->release_slot(it.slot);
+            return;
+        }
+        c->total.fetch_add(got, std::memory_order_relaxed);
+    };
+    if (pool) {
+        pool->run(task, &ctx, ctx.n);
+    } else {
+        for (u32 i = 0; i < ctx.n; ++i) task(&ctx, i, 0);
+    }
+    stats_.bytes_read.fetch_add(ctx.total.load());
+    stats_.prefetched.fetch_add(ctx.n);
+}
+
+}  // namespace moksha
