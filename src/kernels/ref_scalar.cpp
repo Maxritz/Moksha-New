@@ -1,0 +1,573 @@
+// MOKSHA — portable scalar reference kernels (the Gate A/B oracle).
+#include <cmath>
+#include <cstdio>
+#include <cstring>
+
+#include "kernels/kernels.h"
+
+namespace moksha::kern {
+
+void dequant_row(TensorType t, const void* src, f32* dst, u32 n) {
+    switch (t) {
+        case TensorType::F32:
+            std::memcpy(dst, src, static_cast<size_t>(n) * sizeof(f32));
+            return;
+        case TensorType::F16: {
+            const u16* s = static_cast<const u16*>(src);
+            for (u32 i = 0; i < n; ++i) dst[i] = half_to_float(s[i]);
+            return;
+        }
+        case TensorType::BF16: {
+            const u16* s = static_cast<const u16*>(src);
+            for (u32 i = 0; i < n; ++i) dst[i] = bf16_to_float(s[i]);
+            return;
+        }
+        case TensorType::Q8_0: {
+            const block_q8_0* b = static_cast<const block_q8_0*>(src);
+            for (u32 i = 0; i < n / QK; ++i) {
+                const f32 d = half_to_float(b[i].d);
+                for (u32 j = 0; j < QK; ++j) dst[i * QK + j] = d * f32(b[i].qs[j]);
+            }
+            return;
+        }
+        case TensorType::Q4_0: {
+            const block_q4_0* b = static_cast<const block_q4_0*>(src);
+            for (u32 i = 0; i < n / QK; ++i) {
+                const f32 d = half_to_float(b[i].d);
+                for (u32 j = 0; j < QK / 2; ++j) {
+                    const u8 v = b[i].qs[j];
+                    dst[i * QK + j] = d * (f32(v & 0x0F) - 8.0f);
+                    dst[i * QK + j + QK / 2] = d * (f32(v >> 4) - 8.0f);
+                }
+            }
+            return;
+        }
+        case TensorType::Q5_0: {
+            const block_q5_0* b = static_cast<const block_q5_0*>(src);
+            for (u32 i = 0; i < n / QK; ++i) {
+                const f32 d = half_to_float(b[i].d);
+                u32 qh = 0;
+                std::memcpy(&qh, b[i].qh, sizeof(qh));
+                for (u32 j = 0; j < QK / 2; ++j) {
+                    const u32 h0 = ((qh >> j) & 1u) << 4;
+                    const u32 h1 = ((qh >> (j + 16)) & 1u) << 4;
+                    const i32 x0 = i32((b[i].qs[j] & 0x0F) | h0) - 16;
+                    const i32 x1 = i32((b[i].qs[j] >> 4) | h1) - 16;
+                    dst[i * QK + j] = d * f32(x0);
+                    dst[i * QK + j + QK / 2] = d * f32(x1);
+                }
+            }
+            return;
+        }
+        case TensorType::Q5_1: {
+            const block_q5_1* b = static_cast<const block_q5_1*>(src);
+            for (u32 i = 0; i < n / QK; ++i) {
+                const f32 d = half_to_float(b[i].d);
+                const f32 m = half_to_float(b[i].m);
+                u32 qh = 0;
+                std::memcpy(&qh, b[i].qh, sizeof(qh));
+                for (u32 j = 0; j < QK / 2; ++j) {
+                    const u32 h0 = ((qh >> j) & 1u) << 4;
+                    const u32 h1 = ((qh >> (j + 16)) & 1u) << 4;
+                    const u32 x0 = (b[i].qs[j] & 0x0F) | h0;
+                    const u32 x1 = (b[i].qs[j] >> 4) | h1;
+                    dst[i * QK + j] = d * f32(x0) + m;
+                    dst[i * QK + j + QK / 2] = d * f32(x1) + m;
+                }
+            }
+            return;
+        }
+        case TensorType::IQ4_NL: {
+            const block_iq4_nl* b = static_cast<const block_iq4_nl*>(src);
+            for (u32 i = 0; i < n / QK; ++i) {
+                const f32 d = half_to_float(b[i].d);
+                for (u32 j = 0; j < QK / 2; ++j) {
+                    dst[i * QK + j] = d * f32(kIq4NlValues[b[i].qs[j] & 0x0F]);
+                    dst[i * QK + j + QK / 2] = d * f32(kIq4NlValues[b[i].qs[j] >> 4]);
+                }
+            }
+            return;
+        }
+        case TensorType::Q2_K: {
+            const block_q2_K* b = static_cast<const block_q2_K*>(src);
+            for (u32 i = 0; i < n / QK_K; ++i) {
+                const f32 d = half_to_float(b[i].d);
+                const f32 min = half_to_float(b[i].dmin);
+                const u8* q = b[i].qs;
+                f32* y = dst + static_cast<u64>(i) * QK_K;
+                u32 is = 0;
+                for (u32 nb = 0; nb < QK_K; nb += 128) {
+                    u32 shift = 0;
+                    for (u32 j = 0; j < 4; ++j) {
+                        u8 sc = b[i].scales[is++];
+                        f32 dl = d * f32(sc & 0x0F);
+                        f32 ml = min * f32(sc >> 4);
+                        for (u32 l = 0; l < 16; ++l) {
+                            y[nb + j * 32 + l] = dl * f32((q[l] >> shift) & 3) - ml;
+                        }
+                        sc = b[i].scales[is++];
+                        dl = d * f32(sc & 0x0F);
+                        ml = min * f32(sc >> 4);
+                        for (u32 l = 0; l < 16; ++l) {
+                            y[nb + j * 32 + 16 + l] = dl * f32((q[l + 16] >> shift) & 3) - ml;
+                        }
+                        shift += 2;
+                    }
+                    q += 32;
+                }
+            }
+            return;
+        }
+        case TensorType::Q3_K: {
+            const block_q3_K* b = static_cast<const block_q3_K*>(src);
+            const u32 kmask1 = 0x03030303u;
+            const u32 kmask2 = 0x0F0F0F0Fu;
+            for (u32 i = 0; i < n / QK_K; ++i) {
+                const f32 d_all = half_to_float(b[i].d);
+                // 16 six-bit scales packed into 12 bytes (ggml layout).
+                u32 aux[4] = {0, 0, 0, 0};
+                std::memcpy(aux, b[i].scales, 12);
+                const i8* scales = reinterpret_cast<const i8*>(aux);
+                const u32 tmp = aux[2];
+                aux[2] = ((aux[0] >> 4) & kmask2) | (((tmp >> 4) & kmask1) << 4);
+                aux[3] = ((aux[1] >> 4) & kmask2) | (((tmp >> 6) & kmask1) << 4);
+                aux[0] = (aux[0] & kmask2) | (((tmp >> 0) & kmask1) << 4);
+                aux[1] = (aux[1] & kmask2) | (((tmp >> 2) & kmask1) << 4);
+                u32 is = 0;
+                const u8* q = b[i].qs;
+                const u8* hm = b[i].hmask;
+                u8 m = 1;
+                f32* y = dst + static_cast<u64>(i) * QK_K;
+                for (u32 nb = 0; nb < QK_K; nb += 128) {
+                    u32 shift = 0;
+                    for (u32 j = 0; j < 4; ++j) {
+                        f32 dl = d_all * f32(i32(scales[is++]) - 32);
+                        for (u32 l = 0; l < 16; ++l) {
+                            const i32 hi = (hm[l] & m) ? 0 : 4;
+                            y[nb + j * 32 + l] = dl * f32(i32((q[l] >> shift) & 3) - hi);
+                        }
+                        dl = d_all * f32(i32(scales[is++]) - 32);
+                        for (u32 l = 0; l < 16; ++l) {
+                            const i32 hi = (hm[l + 16] & m) ? 0 : 4;
+                            y[nb + j * 32 + 16 + l] =
+                                dl * f32(i32((q[l + 16] >> shift) & 3) - hi);
+                        }
+                        shift += 2;
+                        m = static_cast<u8>(m << 1);
+                    }
+                    q += 32;
+                    // hmask is not advanced: its 32 bytes hold one bit per element
+                    // and the m bit walks all eight planes across both halves.
+                }
+            }
+            return;
+        }
+        case TensorType::Q4_K: {
+            const block_q4_K* b = static_cast<const block_q4_K*>(src);
+            for (u32 i = 0; i < n / QK_K; ++i) {
+                const f32 d = half_to_float(b[i].d);
+                const f32 dmin = half_to_float(b[i].dmin);
+                const u8* q = b[i].qs;
+                f32* y = dst + static_cast<u64>(i) * QK_K;
+                u32 is = 0;
+                for (u32 blk = 0; blk < QK_K; blk += 64) {
+                    u8 sc = 0, m = 0;
+                    q4k_scale_min(static_cast<int>(is), b[i].scales, &sc, &m);
+                    const f32 d1 = d * f32(sc);
+                    const f32 m1 = dmin * f32(m);
+                    q4k_scale_min(static_cast<int>(is + 1), b[i].scales, &sc, &m);
+                    const f32 d2 = d * f32(sc);
+                    const f32 m2 = dmin * f32(m);
+                    for (u32 l = 0; l < 32; ++l) y[blk + l] = d1 * f32(q[l] & 0x0F) - m1;
+                    for (u32 l = 0; l < 32; ++l) y[blk + 32 + l] = d2 * f32(q[l] >> 4) - m2;
+                    q += 32;
+                    is += 2;
+                }
+            }
+            return;
+        }
+        case TensorType::Q5_K: {
+            const block_q5_K* b = static_cast<const block_q5_K*>(src);
+            for (u32 i = 0; i < n / QK_K; ++i) {
+                const f32 d = half_to_float(b[i].d);
+                const f32 dmin = half_to_float(b[i].dmin);
+                const u8* ql = b[i].qs;
+                const u8* qh = b[i].qh;
+                f32* y = dst + static_cast<u64>(i) * QK_K;
+                u32 is = 0;
+                u8 u1 = 1, u2 = 2;  // high-bit masks for the two 32-wide halves
+                for (u32 blk = 0; blk < QK_K; blk += 64) {
+                    u8 sc = 0, m = 0;
+                    q4k_scale_min(static_cast<int>(is), b[i].scales, &sc, &m);
+                    const f32 d1 = d * f32(sc);
+                    const f32 m1 = dmin * f32(m);
+                    q4k_scale_min(static_cast<int>(is + 1), b[i].scales, &sc, &m);
+                    const f32 d2 = d * f32(sc);
+                    const f32 m2 = dmin * f32(m);
+                    for (u32 l = 0; l < 32; ++l) {
+                        const u32 hi = (qh[l] & u1) ? 16u : 0u;
+                        y[blk + l] = d1 * f32(u32(ql[l] & 0x0F) + hi) - m1;
+                    }
+                    for (u32 l = 0; l < 32; ++l) {
+                        const u32 hi = (qh[l] & u2) ? 16u : 0u;
+                        y[blk + 32 + l] = d2 * f32(u32(ql[l] >> 4) + hi) - m2;
+                    }
+                    ql += 32;
+                    is += 2;
+                    u1 = static_cast<u8>(u1 << 2);
+                    u2 = static_cast<u8>(u2 << 2);
+                }
+            }
+            return;
+        }
+        case TensorType::Q6_K: {
+            const block_q6_K* b = static_cast<const block_q6_K*>(src);
+            for (u32 i = 0; i < n / QK_K; ++i) {
+                const f32 d = half_to_float(b[i].d);
+                f32* y = dst + static_cast<u64>(i) * QK_K;
+                const u8* ql = b[i].ql;
+                const u8* qh = b[i].qh;
+                const i8* sc = b[i].scales;
+                for (u32 half = 0; half < 2; ++half) {
+                    for (u32 l = 0; l < 32; ++l) {
+                        const u32 is = l / 16;
+                        const i8 q1 = static_cast<i8>((ql[l + 0] & 0x0F) | (((qh[l] >> 0) & 3) << 4)) - 32;
+                        const i8 q2 = static_cast<i8>((ql[l + 32] & 0x0F) | (((qh[l] >> 2) & 3) << 4)) - 32;
+                        const i8 q3 = static_cast<i8>((ql[l + 0] >> 4) | (((qh[l] >> 4) & 3) << 4)) - 32;
+                        const i8 q4 = static_cast<i8>((ql[l + 32] >> 4) | (((qh[l] >> 6) & 3) << 4)) - 32;
+                        y[l + 0] = d * f32(sc[is + 0]) * f32(q1);
+                        y[l + 32] = d * f32(sc[is + 2]) * f32(q2);
+                        y[l + 64] = d * f32(sc[is + 4]) * f32(q3);
+                        y[l + 96] = d * f32(sc[is + 6]) * f32(q4);
+                    }
+                    y += 128;
+                    ql += 64;
+                    qh += 32;
+                    sc += 8;
+                }
+            }
+            return;
+        }
+        default:
+            for (u32 i = 0; i < n; ++i) dst[i] = 0.0f;
+            return;
+    }
+}
+
+namespace {
+
+// Accumulate one dequantized block into a dot product without heap traffic.
+template <typename Block, typename Fn>
+inline void gemv_generic(const void* w, const f32* x, f32* y, u32 rows, u32 cols,
+                         u32 block_elems, Fn dequant_block) {
+    const u32 nb = cols / block_elems;
+    const Block* W = static_cast<const Block*>(w);
+    f32 buf[QK_K];
+    for (u32 r = 0; r < rows; ++r) {
+        const Block* row = W + static_cast<u64>(r) * nb;
+        f32 acc = 0.0f;
+        for (u32 b = 0; b < nb; ++b) {
+            dequant_block(row[b], buf);
+            const f32* xb = x + static_cast<u64>(b) * block_elems;
+            for (u32 j = 0; j < block_elems; ++j) acc += buf[j] * xb[j];
+        }
+        y[r] = acc;
+    }
+}
+
+void gemv_f16_scalar(const void* w, const f32* x, f32* y, u32 rows, u32 cols) {
+    const u16* W = static_cast<const u16*>(w);
+    for (u32 r = 0; r < rows; ++r) {
+        const u16* row = W + static_cast<u64>(r) * cols;
+        f32 acc = 0.0f;
+        for (u32 j = 0; j < cols; ++j) acc += half_to_float(row[j]) * x[j];
+        y[r] = acc;
+    }
+}
+
+void gemv_bf16_scalar(const void* w, const f32* x, f32* y, u32 rows, u32 cols) {
+    const u16* W = static_cast<const u16*>(w);
+    for (u32 r = 0; r < rows; ++r) {
+        const u16* row = W + static_cast<u64>(r) * cols;
+        f32 acc = 0.0f;
+        for (u32 j = 0; j < cols; ++j) acc += bf16_to_float(row[j]) * x[j];
+        y[r] = acc;
+    }
+}
+
+void gemv_q4_k_scalar(const void* w, const f32* x, f32* y, u32 rows, u32 cols) {
+    gemv_generic<block_q4_K>(w, x, y, rows, cols, QK_K, [](const block_q4_K& b, f32* out) {
+        dequant_row(TensorType::Q4_K, &b, out, QK_K);
+    });
+}
+
+void gemv_q5_k_scalar(const void* w, const f32* x, f32* y, u32 rows, u32 cols) {
+    gemv_generic<block_q5_K>(w, x, y, rows, cols, QK_K, [](const block_q5_K& b, f32* out) {
+        dequant_row(TensorType::Q5_K, &b, out, QK_K);
+    });
+}
+
+void gemv_q6_k_scalar(const void* w, const f32* x, f32* y, u32 rows, u32 cols) {
+    gemv_generic<block_q6_K>(w, x, y, rows, cols, QK_K, [](const block_q6_K& b, f32* out) {
+        dequant_row(TensorType::Q6_K, &b, out, QK_K);
+    });
+}
+
+}  // namespace
+
+f32 dot_f32(const f32* a, const f32* b, u32 n) {
+    f32 s0 = 0, s1 = 0, s2 = 0, s3 = 0;
+    u32 i = 0;
+    for (; i + 4 <= n; i += 4) {
+        s0 += a[i] * b[i];
+        s1 += a[i + 1] * b[i + 1];
+        s2 += a[i + 2] * b[i + 2];
+        s3 += a[i + 3] * b[i + 3];
+    }
+    f32 s = (s0 + s1) + (s2 + s3);
+    for (; i < n; ++i) s += a[i] * b[i];
+    return s;
+}
+
+void matvec_scalar(TensorType t, const void* w, const f32* x, f32* y, u32 rows, u32 cols) {
+    switch (t) {
+        case TensorType::F32: {
+            const f32* W = static_cast<const f32*>(w);
+            for (u32 r = 0; r < rows; ++r) {
+                y[r] = dot_f32(W + static_cast<u64>(r) * cols, x, cols);
+            }
+            return;
+        }
+        case TensorType::F16:
+            gemv_f16_scalar(w, x, y, rows, cols);
+            return;
+        case TensorType::BF16:
+            gemv_bf16_scalar(w, x, y, rows, cols);
+            return;
+        case TensorType::Q8_0: {
+            const block_q8_0* W = static_cast<const block_q8_0*>(w);
+            const u32 nb = cols / QK;
+            for (u32 r = 0; r < rows; ++r) {
+                const block_q8_0* row = W + static_cast<u64>(r) * nb;
+                f32 acc = 0;
+                for (u32 b = 0; b < nb; ++b) {
+                    const f32 d = half_to_float(row[b].d);
+                    for (u32 j = 0; j < QK; ++j) {
+                        acc += d * f32(row[b].qs[j]) * x[static_cast<u64>(b) * QK + j];
+                    }
+                }
+                y[r] = acc;
+            }
+            return;
+        }
+        case TensorType::Q4_0: {
+            const block_q4_0* W = static_cast<const block_q4_0*>(w);
+            const u32 nb = cols / QK;
+            for (u32 r = 0; r < rows; ++r) {
+                const block_q4_0* row = W + static_cast<u64>(r) * nb;
+                f32 acc = 0;
+                for (u32 b = 0; b < nb; ++b) {
+                    const f32 d = half_to_float(row[b].d);
+                    const f32* xb = x + static_cast<u64>(b) * QK;
+                    for (u32 j = 0; j < QK / 2; ++j) {
+                        const u8 v = row[b].qs[j];
+                        acc += d * (f32(v & 0x0F) - 8.0f) * xb[j];
+                        acc += d * (f32(v >> 4) - 8.0f) * xb[j + QK / 2];
+                    }
+                }
+                y[r] = acc;
+            }
+            return;
+        }
+        case TensorType::Q5_0:
+            gemv_generic<block_q5_0>(w, x, y, rows, cols, QK, [](const block_q5_0& b, f32* o) {
+                dequant_row(TensorType::Q5_0, &b, o, QK);
+            });
+            return;
+        case TensorType::Q5_1:
+            gemv_generic<block_q5_1>(w, x, y, rows, cols, QK, [](const block_q5_1& b, f32* o) {
+                dequant_row(TensorType::Q5_1, &b, o, QK);
+            });
+            return;
+        case TensorType::IQ4_NL:
+            gemv_generic<block_iq4_nl>(w, x, y, rows, cols, QK,
+                                       [](const block_iq4_nl& b, f32* o) {
+                                           dequant_row(TensorType::IQ4_NL, &b, o, QK);
+                                       });
+            return;
+        case TensorType::Q2_K:
+            gemv_generic<block_q2_K>(w, x, y, rows, cols, QK_K,
+                                     [](const block_q2_K& b, f32* o) {
+                                         dequant_row(TensorType::Q2_K, &b, o, QK_K);
+                                     });
+            return;
+        case TensorType::Q3_K:
+            gemv_generic<block_q3_K>(w, x, y, rows, cols, QK_K,
+                                     [](const block_q3_K& b, f32* o) {
+                                         dequant_row(TensorType::Q3_K, &b, o, QK_K);
+                                     });
+            return;
+        case TensorType::Q4_K:
+            gemv_q4_k_scalar(w, x, y, rows, cols);
+            return;
+        case TensorType::Q5_K:
+            gemv_q5_k_scalar(w, x, y, rows, cols);
+            return;
+        case TensorType::Q6_K:
+            gemv_q6_k_scalar(w, x, y, rows, cols);
+            return;
+        default: {
+            for (u32 r = 0; r < rows; ++r) y[r] = 0.0f;
+            return;
+        }
+    }
+}
+
+GemvFn scalar_gemv(TensorType t) {
+    switch (t) {
+        case TensorType::F32:
+            return [](const void* w, const f32* x, f32* y, u32 r, u32 c) {
+                matvec_scalar(TensorType::F32, w, x, y, r, c);
+            };
+        case TensorType::F16:
+            return [](const void* w, const f32* x, f32* y, u32 r, u32 c) {
+                matvec_scalar(TensorType::F16, w, x, y, r, c);
+            };
+        case TensorType::BF16:
+            return [](const void* w, const f32* x, f32* y, u32 r, u32 c) {
+                matvec_scalar(TensorType::BF16, w, x, y, r, c);
+            };
+        case TensorType::Q8_0:
+            return [](const void* w, const f32* x, f32* y, u32 r, u32 c) {
+                matvec_scalar(TensorType::Q8_0, w, x, y, r, c);
+            };
+        case TensorType::Q4_0:
+            return [](const void* w, const f32* x, f32* y, u32 r, u32 c) {
+                matvec_scalar(TensorType::Q4_0, w, x, y, r, c);
+            };
+        case TensorType::Q4_K:
+            return [](const void* w, const f32* x, f32* y, u32 r, u32 c) {
+                matvec_scalar(TensorType::Q4_K, w, x, y, r, c);
+            };
+        case TensorType::Q6_K:
+            return [](const void* w, const f32* x, f32* y, u32 r, u32 c) {
+                matvec_scalar(TensorType::Q6_K, w, x, y, r, c);
+            };
+        case TensorType::Q5_K:
+            return [](const void* w, const f32* x, f32* y, u32 r, u32 c) {
+                gemv_q5_k_scalar(w, x, y, r, c);
+            };
+        case TensorType::Q5_0:
+            return [](const void* w, const f32* x, f32* y, u32 r, u32 c) {
+                matvec_scalar(TensorType::Q5_0, w, x, y, r, c);
+            };
+        case TensorType::Q5_1:
+            return [](const void* w, const f32* x, f32* y, u32 r, u32 c) {
+                matvec_scalar(TensorType::Q5_1, w, x, y, r, c);
+            };
+        case TensorType::IQ4_NL:
+            return [](const void* w, const f32* x, f32* y, u32 r, u32 c) {
+                matvec_scalar(TensorType::IQ4_NL, w, x, y, r, c);
+            };
+        case TensorType::Q2_K:
+            return [](const void* w, const f32* x, f32* y, u32 r, u32 c) {
+                matvec_scalar(TensorType::Q2_K, w, x, y, r, c);
+            };
+        case TensorType::Q3_K:
+            return [](const void* w, const f32* x, f32* y, u32 r, u32 c) {
+                matvec_scalar(TensorType::Q3_K, w, x, y, r, c);
+            };
+        default:
+            return nullptr;
+    }
+}
+
+void quantize_q8_0_row(const f32* x, block_q8_0* out, u32 n) {
+    const u32 nb = n / QK;
+    for (u32 b = 0; b < nb; ++b) {
+        const f32* xb = x + static_cast<u64>(b) * QK;
+        f32 amax = 0.0f;
+        for (u32 j = 0; j < QK; ++j) {
+            const f32 a = std::fabs(xb[j]);
+            if (a > amax) amax = a;
+        }
+        const f32 d = amax / 127.0f;
+        const f32 inv = d != 0.0f ? 1.0f / d : 0.0f;
+        out[b].d = float_to_half(d);
+        for (u32 j = 0; j < QK; ++j) {
+            i32 q = static_cast<i32>(std::lrintf(xb[j] * inv));
+            if (q > 127) q = 127;
+            if (q < -128) q = -128;
+            out[b].qs[j] = static_cast<i8>(q);
+        }
+    }
+}
+
+void rmsnorm(f32* out, const f32* x, const f32* w, u32 n, f32 eps) {
+    f32 sum = 0.0f;
+    for (u32 i = 0; i < n; ++i) sum += x[i] * x[i];
+    const f32 scale = 1.0f / std::sqrt(sum / f32(n) + eps);
+    for (u32 i = 0; i < n; ++i) out[i] = x[i] * scale * w[i];
+}
+
+void softmax_inplace(f32* x, u32 n) {
+    if (n == 0) return;
+    f32 mx = x[0];
+    for (u32 i = 1; i < n; ++i) mx = x[i] > mx ? x[i] : mx;
+    f32 sum = 0.0f;
+    for (u32 i = 0; i < n; ++i) {
+        x[i] = std::exp(x[i] - mx);
+        sum += x[i];
+    }
+    const f32 inv = sum > 0.0f ? 1.0f / sum : 0.0f;
+    for (u32 i = 0; i < n; ++i) x[i] *= inv;
+}
+
+void swiglu(f32* out, const f32* gate, const f32* up, u32 n) {
+    for (u32 i = 0; i < n; ++i) {
+        const f32 g = gate[i];
+        const f32 silu = g / (1.0f + std::exp(-g));
+        out[i] = silu * up[i];
+    }
+}
+
+void rope_inplace(f32* q, f32* k, u32 n_head, u32 n_head_kv, u32 head_dim, u32 pos,
+                  f32 theta) {
+    const u32 half = head_dim / 2;
+    for (u32 h = 0; h < n_head; ++h) {
+        f32* v = q + static_cast<u64>(h) * head_dim;
+        for (u32 i = 0; i < half; ++i) {
+            const f32 inv = std::pow(theta, -2.0f * f32(i) / f32(head_dim));
+            const f32 ang = f32(pos) * inv;
+            const f32 c = std::cos(ang), s = std::sin(ang);
+            const f32 a = v[i], b = v[i + half];
+            v[i] = a * c - b * s;
+            v[i + half] = a * s + b * c;
+        }
+    }
+    for (u32 h = 0; h < n_head_kv; ++h) {
+        f32* v = k + static_cast<u64>(h) * head_dim;
+        for (u32 i = 0; i < half; ++i) {
+            const f32 inv = std::pow(theta, -2.0f * f32(i) / f32(head_dim));
+            const f32 ang = f32(pos) * inv;
+            const f32 c = std::cos(ang), s = std::sin(ang);
+            const f32 a = v[i], b = v[i + half];
+            v[i] = a * c - b * s;
+            v[i + half] = a * s + b * c;
+        }
+    }
+}
+
+void vec_add(f32* dst, const f32* src, u32 n) {
+    for (u32 i = 0; i < n; ++i) dst[i] += src[i];
+}
+
+void vec_scale(f32* dst, f32 s, u32 n) {
+    for (u32 i = 0; i < n; ++i) dst[i] *= s;
+}
+
+void vec_copy(f32* dst, const f32* src, u32 n) {
+    if (dst != src) std::memcpy(dst, src, static_cast<size_t>(n) * sizeof(f32));
+}
+
+}  // namespace moksha::kern
