@@ -1,0 +1,41 @@
+# Build directories & artifacts
+build/
+build-*/
+out/
+dist/
+*.o
+*.obj
+*.a
+*.lib
+*.so
+*.dylib
+*.dll
+*.exe
+*.spv
+
+# Local build outputs (Makefile puts binaries in the repo root)
+/moksha_cli
+/moksha_bench
+/test_gguf
+/test_tokenizer
+/test_dequant
+/test_gateA
+/test_gateB
+
+# Model artifacts, traces, and gate dumps
+*.gguf
+*.moksha
+*.bin
+!tests/fixtures/*.bin
+runs/
+traces/
+
+# IDE & OS files
+.vscode/
+.idea/
+.clangd/
+compile_commands.json
+.DS_Store
+Thumbs.db
+test_loop
+test_evict
