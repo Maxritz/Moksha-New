@@ -1,0 +1,49 @@
+// MOKSHA — thin OS platform abstraction layer (PAL).
+//
+// Deliberately tiny: virtual memory, read-only file mapping, positioned reads,
+// page-cache advice and memory pressure. Everything else (queues, scheduling)
+// is built in portable C++ on top of this.
+#ifndef MOKSHA_PAL_PAL_H
+#define MOKSHA_PAL_PAL_H
+
+#include "core/types.h"
+
+namespace moksha::pal {
+
+// Virtual memory -----------------------------------------------------------
+// Reserves address space. Returns a page-aligned, readable/writable region of
+// `bytes` (rounded up to the page size) or nullptr. Mapping is lazy
+// (MAP_NORESERVE): pages commit on first touch.
+void* vm_reserve(u64 bytes);
+bool vm_commit(void* p, u64 bytes);
+void vm_release(void* p, u64 bytes);
+u64 vm_page_size();
+u64 vm_round_up(u64 bytes);
+
+// Files --------------------------------------------------------------------
+int open_ro(const char* path);          // -1 on error, errno set
+void close_fd(int fd);
+u64 file_size(int fd);
+void* file_map_ro(int fd, u64 bytes);   // nullptr on error
+void file_unmap(void* p, u64 bytes);
+
+// Positioned read, retried on EINTR/short reads. Returns bytes read, or -1.
+i64 pread_exact(int fd, void* buf, u64 len, u64 off);
+
+// Page-cache advice (no-ops where unsupported).
+void advise_willneed(int fd, u64 off, u64 len);
+void advise_willneed_map(void* addr, u64 len);
+void advise_dontneed(void* addr, u64 len);
+bool advise_supported();
+
+// Memory pressure ----------------------------------------------------------
+u64 mem_total_bytes();
+u64 mem_available_bytes();
+
+// CPU ----------------------------------------------------------------------
+void cpu_relax();
+void sleep_us(u32 us);
+
+}  // namespace moksha::pal
+
+#endif  // MOKSHA_PAL_PAL_H
