@@ -1,0 +1,182 @@
+// MOKSHA — top-level MoE decoder engine.
+#ifndef MOKSHA_VM_ENGINE_H
+#define MOKSHA_VM_ENGINE_H
+
+#include "core/arena.h"
+#include "core/threadpool.h"
+#include "gguf/arch_registry.h"
+#include "gguf/gguf_reader.h"
+#include "kernels/kernels.h"
+#include "kv/kv_cache.h"
+#include "moe/expert_index.h"
+#include "moe/logical_cache.h"
+#include "moe/physical_store.h"
+#include "tokenizer/tokenizer.h"
+
+namespace moksha {
+
+// Hard ceiling on weight-tied loop passes. Every extra pass costs KV storage
+// for the whole looped span, so a corrupt option cannot exhaust the arena.
+inline constexpr u32 kMaxLoops = 64;
+
+struct EngineOpts {
+    u32 n_threads = 1;
+    bool paged = false;       // stream experts through the Physical Store
+    bool zero_copy = true;    // Regime A: execute over the mapping
+    u32 slots = 0;            // 0 = derive from free RAM
+    EvictPolicy evict = EvictPolicy::Lfu;  // victim rule when slots are full
+    u32 n_ctx = 0;            // 0 = fit the training context to the RAM budget
+    const char* telemetry = nullptr;
+    // Weight-tied looping: layers [loop_begin, loop_end) are executed `loops`
+    // times over the same weights. loops = 1 is the plain decoder and stays
+    // bit-identical to it. Only models trained with looping benefit; the
+    // runtime cannot infer a loop count from the tensor shapes.
+    u32 loops = 1;
+    u32 loop_begin = 0;       // first layer of the looped span
+    u32 loop_end = 0;         // 0 = n_layer (loop the full decoder)
+};
+
+struct EngineStats {
+    u64 tokens = 0;
+    u64 expert_loads = 0;
+    u64 expert_bytes = 0;
+    u64 arena_bytes = 0;
+    u64 kv_bytes = 0;
+    u64 slot_bytes = 0;
+    u32 slots = 0;
+    f64 load_s = 0;
+    f64 prefill_s = 0;
+    f64 decode_s = 0;
+    // Diagnostics for the next-use eviction hint, not required for correctness.
+    // A slot holds one (layer, expert), so only a *later token* can reuse it at
+    // the same layer: reuse_* is the cross-token rate an eviction rule can
+    // exploit, while lookahead_* is the cross-layer Fate prediction the hint
+    // actually consumes. Measured per routed expert against the stored route of
+    // the same layer from the previous pass.
+    u64 reuse_hits = 0;
+    u64 reuse_slots = 0;
+    u64 lookahead_hits = 0;
+    u64 lookahead_slots = 0;
+};
+
+class Engine {
+  public:
+    Engine() = default;
+    Engine(const Engine&) = delete;
+    Engine& operator=(const Engine&) = delete;
+    ~Engine() { unload(); }
+
+    bool load(const char* path, const EngineOpts& opts, char* err, u64 err_len);
+    void unload();
+
+    // Feeds prompt tokens; the last call leaves its logits in logits().
+    bool prefill(const u32* ids, u32 n, char* err, u64 err_len);
+    bool eval(u32 token, u32 pos);
+
+    const f32* logits() const { return logits_; }
+    u32 vocab() const { return cfg_.n_vocab; }
+    u32 n_ctx() const { return n_ctx_; }
+    u32 loops() const { return loops_; }
+    u32 loop_begin() const { return loop_begin_; }
+    u32 loop_end() const { return loop_end_; }
+    u32 kv_slots() const { return kv_slots_; }
+    u32 position() const { return pos_; }
+    void reset();
+
+    const ModelConfig& config() const { return cfg_; }
+    const Tokenizer& tokenizer() const { return tok_; }
+    const GgufFile& file() const { return gguf_; }
+    const kern::KernelTable& kernel_table() const { return kern::table(); }
+    const ExpertIndex& experts() const { return experts_; }
+    const PhysicalStore& store() const { return store_; }
+    const LogicalCache& logical() const { return logical_; }
+    const EngineStats& stats() const { return stats_; }
+    u32 last_routes(u32 layer, const u32** routes) const;
+    u32 n_route(u32 layer) const;
+    bool ready() const { return ready_; }
+
+  private:
+    struct Mat {
+        const void* p = nullptr;
+        TensorType t = TensorType::Unknown;
+        u32 rows = 0;
+        u32 cols = 0;
+        bool ok() const { return p != nullptr; }
+        u64 row_bytes() const { return type_row_bytes(t, cols); }
+    };
+    struct Layer {
+        f32* attn_norm = nullptr;
+        f32* ffn_norm = nullptr;
+        f32* q_norm = nullptr;
+        f32* k_norm = nullptr;
+        Mat wq, wk, wv, wo, gate_inp;
+        f32* bq = nullptr;
+        f32* bk = nullptr;
+        f32* bv = nullptr;
+        Mat shexp_gate, shexp_up, shexp_down, shexp_router;
+        bool has_shexp = false;
+        // Dense (single-expert) FFN used by llama/mistral-style decoders.
+        Mat ffn_gate, ffn_up, ffn_down;
+        bool has_dense_ffn = false;
+    };
+
+    bool resolve_tensors(char* err, u64 err_len);
+    bool forward(u32 token, u32 pos);
+    void gemv(TensorType t, const void* w, const f32* x, f32* y, u32 rows, u32 cols);
+    void attention(u32 kv_slot, u32 pos);
+    bool moe(u32 layer, const f32* x);
+    void vector_from_tensor(const GgufTensor* t, f32*& dst, u32 expect);
+
+    GgufFile gguf_;
+    Arena meta_arena_;
+    Arena arena_;
+    Tokenizer tok_;
+    ExpertIndex experts_;
+    LogicalCache logical_;
+    PhysicalStore store_;
+    KvCache kv_;
+    ThreadPool pool_;
+    ModelConfig cfg_{};
+    EngineOpts opts_{};
+    EngineStats stats_{};
+    Layer* layers_ = nullptr;
+
+    Mat tok_embd_;
+    Mat out_w_;
+    f32* out_norm_ = nullptr;
+    f32* x_ = nullptr;
+    f32* xb_ = nullptr;
+    f32* q_ = nullptr;
+    f32* k_ = nullptr;
+    f32* v_ = nullptr;
+    f32* attn_ = nullptr;
+    f32* gu_ = nullptr;
+    f32* uu_ = nullptr;
+    f32* act_ = nullptr;
+    f32* down_ = nullptr;
+    f32* moe_out_ = nullptr;
+    f32* proj_ = nullptr;
+    f32* router_ = nullptr;
+    u8* used_ = nullptr;
+    f32* logits_ = nullptr;
+    f32* scores_ = nullptr;
+    u32* pred_ = nullptr;
+    u32 pred_n_ = 0;
+    u32 ** route_lists_ = nullptr;
+    u32* route_counts_ = nullptr;
+    u32 q_dim_ = 0;
+    u32 kv_dim_ = 0;
+    u32 n_ctx_ = 0;
+    u32 loops_ = 1;
+    u32 loop_begin_ = 0;
+    u32 loop_end_ = 0;
+    u32 kv_slots_ = 0;
+    u32 pos_ = 0;
+    u32 n_max_ff_ = 0;
+    bool ready_ = false;
+    bool out_tied_ = false;
+};
+
+}  // namespace moksha
+
+#endif  // MOKSHA_VM_ENGINE_H
