@@ -1,0 +1,175 @@
+// MOKSHA — Gate A: scalar oracle vs dispatcher parity across quant formats.
+#include <cmath>
+#include <cstdio>
+#include <cstring>
+#include <string>
+#include <vector>
+
+#include "kernels/kernels.h"
+
+using namespace moksha;
+
+namespace {
+
+struct Lcg {
+    u64 s = 88172645463325252ull;
+    u64 next() {
+        s ^= s << 13;
+        s ^= s >> 7;
+        s ^= s << 17;
+        return s;
+    }
+    f32 sym(f32 scale) {
+        const f32 u = static_cast<f32>((next() >> 40) & 0xFFFFFFu) / 16777215.0f;
+        return (u * 2.0f - 1.0f) * scale;
+    }
+};
+
+int g_fails = 0;
+
+void check(bool cond, const char* what) {
+    if (!cond) {
+        std::printf("FAIL %s\n", what);
+        ++g_fails;
+    } else {
+        std::printf("ok   %s\n", what);
+    }
+}
+
+f32 max_abs(const std::vector<f32>& v) {
+    f32 m = 0.0f;
+    for (f32 x : v) m = std::fabs(x) > m ? std::fabs(x) : m;
+    return m;
+}
+
+f32 max_diff(const std::vector<f32>& a, const std::vector<f32>& b) {
+    f32 m = 0.0f;
+    for (size_t i = 0; i < a.size(); ++i) {
+        const f32 d = std::fabs(a[i] - b[i]);
+        m = d > m ? d : m;
+    }
+    return m;
+}
+
+void parity(const char* name, TensorType t, const void* w, const std::vector<f32>& x,
+            u32 rows, u32 cols) {
+    std::vector<f32> ref(rows), got(rows);
+    kern::matvec_scalar(t, w, x.data(), ref.data(), rows, cols);
+    kern::matvec(t, w, x.data(), got.data(), rows, cols);
+    bool finite = true;
+    for (f32 v : ref) finite = finite && std::isfinite(v);
+    const f32 tol = 2e-3f * (1.0f + max_abs(ref));
+    const f32 d = max_diff(ref, got);
+    char msg[128];
+    std::snprintf(msg, sizeof(msg), "%s parity (max |diff| %.3g, tol %.3g)", name, d, tol);
+    check(finite, (std::string(name) + " finite").c_str());
+    check(d <= tol, msg);
+}
+
+}  // namespace
+
+int main() {
+    std::printf("kernels: %s\n", kern::table().isa);
+    const u32 rows = 8, cols = 64;
+    std::vector<f32> x(cols);
+    Lcg rng;
+    for (auto& v : x) v = rng.sym(0.5f);
+
+    {
+        std::vector<f32> w(rows * cols);
+        for (auto& v : w) v = rng.sym(0.1f);
+        parity("f32", TensorType::F32, w.data(), x, rows, cols);
+    }
+    {
+        std::vector<u16> w(rows * cols);
+        for (auto& v : w) v = float_to_half(rng.sym(0.1f));
+        parity("f16", TensorType::F16, w.data(), x, rows, cols);
+    }
+    {
+        std::vector<u16> w(rows * cols);
+        for (auto& v : w) v = float_to_bf16(rng.sym(0.1f));
+        parity("bf16", TensorType::BF16, w.data(), x, rows, cols);
+    }
+    {
+        const u32 nb = cols / QK;
+        std::vector<block_q8_0> w(rows * nb);
+        for (u32 r = 0; r < rows; ++r) {
+            for (u32 b = 0; b < nb; ++b) {
+                w[r * nb + b].d = float_to_half(0.02f);
+                for (u32 j = 0; j < QK; ++j) {
+                    w[r * nb + b].qs[j] = static_cast<i8>(static_cast<int>(rng.next() % 255) - 127);
+                }
+            }
+        }
+        parity("q8_0", TensorType::Q8_0, w.data(), x, rows, cols);
+    }
+    {
+        const u32 nb = cols / QK;
+        std::vector<block_q4_0> w(rows * nb);
+        for (u32 r = 0; r < rows; ++r) {
+            for (u32 b = 0; b < nb; ++b) {
+                w[r * nb + b].d = float_to_half(0.03f);
+                for (u32 j = 0; j < QK / 2; ++j) {
+                    w[r * nb + b].qs[j] = static_cast<u8>(rng.next() & 0xFF);
+                }
+            }
+        }
+        parity("q4_0", TensorType::Q4_0, w.data(), x, rows, cols);
+    }
+    {
+        // K-quants: one super-block per row, so cols = 256.
+        const u32 krows = 4, kcols = QK_K;
+        std::vector<f32> kx(kcols);
+        for (auto& v : kx) v = rng.sym(0.5f);
+
+        std::vector<block_q4_K> w(krows);
+        for (u32 r = 0; r < krows; ++r) {
+            w[r].d = float_to_half(0.01f);
+            w[r].dmin = float_to_half(0.005f);
+            for (auto& s : w[r].scales) s = static_cast<u8>(rng.next() & 0xFF);
+            for (auto& b : w[r].qs) b = static_cast<u8>(rng.next() & 0xFF);
+        }
+        parity("q4_k", TensorType::Q4_K, w.data(), kx, krows, kcols);
+
+        std::vector<block_q6_K> w6(krows);
+        for (u32 r = 0; r < krows; ++r) {
+            w6[r].d = float_to_half(0.01f);
+            for (auto& b : w6[r].ql) b = static_cast<u8>(rng.next() & 0xFF);
+            for (auto& b : w6[r].qh) b = static_cast<u8>(rng.next() & 0xFF);
+            for (auto& s : w6[r].scales) s = static_cast<i8>(static_cast<int>(rng.next() % 41) - 20);
+        }
+        parity("q6_k", TensorType::Q6_K, w6.data(), kx, krows, kcols);
+    }
+    {
+        // Q8_0 quantize/dequantize round-trip error bound.
+        std::vector<f32> src(2 * QK);
+        for (auto& v : src) v = rng.sym(1.0f);
+        std::vector<block_q8_0> q(2);
+        kern::quantize_q8_0_row(src.data(), q.data(), static_cast<u32>(src.size()));
+        std::vector<f32> back(src.size());
+        kern::dequant_row(TensorType::Q8_0, q.data(), back.data(), static_cast<u32>(src.size()));
+        const f32 err = max_diff(src, back);
+        std::printf("     q8_0 round-trip max error %.5f\n", err);
+        check(err < 0.02f, "q8_0 quantize round-trip");
+    }
+    {
+        // Block dequant sanity: Q4_K values must be finite and non-trivial.
+        block_q4_K b{};
+        b.d = float_to_half(0.01f);
+        b.dmin = float_to_half(0.005f);
+        for (auto& s : b.scales) s = 0x21;
+        for (auto& q : b.qs) q = 0x53;
+        std::vector<f32> out(QK_K);
+        kern::dequant_row(TensorType::Q4_K, &b, out.data(), QK_K);
+        bool finite = true;
+        f32 energy = 0.0f;
+        for (f32 v : out) {
+            finite = finite && std::isfinite(v);
+            energy += v * v;
+        }
+        check(finite && energy > 0.0f, "q4_k block dequant");
+    }
+
+    std::printf(g_fails ? "test_gateA: FAILED (%d)\n" : "test_gateA: PASSED\n", g_fails);
+    return g_fails ? 1 : 0;
+}
