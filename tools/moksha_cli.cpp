@@ -1,0 +1,359 @@
+// MOKSHA — CLI: inspect, single-shot completion, interactive chat, bench.
+#include <algorithm>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <iostream>
+#include <string>
+#include <vector>
+
+#include "core/telemetry.h"
+#include "moksha.h"
+#include "tokenizer/sampler.h"
+#include "vm/engine.h"
+
+using moksha::f32;
+using moksha::f64;
+using moksha::u32;
+using moksha::u64;
+
+namespace {
+
+struct Args {
+    const char* model = nullptr;
+    const char* prompt = nullptr;
+    int tokens = 128;
+    f32 temp = 0.8f;
+    int top_k = 40;
+    f32 top_p = 0.95f;
+    u64 seed = 0x9E3779B97F4A7C15ull;
+    int threads = 1;
+    bool paged = false;
+    bool zero_copy = true;
+    int slots = 0;
+    int ctx = 0;
+    bool inspect = false;
+    bool bench = false;
+    bool greedy = false;
+    const char* telemetry = nullptr;
+    int loops = 1;
+    int loop_begin = 0;
+    int loop_end = 0;
+    bool evict_lfu = true;
+};
+
+void usage() {
+    std::printf(
+        "moksha %s — clean-room MoE GGUF inference (x86-64)\n"
+        "usage: moksha_cli --model model.gguf [options]\n"
+        "  --prompt TEXT      single-shot completion\n"
+        "  --tokens N         max generated tokens (default 128)\n"
+        "  --temp F           temperature (default 0.8, 0 = greedy)\n"
+        "  --top-k N          top-k (default 40)\n"
+        "  --top-p F          top-p (default 0.95)\n"
+        "  --seed N           sampler seed\n"
+        "  --threads N        worker threads incl. caller (default 1)\n"
+        "  --paged            stream experts through slot arena\n"
+        "  --slots N          expert slots when paged\n"
+        "  --copy             Regime B (copy experts into slots; implies --paged)\n"
+        "  --ctx N            context length\n"
+        "  --loops N          weight-tied loop passes over the loop span (default 1)\n"
+        "  --loop-begin N     first layer of the looped span (default 0)\n"
+        "  --loop-end N       one past the last looped layer (default all layers)\n"
+        "  --evict RULE       slot victim rule: lfu (default) or next-use\n"
+        "  --inspect          print GGUF tensor table and exit\n"
+        "  --bench            run a decode benchmark and exit\n"
+        "  --telemetry PATH   JSONL trace\n",
+        MOKSHA_VERSION);
+}
+
+bool parse(int argc, char** argv, Args& a) {
+    for (int i = 1; i < argc; ++i) {
+        const std::string k = argv[i];
+        auto next = [&](const char* what) -> const char* {
+            if (i + 1 >= argc) {
+                std::fprintf(stderr, "missing value for %s\n", what);
+                return nullptr;
+            }
+            return argv[++i];
+        };
+        if (k == "--model") {
+            a.model = next("--model");
+        } else if (k == "--prompt") {
+            a.prompt = next("--prompt");
+        } else if (k == "--tokens") {
+            const char* v = next("--tokens");
+            if (v) a.tokens = std::atoi(v);
+        } else if (k == "--temp") {
+            const char* v = next("--temp");
+            if (v) a.temp = static_cast<f32>(std::atof(v));
+        } else if (k == "--top-k") {
+            const char* v = next("--top-k");
+            if (v) a.top_k = std::atoi(v);
+        } else if (k == "--top-p") {
+            const char* v = next("--top-p");
+            if (v) a.top_p = static_cast<f32>(std::atof(v));
+        } else if (k == "--seed") {
+            const char* v = next("--seed");
+            if (v) a.seed = std::strtoull(v, nullptr, 10);
+        } else if (k == "--threads") {
+            const char* v = next("--threads");
+            if (v) a.threads = std::atoi(v);
+        } else if (k == "--paged") {
+            a.paged = true;
+        } else if (k == "--copy") {
+            a.zero_copy = false;
+            a.paged = true;  // copy mode only exists while streaming through slots
+        } else if (k == "--slots") {
+            const char* v = next("--slots");
+            if (v) a.slots = std::atoi(v);
+        } else if (k == "--ctx") {
+            const char* v = next("--ctx");
+            if (v) a.ctx = std::atoi(v);
+        } else if (k == "--loops") {
+            const char* v = next("--loops");
+            if (v) a.loops = std::atoi(v);
+        } else if (k == "--loop-begin") {
+            const char* v = next("--loop-begin");
+            if (v) a.loop_begin = std::atoi(v);
+        } else if (k == "--loop-end") {
+            const char* v = next("--loop-end");
+            if (v) a.loop_end = std::atoi(v);
+        } else if (k == "--evict") {
+            const char* v = next("--evict");
+            if (!v) return false;
+            const std::string rule = v;
+            if (rule == "lfu") {
+                a.evict_lfu = true;
+            } else if (rule == "next-use") {
+                a.evict_lfu = false;
+            } else {
+                std::fprintf(stderr, "unknown eviction rule: %s\n", rule.c_str());
+                return false;
+            }
+        } else if (k == "--inspect") {
+            a.inspect = true;
+        } else if (k == "--bench") {
+            a.bench = true;
+        } else if (k == "--greedy") {
+            a.greedy = true;
+        } else if (k == "--telemetry") {
+            a.telemetry = next("--telemetry");
+        } else if (k == "-h" || k == "--help") {
+            usage();
+            return false;
+        } else {
+            std::fprintf(stderr, "unknown argument: %s\n", k.c_str());
+            usage();
+            return false;
+        }
+        if (!a.model && k != "-h" && k != "--help") {
+            // keep parsing; model is validated by the caller
+        }
+    }
+    if (!a.model) {
+        usage();
+        return false;
+    }
+    return true;
+}
+
+void print_info(moksha::Engine& e) {
+    const moksha::ModelConfig& c = e.config();
+    const moksha::EngineStats& s = e.stats();
+    std::printf("MOKSHA %s\n", MOKSHA_VERSION);
+    std::printf("  arch      %s | layers %u | embd %u | heads %u/%u | head_dim %u\n", c.arch,
+                c.n_layer, c.n_embd, c.n_head, c.n_head_kv, c.n_head_dim);
+    if (c.n_expert) {
+        std::printf("  experts   %u (top %u)", c.n_expert, c.n_expert_used);
+        if (c.n_expert_shared) std::printf(" + %u shared", c.n_expert_shared);
+        std::printf(" | ffn %u | vocab %u\n", c.n_ff, c.n_vocab);
+    } else {
+        std::printf("  experts   none (dense SwiGLU FFN)\n");
+        std::printf("  ffn       %u | vocab %u\n", c.n_ff, c.n_vocab);
+    }
+    std::printf("  context   %u (trained %u) | pos %u\n", e.n_ctx(), c.n_ctx_train, e.position());
+    if (e.loops() > 1) {
+        std::printf("  looping   %u passes over layers [%u, %u) | kv rows %u\n", e.loops(),
+                    e.loop_begin(), e.loop_end(), e.kv_slots());
+    }
+    std::printf("  kernels   %s\n", e.kernel_table().isa);
+    std::printf("  experts   %s", e.store().paged() ? (e.store().zero_copy() ? "paged/zero-copy" : "paged/copy")
+                                                     : "resident/mmio");
+    if (e.store().paged() && !e.store().zero_copy()) {
+        std::printf(" | slots %u x %.1f MiB | evict %s", e.store().slot_count(),
+                    static_cast<double>(e.store().slot_bytes()) / (1024.0 * 1024.0),
+                    e.store().eviction() == moksha::EvictPolicy::NextUse ? "next-use" : "lfu");
+    }
+    std::printf("\n");
+    std::printf("  memory    arena %.1f MiB | kv %.1f MiB | payload %.1f MiB\n",
+                static_cast<double>(s.arena_bytes) / (1024.0 * 1024.0),
+                static_cast<double>(s.kv_bytes) / (1024.0 * 1024.0),
+                static_cast<double>(e.experts().total_payload_bytes()) / (1024.0 * 1024.0));
+}
+
+// Inspect works even for architectures this build cannot execute: it only parses
+// the container, so new families can be studied before their kernels land.
+int inspect_file(const char* path) {
+    moksha::Arena arena;
+    if (!arena.init(64ull << 20)) {
+        std::fprintf(stderr, "inspect: cannot reserve arena\n");
+        return 1;
+    }
+    moksha::GgufFile g;
+    char err[512];
+    if (!g.open(path, arena, err, sizeof(err))) {
+        std::fprintf(stderr, "inspect: %s\n", err);
+        return 1;
+    }
+    moksha::GgufString arch{};
+    g.get_str("general.architecture", &arch);
+    std::printf("GGUF v%u | %llu tensors | %llu metadata entries | alignment %llu\n",
+                g.version(), (unsigned long long)g.n_tensors(),
+                (unsigned long long)g.n_kv(), (unsigned long long)g.alignment());
+    std::printf("arch %.*s | data %.2f MiB\n", static_cast<int>(arch.len), arch.data,
+                static_cast<double>(g.file_data_size()) / (1024.0 * 1024.0));
+    if (const char* needs = moksha::arch_requirement(std::string(arch.view()).c_str())) {
+        std::printf("execution: unsupported by this build (needs %s)\n", needs);
+    } else if (moksha::arch_supported(std::string(arch.view()).c_str())) {
+        std::printf("execution: supported (llama-style dense or routed-expert decoder)\n");
+    } else {
+        std::printf("execution: unlisted family, binding attempted with llama-style names\n");
+    }
+    if (g.n_unsupported()) {
+        std::printf("tensors:   %llu use quantisation this build cannot execute%s%.*s%s\n",
+                    (unsigned long long)g.n_unsupported(),
+                    g.first_unsupported() ? " (first: " : "",
+                    g.first_unsupported() ? static_cast<int>(g.first_unsupported()->name.len) : 0,
+                    g.first_unsupported() ? g.first_unsupported()->name.data : "",
+                    g.first_unsupported() ? ")" : "");
+    }
+    std::printf("%-46s %-6s %-22s %10s\n", "tensor", "type", "shape", "MiB");
+    const u32 limit = static_cast<u32>(std::min<moksha::u64>(g.n_tensors(), 4096));
+    for (u32 i = 0; i < limit; ++i) {
+        const moksha::GgufTensor* t = g.tensor_index(i);
+        char shape[64];
+        std::snprintf(shape, sizeof(shape), "%llu x %llu%s", (unsigned long long)t->ne[0],
+                      (unsigned long long)t->ne[1],
+                      t->n_dims > 2 ? (t->n_dims > 3 ? " x ..." : " x n_expert") : "");
+        std::printf("%-46.*s %-6s %-22s %10.2f\n", static_cast<int>(t->name.len), t->name.data,
+                    moksha::type_name(t->type), shape,
+                    static_cast<double>(t->nbytes) / (1024.0 * 1024.0));
+    }
+    if (g.n_tensors() > limit) {
+        std::printf("... %llu more tensors not shown\n",
+                    (unsigned long long)(g.n_tensors() - limit));
+    }
+    return 0;
+}
+
+bool generate(moksha::Engine& e, moksha::Sampler& s, const std::string& prompt, int max_tokens,
+              bool stream) {
+    const moksha::Tokenizer& tok = e.tokenizer();
+    std::vector<moksha::u32> ids(prompt.size() + 16);
+    const moksha::u32 n = tok.encode(prompt, ids.data(), static_cast<moksha::u32>(ids.size()));
+    char err[512];
+    if (!e.prefill(ids.data(), n, err, sizeof(err))) {
+        std::fprintf(stderr, "error: %s\n", err);
+        return false;
+    }
+    if (stream) {
+        std::fwrite(prompt.data(), 1, prompt.size(), stdout);
+        std::fflush(stdout);
+    }
+    const f64 t0 = moksha::now_s();
+    int emitted = 0;
+    char buf[256];
+    for (int i = 0; i < max_tokens; ++i) {
+        if (e.position() >= e.n_ctx()) break;
+        const moksha::u32 next = s.pick(e.logits(), e.vocab());
+        if (tok.is_eog(next)) break;
+        const moksha::u64 len = tok.decode_token(next, buf, sizeof(buf));
+        if (stream && len) {
+            std::fwrite(buf, 1, static_cast<size_t>(len), stdout);
+            std::fflush(stdout);
+        }
+        ++emitted;
+        if (!e.eval(next, e.position())) break;
+    }
+    const f64 dt = moksha::now_s() - t0;
+    if (stream) std::printf("\n");
+    if (dt > 0.0 && emitted > 0) {
+        std::printf("[%d tokens | %.2f tok/s | %.1f ms/token]\n", emitted,
+                    static_cast<double>(emitted) / dt,
+                    1000.0 * dt / static_cast<double>(emitted));
+    }
+    return true;
+}
+
+}  // namespace
+
+int main(int argc, char** argv) {
+    Args a;
+    if (!parse(argc, argv, a)) return 2;
+
+    moksha::EngineOpts o;
+    o.n_threads = static_cast<u32>(a.threads > 0 ? a.threads : 1);
+    o.paged = a.paged;
+    o.zero_copy = a.zero_copy;
+    o.slots = static_cast<u32>(a.slots > 0 ? a.slots : 0);
+    o.n_ctx = static_cast<u32>(a.ctx > 0 ? a.ctx : 0);
+    o.telemetry = a.telemetry;
+    o.loops = static_cast<u32>(a.loops > 0 ? a.loops : 1);
+    o.loop_begin = static_cast<u32>(a.loop_begin > 0 ? a.loop_begin : 0);
+    o.loop_end = static_cast<u32>(a.loop_end > 0 ? a.loop_end : 0);
+    o.evict = a.evict_lfu ? moksha::EvictPolicy::Lfu : moksha::EvictPolicy::NextUse;
+
+    if (a.inspect) return inspect_file(a.model);
+
+    moksha::Engine e;
+    char err[512];
+    if (!e.load(a.model, o, err, sizeof(err))) {
+        std::fprintf(stderr, "load failed: %s\n", err);
+        return 1;
+    }
+    print_info(e);
+
+    moksha::SamplerConfig sc;
+    sc.temp = a.temp;
+    sc.top_k = static_cast<u32>(a.top_k > 0 ? a.top_k : 0);
+    sc.top_p = a.top_p;
+    sc.seed = a.seed;
+    sc.greedy = a.greedy || a.temp <= 0.0f;
+    moksha::Sampler s;
+    s.init(sc);
+    s.reserve(e.vocab());
+
+    if (a.bench) {
+        e.reset();
+        const bool ok = generate(e, s, "The quick brown fox", 32, false);
+        const moksha::EngineStats& st = e.stats();
+        std::printf(
+            "{\"kind\":\"bench\",\"prefill_s\":%.4f,\"decode_s\":%.4f,\"tokens\":%llu,"
+            "\"expert_loads\":%llu,\"eval\":\"%s\"}\n",
+            st.prefill_s, st.decode_s, (unsigned long long)st.tokens,
+            (unsigned long long)e.store().stats().loads.load(), ok ? "ok" : "error");
+        return ok ? 0 : 1;
+    }
+
+    if (a.prompt) {
+        const bool ok = generate(e, s, a.prompt, a.tokens, true);
+        return ok ? 0 : 1;
+    }
+
+    std::printf("\ninteractive mode — blank line exits, /reset clears context\n");
+    std::string line;
+    while (true) {
+        std::printf("> ");
+        std::fflush(stdout);
+        if (!std::getline(std::cin, line)) break;
+        if (line.empty()) break;
+        if (line == "/reset") {
+            e.reset();
+            continue;
+        }
+        if (!generate(e, s, line, a.tokens, true)) break;
+        e.reset();  // each turn is independent (no chat template yet)
+    }
+    return 0;
+}
