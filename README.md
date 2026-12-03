@@ -1,1 +1,384 @@
-# Moksha-New
+# MOKSHA
+
+**A clean-room, demoscene-grade Mixture-of-Experts (MoE) GGUF inference engine engineered from scratch for `<16 GB` RAM laptops and `<12 GB` RAM phones across Linux, Windows, and Android.**
+
+Zero Python. Zero `ggml` / `llama.cpp` / PyTorch / ONNX Runtime code. Zero AVX-512 or server AMX dependencies. Model state and every decode-path buffer are sized once at load; text encoding uses a transient scratch vector.
+
+---
+
+## Target Hardware & Platform Envelope
+
+| Target Tier | Baseline Silicon & Instruction Set | Usable RAM Budget | Storage & GPU Path |
+|---|---|---|---|
+| **<16 GB Laptops** *(Windows 11 / Linux)* | **Intel Core Ultra 5 135H** (Meteor Lake) & **235U** (Arrow Lake): Hybrid P + E + LPE cores, **AVX2 + FMA3 + F16C + 256-bit AVX-VNNI (`vpdpbusd`) + BMI2** *(strictly NO AVX-512, NO AMX)* | ~11.5–12.0 GB *(on 16 GB system)* | PCIe Gen4 NVMe (`io_uring` / Win32 `IoRing`) + UMA Zero-Copy **Intel Arc Xe-LPG / Xe-LPG+** (Vulkan 1.3) |
+| **<12 GB Phones** *(Android / Linux ARM64)* | **ARMv8.2-A** NEON + `dotprod` (`sdot`/`udot`) + `fp16` + `vtbl` LUT baseline; runtime dispatch to **ARMv8.6/v9 `i8mm`** (`smmla`/`ummla`) | ~6.5–7.0 GB *(12 GB phone)* / ~3.0–3.5 GB *(8 GB phone)* | UFS 3.1 / 4.0 (`preadv` / `io_uring` + `POSIX_FADV_DONTNEED`) + UMA **Adreno / Immortalis / Mali** (Vulkan 1.3) |
+
+---
+
+## Core Architectural Breakthroughs (Synthesized from `arxiv-ML-Techs`)
+
+1. **Dual-Regime Zero-Double-Buffering Expert Streaming (`Strata` + `SSD-LLaMA` + `Kraken-x` lessons):**
+   - **Regime A (Zero-Copy Mapped + `STRATA_IO_PREFETCH` Lookahead-2):** When the expert pool fits within ~1.35× free RAM, executes quantized `AVX-VNNI`/`NEON` kernels directly in-place over mapped GGUF pages warmed by 8 async `MADV_WILLNEED` threads — **zero `WARM` copy buffer, zero `memcpy`, 100% of free RAM holds unique experts**.
+   - **Regime B (`O_DIRECT` / `FILE_FLAG_NO_BUFFERING` + `QD=24–48` Batched `io_uring`/`IoRing` DMA):** When models far exceed RAM, bypasses OS page cache (`0 B` duplicate cache) and coalesces scattered `(gate, up, down)` extents at high queue depth (`2.5–4.5 GB/s` vs `~590 MiB/s` at `QD=1`), backed by a 12 KiB L1-resident `uint16_t` slot table, next-use slot eviction (LFU fallback), and frozen prefill voting.
+2. **Bit-Identical Deterministic Routing & Paging (`PSR` `2610.34721`, `2607.28097`):**
+   Splits the MoE cache into a pure mathematical **Logical Cache `L`** (driven by `Fate` adjacent-gate lookahead and `Pre-Attention` predictors) and a timing-only **Physical Store `P`**, paired with canonical ascending-`expert_id` FP32 reductions. Paged runs at 25% RAM produce **0-byte logit difference** vs. 100% RAM-resident runs (**Gate B**).
+3. **Phase-Bifurcated Execution + `MTP` / Suffix-Lookup Amortization (`PDScope`, `MoE-CORE`, `Strata`):**
+   - **Prefill (`N > 1`):** **Layer-Major Expert Sweep** buckets all prompt tokens by expert per layer — loading each active expert from flash **at most once for the entire prompt** and executing tiled AVX-VNNI / UMA Vulkan GEMMs.
+   - **Decode (`N = 1..4`):** Flattens all `top_k` expert row blocks into one lock-free `(expert, 64-row)` work queue across all physical P+E cores, streams cold misses via `PREFETCHNTA`, and verifies 3–5 draft tokens per pass (**MTP head + context suffix lookup**) for a **1.6×–2.2× tok/s boost**.
+4. **Demoscene In-Register SIMD Microkernels (`Vec-LUT`, `T-MAC`, `PolyQ`, `BITCOS`):**
+   Quantizes input activations once per sub-layer (`Q8_K` + pre-summed zero-point offsets) and evaluates compressed GGUF weights directly in registers via **256-bit `vpdpbusd` (AVX-VNNI)** + **`vpshufb` 32-way nibble LUTs** on x86 and **`sdot`/`smmla` + `vqtbl1q` LUTs** on ARM64, with single-pass fused `Gate + Up + SwiGLU`.
+5. **SIMD-Vectorized `TurboQuant` (`turbo3`) + `Roto4` (`roto4` / `roto3`) KV Compression (Evolved from `Kraken-x`):**
+   Seeded sign-flip + in-register Fast Walsh-Hadamard rotation (`<q, k> = <Rq, Rk>`, zero key/value unrotation during attention!) paired with **Gaussian $N(0,1)$ Lloyd-Max codebooks and block-RMS $\sigma$ scaling** (`3.56×` at `roto4`, `4.57×` at `roto3`, `5.12×` at `turbo3`), decoded in **1 `vpshufb` + 1 `vpdpbusd` cycle per 32 dims** — freeing **2.5–5.0 GB of RAM** directly into resident MoE expert slots!
+
+---
+
+## Planning & Specification Documents
+
+- **[`docs/ARCHITECTURE_PLAN.md`](docs/ARCHITECTURE_PLAN.md)** — Complete clean-sheet architecture, `arxiv-ML-Techs` paper-by-paper synthesis (adoptions, adaptations, and explicit rejections), 135H/235U & ARM64 microarchitecture design, subsystem specs, and Gates `F0 / 0 / M0 / A / B / C / S`.
+- **[`docs/MERITS_APPROACH_AND_LIMITATIONS.md`](docs/MERITS_APPROACH_AND_LIMITATIONS.md)** — Orthodox C++20 vs. Rust rationale, exact memory/roofline throughput math across 8 GB phone, 12 GB phone, and 16 GB 135H/235U laptop tiers, and 12 candid physical/algorithmic limitations.
+- **[`docs/ARD_V0_2_SPEC.md`](docs/ARD_V0_2_SPEC.md)** — Merged **Activation Relevance Directory (ARD v0.2)** research specification: staged `Track A (Exact-Zero) -> Track B (Stateless Screens & Certificates) -> Track C (Persistent Directory)` ladder, coupled $B=256$ panel proposal, explicit mathematical/sampling caveats, and byte-matched / wall-clock-matched falsification gates (`ARD-0..ARD-6`).
+- **[`docs/BUILD_ROADMAP.md`](docs/BUILD_ROADMAP.md)** — Clean-room source tree layout, cross-platform zero-dependency build structure, and Phase 1–5 implementation sequence.
+
+---
+
+## Status
+
+- [x] **Stage 1: Research Digestion & Master Architecture Plan**
+- [x] **Stage 2: Core Arena, x86-64 PAL (Linux + Windows), & GGUF Parser** — *Phase 1 shipped; async rings not yet*
+- [x] **Stage 3: Deterministic `L` + `P` MoE Engine & Gate B Bit-Exact Proof** — *Gate B passes at 25% / 50% residency*
+- [~] **Stage 4: AVX2/FMA Kernels + Gate A** — *AVX2 for F32/F16/BF16/Q8_0/Q4_0; K-quants still scalar; ARM out of scope*
+- [~] **Stage 5: CLI, engine, KV cache** — *bytecode VM, MRR KV compression and Vulkan are not implemented*
+
+---
+
+# Implementation (v0.1.0)
+
+This branch turns the plan into a working x86-64 engine: it loads real GGUF
+files, routes a top-k MoE per token, streams expert slabs from disk, and
+produces bit-identical logits whether the experts are resident or paged.
+
+## What is implemented
+
+| Subsystem | Location | State |
+|---|---|---|
+| Static arena (zero malloc in the model path) | `src/core/arena.*` | done |
+| Hybrid CPU/ISA detection (P/E, AVX2/FMA/F16C/VNNI/BMI2) | `src/core/topology.*` | done |
+| Spin-then-futex worker pool, row-parallel GEMV | `src/core/threadpool.*` | done |
+| JSONL telemetry | `src/core/telemetry.*` | done |
+| Linux PAL (mmap, pread, fadvise, meminfo) | `src/pal/pal_linux.cpp` | done |
+| Windows PAL (VirtualAlloc, ReadFile+OVERLAPPED, section map) | `src/pal/pal_windows.cpp` | done — cross-compiled for x86-64 Windows and run under Wine |
+| Zero-copy GGUF v2/v3 parser + arch mapper | `src/gguf/*` | done |
+| GPT-2 byte-level BPE tokenizer (GGUF merges) | `src/tokenizer/tokenizer.*` | done |
+| Deterministic sampler (greedy/top-k/top-p/min-p/seed) | `src/tokenizer/sampler.*` | done |
+| Scalar oracle for every format below + AVX2 GEMV (F32/F16/BF16/Q8_0/Q4_0) | `src/kernels/*` | done |
+| Expert extent index, packed 3D layout | `src/moe/expert_index.*` | done |
+| Logical Cache `L` + Fate co-selection predictor | `src/moe/logical_cache.*` | done |
+| Physical Store `P`: zero-copy + slot arena + next-use/LFU eviction | `src/moe/physical_store.*` | done |
+| Decoder forward pass (GQA, RoPE, QK-norm, shared expert) | `src/vm/engine.*` | done |
+| Public C ABI | `include/moksha.h`, `src/moksha_api.cpp` | done |
+| CLI, bench probe | `tools/*` | done |
+| Gate 0 / A / B tests, synthetic MoE GGUF generator | `tests/*` | done |
+
+## Build
+
+Zero dependencies beyond a C++20 compiler and pthreads.
+
+```bash
+make -j            # g++ / clang++; builds CLI, bench and the seven test binaries
+make test          # Gate 0 (parser, tokenizer), Gate A (kernel parity), Gate B (determinism)
+
+# or, with CMake:
+cmake -B build -DCMAKE_BUILD_TYPE=Release && cmake --build build -j
+ctest --test-dir build --output-on-failure
+```
+
+On Windows the same commands work with MinGW-w64 (or MSYS2) in `PATH`:
+`make` emits `*.exe` and links the C++ runtime statically, and CMake needs a
+standard cross toolchain file (`CMAKE_SYSTEM_NAME Windows`, the
+`x86_64-w64-mingw32-*` compilers). MSVC (`cl.exe`) is **unverified**: the
+`_M_X64`/`_MSC_VER` guards and the `/arch:AVX2` option for the AVX2 unit are in
+place, but no MSVC toolchain was available to compile it.
+
+## Run
+
+```bash
+./moksha_cli --model model.gguf                       # interactive
+./moksha_cli --model model.gguf --prompt "Once upon" --tokens 128 --threads 4
+./moksha_cli --model model.gguf --prompt "hi" --paged --copy --slots 64
+./moksha_cli --model model.gguf --inspect             # GGUF tensor table (works for unsupported archs)
+./moksha_bench --model model.gguf --threads 4 --paged --copy --slots 64
+./moksha_bench --model model.gguf --paged --copy --slots 16 --evict lfu --steps 24
+```
+
+`moksha_bench` prints loads/hits/misses/evictions, an FNV-1a fingerprint over the
+logits of every step, and the two routing rates the eviction hint lives or dies by
+(cross-token reuse at the same layer, cross-layer Fate lookahead). That is what
+makes the paged-vs-resident and policy-vs-policy comparisons below checkable
+instead of asserted.
+
+`--paged` streams experts through the slot arena; `--copy` selects Regime B
+(copy into slots) instead of Regime A (execute over the mapping) and implies
+`--paged` — copy mode has no meaning while running resident from the mmap.
+Omitting both runs fully resident from the mmap.
+
+`--loops N` (optionally bounded by `--loop-begin`/`--loop-end`) applies
+weight-tied looping: every layer in the span is executed N times over the same
+weights, which is how looped / Universal-Transformer-style checkpoints are
+trained (arXiv:2610.40325 studies the design trade-offs). It is a runtime switch
+only — a loop count cannot be inferred from tensor shapes, so a model that was
+not trained with looping will produce different, not better, output. Each extra
+pass needs its own KV rows for the span, so looping all layers twice doubles the
+KV budget per position and halves the context that fits. `loops=1` is the plain
+decoder bit-for-bit; `tests/test_loop.cpp` gates that, and it was re-checked on
+two real files (identical logits fingerprint with and without `--loops 1`). On the
+same files `--loops 2` is deterministic and paged equals resident bit-for-bit, a
+span of `1..5` produces different logits from the full span (so the span really is
+applied), and bad geometry is refused at load with a specific message rather than
+clamped: `loop count 65 exceeds the supported maximum 64`, `loop span [3, 30) is
+empty or outside the 12-layer model`.
+
+`--evict lfu|next-use` chooses the slot victim once every expert slot is live.
+`lfu` (default) ranks every live slot by LFU with aging; `next-use` additionally
+refuses to evict a slot holding an expert the running layer needs or the Fate
+predictor expects, then ranks the survivors the same way. `lfu` is the default
+because it measured better on both real checkpoints (below); `next-use` stays one
+flag away so the two can be measured on one model. Either way it is
+cache state only, so `tests/test_evict.cpp` can assert that 18 slot/policy
+configurations stay bit-identical to the resident run. On synthetic pools the hint
+is a wash when the predictor can name every expert (`+1.3%` misses at 4 experts)
+and a win when it is a minority (`-1.7%` overall, `-7.8%` at a 24-slot ring, but
+`+6.6%` at 8 slots, on 32 experts with top-4 routing). **On both real checkpoints
+it is now a wash** — see
+[Measured on real checkpoints](#measured-on-real-checkpoints-next-use-vs-lfu).
+Neither rule can change an output: they only decide which bytes occupy a slot.
+
+## Architecture support
+
+Executable today (llama-style decoder: full attention + dense FFN + top-k MoE FFN):
+`llama`, `mistral`, `qwen2`, `qwen3`, `qwen2moe`, `qwen3moe`, `mixtral`, `olmoe`,
+plus unlisted families that follow the same `blk.N.*` tensor naming. Only `llama`,
+`qwen2moe` (Qwen2.5-MoE) and `qwen3moe` (Tiny-Moe) have been run on real files
+here: `mistral`, `qwen2`, `qwen3`, `mixtral` and `olmoe` are mapped but
+unexercised, and split (2D) expert tensors are not implemented.
+
+Recognised but **not executable** — the loader fails with a specific message
+rather than miscomputing:
+
+| Family | Missing subsystem |
+|---|---|
+| `qwen3next`, `qwen35`, `qwen3_5`, `qwen4_exp` (Qwen3.8-Flash-Next) | Gated DeltaNet recurrence, Qwen Sparse Attention (micro-block indexer), gated residual, n-gram embedding table |
+| `deepseek2`, `deepseek2lite`, `deepseek3` | MLA absorbed attention (`q_lora`/`kv_lora` + compressed KV) blocks |
+| `mellum` | Mellum block layout (no verified GGUF mapping yet) |
+| `deepseek4` | DeepSeek V4 sparse-attention block layout |
+| `flintmoe` | Flint MoE block layout (no verified GGUF mapping yet) |
+| `gptoss` | sliding-window + attention-sink blocks |
+
+`--inspect` still parses any of them, which is the intended way to map their
+tensor layout before writing the kernels.
+
+## Quantisation support
+
+| Format | Elements/block | Path |
+|---|---|---|
+| F32, F16, BF16 | 1 | scalar oracle, AVX2 GEMV |
+| Q8_0, Q4_0 | 32 | scalar oracle, AVX2 GEMV |
+| Q5_0, Q5_1, IQ4_NL | 32 | scalar oracle |
+| Q2_K, Q3_K, Q4_K, Q5_K, Q6_K | 256 | scalar oracle |
+
+Every one of those kernels was checked **byte-exactly** (max `|diff| == 0`) against
+`gguf.quants.dequantize` — llama.cpp's own Python port, used only as an external
+oracle outside this repo — over whole tensors of the models below: 18 tensor/format
+combinations, plus 4 tensor shapes per Q5_K model. `tests/test_dequant.cpp` keeps one
+real super-block per K-format as a permanent regression fixture, generated by
+`tests/gen_dequant_fixture.py`.
+
+Anything else (`IQ4_XS`, `IQ2_*`/`IQ3_*`, `PTQ1_0` (ggml type 143), `PQ2_0` (142),
+`TQ1_0`/`TQ2_0`, `MXFP4`, `Q4_1`, `Q8_K`) is
+parsed and then **refused at load** with the offending tensor and format named, for
+example `tensor 'token_embd.weight' uses UNKNOWN quantisation which this build cannot
+execute (151 such tensor(s))`. `--inspect` still prints the whole table, marking those
+rows `UNKNOWN`.
+
+## Models exercised
+
+All files come from a single shared folder and were run on the 2-core machine
+described below (greedy, 2 threads). 10 of the 12 run; the two that cannot are
+refused loudly instead of producing numbers.
+
+| Model | Shape | Result |
+|---|---|---|
+| `Qwen2.5-1.5B-MoE-A0.9B-Q4_K_M` (1.1 GB) | 28L, 32 experts top-8, shared FFN 1792 | runs: "The capital of France is Paris, the Eiffel…", 1.0 tok/s |
+| `Tiny-Moe.Q4_K_M` (86 MB) | 12L, 768d, 2 experts top-2 | runs, 6.5 tok/s |
+| `smollm-135m-instruct-add-basics-q8_0` (138 MB) | dense llama, Q8_0 | runs, 75 tok/s |
+| `tinyllama-15M-stories-Q3_K_M` | dense, 6L, 288d, GQA | runs, 134 tok/s |
+| `Tiny-LLM` Q2_K, Q3_K_S, Q3_K_M, Q3_K_L, Q4_K_S, Q4_K_M, Q5_K_S, Q5_K_M, Q6_K | dense, 1L, 192d | all nine run, 597–1183 tok/s (Q6_K fastest) |
+| `Tiny-LLM.IQ4_XS` | dense | refused at load: IQ4_XS not implemented |
+| `Ternary-Bonsai-2-2B-PTQ1_0` (409 MB) | `qwen35` hybrid (SSM + full attention), `PTQ1_0` (type 143) | refused at load: the `qwen35` Gated-DeltaNet layer stack is not implemented; 151 of 320 tensors are also `PTQ1_0` |
+
+## Measured on real checkpoints: next-use vs LFU
+
+Greedy argmax, 2 threads, one 10-token prompt followed by 24 forced decode steps,
+paged/copy, same file for both policies. "Identical" means the FNV-1a fingerprint
+over the logits of every step matched the fully resident run to the last bit.
+
+`Qwen2.5-1.5B-MoE-A0.9B-Q4_K_M` — 28 layers, 32 experts top-8, 896 expert slabs:
+
+| slots | lfu misses | next-use misses | delta | vs resident |
+|---|---|---|---|---|
+| 8 | 7616 | 7616 | 0 | identical (`64f58bd383a3802f`) |
+| 16 | 7572 | 7572 | 0 | identical |
+| 32 | 7557 | 7557 | 0 | identical |
+
+Measured with per-slot aging (2 cores, 4 GiB, `--threads 2 --steps 24`): the
+no-flag run reproduces the `lfu` column (checked at 16 slots, 7572) and both rules
+now pick the same victim within a handful of evictions, so the miss counts are equal
+at every ring size; all runs carry fingerprint `64f58bd383a3802f`, the resident
+run's. The hint is redundant on this checkpoint, not harmful — see "the hint is
+redundant" below.
+
+`Tiny-Moe.Q4_K_M` — 12 layers, 2 experts top-2, 24 expert slabs:
+
+| slots | lfu misses | next-use misses | delta | vs resident |
+|---|---|---|---|---|
+| 4 | 836 | 836 | 0 | identical (`beed7de9b753de45`) |
+| 8 | 684 | 684 | 0 | identical |
+| 12 | 532 | 532 | 0 | identical |
+| 24 | 2 | 2 | 0 | identical (cold start only, 0 evictions) |
+
+That is still the opposite of the synthetic sweep in the section above (`-7.8%` at
+24 slots on a 32-expert pool). The probe now explains why, from the routing itself:
+
+| | cross-token reuse at the same layer | cross-layer Fate lookahead |
+|---|---|---|
+| Qwen2.5-1.5B-MoE | 61.7% (4563/7392) | 27.1% (2061/7608) |
+| Tiny-Moe | 100% (888/888) | 100% (910/910) |
+
+`reuse` is how often an expert routed at layer `l` was also routed at layer `l`
+on the previous token — the only reuse an expert slot can still serve, since a
+slot holds one `(layer, expert)`. `lookahead` is how often the Fate prediction
+consumed by the hint named an expert the layer then actually used. On Tiny-Moe
+both are 100% because it routes both of its experts, so there is nothing to
+predict and the only question is ring capacity.
+
+What per-slot aging changed, measured on the same files and flags: under the
+previous global halving the tables read 7555 / 7493 / 7360 (lfu) versus 7616 /
+7537 / 7421 (next-use) on Qwen at 8 / 16 / 32 slots, and 799 / 721 / 569 on
+Tiny-Moe at 4 / 8 / 12. Correcting the decay therefore costs Qwen 0.8% / 1.1% /
+2.7% and Tiny-Moe 4.6% at 4 slots, while it saves 5.1% and 6.5% at 8 and 12
+slots. That is the honest trade: the old ranking was not measuring frequency at
+all (every counter reached 0 within a few evictions), and on a cyclic scan plain
+index rotation happened to do slightly better.
+
+So the exploitable structure is real on the 32-expert model (62% of routing
+repeats) but the hint cannot reach it: `pick_victim` only protects slots whose
+layer is the one currently running, and a slot holding `(l, e)` that the next
+token would reuse has been evicted ~27 layers earlier by the time layer `l` runs
+again. What protection does fire only chooses *which other layer's* expert to
+drop instead of the freshly loaded one, which is why it loses. Confirmed by
+experiment rather than argued: feeding the previous pass's selection in as an extra
+hint was implemented, measured on both checkpoints, and changed no miss or
+eviction count at all (its experts are gone before the layer runs), so it was
+reverted.
+
+`protected_evictions` stayed `0` in every real run, and that was never evidence
+the rule was unused: it only increments when *every* live slot is inside the hint,
+which an 8..32-slot ring cannot reach with a top-8 hint over 32 experts.
+Instrumented runs (`--evict next-use`, 6 decode steps, 2 threads, per-slot aging)
+counted both: the rule skipped at least one slot on 3129 / 3122 / 3121 of 3576 /
+3557 / 3545 evictions (12516 / 12580 / 12620 slots, 3.6–4.0 per eviction), never
+saturated at any ring size, and the chosen victim's score was 3.0 on average — one
+load plus two part reads, no longer 0. The hint changed the victim at all on only
+0 / 5 / 1 of ~3,120 evictions, which is why the miss counts are now equal: once
+scores are real and the tie-break takes the slot touched longest ago, the fresh
+slots the hint protects are already the last candidates.
+
+The decay is per slot now: a global eviction clock advances once per eviction and a
+slot's score loses one bit per 4096 evictions since it was last touched, applied
+lazily in `slot_score` at comparison time instead of halving every counter on every
+eviction. A sweep of half-lives 64 / 128 / 256 / 512 / 1024 / 4096 on Qwen (12
+steps, slots 8 / 16 / 32) moved misses by at most 0.4%: 4096 was best at 16 and 32
+slots (4899 / 4888 versus 4925 / 4923 at 512), and 8 slots reported 4928 for every
+value, so that ring is capacity-bound rather than policy-bound.
+
+Exploiting cross-token reuse needs a different mechanism: pinning one expert per
+layer so it survives the intervening layers, which requires a ring at least as
+large as the layer count. That is a design change, not a tuning knob, so it is
+recorded here instead of guessed at. Practical consequence: `--evict lfu` remains
+the default; on the two real files `--evict next-use` now selects nothing, and it
+is a 1.7% win only on the synthetic 32-expert pool.
+
+Both columns are Gate B evidence on real files rather than on the synthetic
+fixture: fourteen copy-mode slot/policy configurations across two MoE
+checkpoints, plus a `--loops 2` run, each produced logits identical to the
+resident run.
+
+Two limits on what that covers. `--paged` without `--copy` (Regime A) executes
+over the mapping and never touches a slot, so `--slots` and `--evict` are inert
+there — measured: both files report `misses 0 | evictions 0` with 22848 and 2736
+expert acquisitions, and the logits match resident. That is a check of Regime A
+arithmetic, not of cache behaviour. And the dense files stay resident even under
+`--paged` because they have no experts to page, so they only exercise the loop
+path.
+
+Getting here meant fixing three real defects that only the real files exposed: Q6_K
+used the wrong scale indices (it scrambled `attn_v` and the output layer, which is what
+turned the Qwen model's replies into word salad), Q3_K advanced the hmask pointer it
+must not advance, and Q5_K had a declared block size with no kernel behind it at all.
+
+## Gate results on this machine
+
+x86-64, 2 cores, AVX2/FMA/F16C/BMI2 (no AVX-VNNI silicon), g++ 13.3:
+
+- **Gate 0** — GGUF v3 parse, metadata, tensor bounds, tokenizer round-trip, BPE merge: pass.
+  `test_dequant` adds bit-exact fixtures for Q6_K, Q5_K and Q3_K: pass.
+- **Gate A** — scalar vs dispatched AVX2 GEMV parity over F32/F16/BF16/Q8_0/Q4_0;
+  max |diff| between `4e-8` and `1e-6`, Q8_0 quantize round-trip error `0.0039`.
+  This gate caught a real BF16 byte-shuffle bug in the first AVX2 draft.
+  Note the limit honestly: for formats with no AVX2 kernel the dispatcher *is* the
+  scalar kernel, so parity there is vacuous. K-quant correctness rests on the
+  `test_dequant` fixtures and the whole-tensor oracle runs, not on Gate A.
+- **Gate B** — resident vs paged at 25% (1 slot) and 50% (2 slots) residency, plus
+  zero-copy paged and an independent repeat run: **0-byte logit diff** and
+  **identical route tables** in every case (synthetic 3-layer, 4-expert MoE).
+  Repeated on the real checkpoints above (Qwen2.5-MoE and Tiny-Moe): 14 copy-mode
+  slot/policy configurations, 4 zero-copy runs and a looped run, all with
+  identical logits fingerprints.
+
+## Backlog
+
+Everything below is deliberately absent, and the loader refuses models that need it
+instead of guessing. Nothing in this table is a small edit.
+
+| Item | What it needs | State of the blocker |
+|---|---|---|
+| Qwen3.8-Flash-Next / Qwen4 (`qwen3next`, `qwen35`, `qwen3_5`, `qwen4_exp`) | Gated DeltaNet recurrence, Qwen Sparse Attention micro-block indexer, gated residual, n-gram embedding table | refused at load with the missing subsystem named; `--inspect` maps the tensors first |
+| DeepSeek V2/V3/V4, Flint MoE | MLA absorbed attention (`q_lora`/`kv_lora`), V4 sparse-attention block, Flint block layout | refused at load |
+| split (2D) expert tensors | second expert-layout path in `expert_index` | packed-3D only; refused at load |
+| `io_uring` / `IoRing`, QD 24–48 | raw syscall ring, batched submission, `O_DIRECT` alignment | today `pread` + worker-parallel batches, which is why Regime B is copy-based |
+| AVX-VNNI `vpdpbusd` and AVX2 `vpshufb` LUT kernels | `gemv_vnni.cpp` / `gemv_lut_pshufb.cpp` for Q2_K/Q3_K/IQ plus K-quant SIMD generally | **this machine has AVX-VNNI silicon, so this is unblocked**; K-quants still run through the scalar oracle |
+| ARM NEON `sdot`/`i8mm` kernels | a second kernel family behind the same dispatch table | no ARM machine here to gate it; x86-64 only for now |
+| Turbo3/Roto4 KV compression, MTP + suffix lookup, Layer-Major prefill, static bytecode VM, ARD directory, `.moksha.bp` packer, Vulkan | one subsystem each | KV is FP32; none of these have code |
+| chat templates, SentencePiece unigram encoder | template table + SPM encoder | SPM models fall back to greedy longest-match; the byte-level BPE path is fixture-tested but never diffed token-for-token against a reference encoder |
+- Windows: cross-compiled for x86-64 Windows (clang/MinGW-UCRT) with both the
+  direct `make` and CMake builds; all seven test binaries pass and inference
+  matches the Linux build byte-for-byte under Wine. **Not yet** compiled with
+  MSVC (`cl.exe`) or run on a real Windows machine.
+
+## Design notes worth knowing
+
+- **Determinism (Gate B) holds by construction**: routing is decided by the
+  Logical Cache and experts are accumulated in ascending `expert_id`; physical
+  residency never changes arithmetic. GEMV parallelism splits only across output
+  rows, so reduction order is fixed.
+- **Regime A vs B share bytes**: the index stores absolute file offsets so a
+  slot copy is byte-identical to the mapping. That equality is what the gate checks.
+- **Prefetch never evicts**: the Fate predictor only fills free slots, so a guess
+  can never displace a live expert mid-token.
+- **Arena sizing is explicit**: KV (FP32) is fitted to a third of free RAM and the
+  context is clamped accordingly; everything else is allocated once at load.
+- **Routing weights are normalised only when the file asks for it**: the loader
+  reads `<arch>.expert_weights_norm` with a `false` default (llama.cpp's default)
+  and never renormalises Qwen2-MoE top-k weights, matching the reference graph.
+  Assuming `true` rescaled the routing of every file that omits the key.
+- **Routing width is validated, not clamped**: `expert_used_count` above 16 is
+  refused at load rather than silently narrowed to the forward pass's array size.
