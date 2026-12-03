@@ -1,0 +1,198 @@
+// MOKSHA — roofline / throughput probe (Gate M0 helper).
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <vector>
+
+#include "core/telemetry.h"
+#include "core/topology.h"
+#include "vm/engine.h"
+
+using moksha::f32;
+using moksha::f64;
+using moksha::u32;
+using moksha::u64;
+
+namespace {
+
+u32 argmax(const f32* v, u32 n) {
+    u32 best = 0;
+    for (u32 i = 1; i < n; ++i) {
+        if (v[i] > v[best]) best = i;
+    }
+    return best;
+}
+
+// FNV-1a over the raw logits bytes. Two runs agree only if every logit bit
+// agrees, which is what "resident == paged" has to mean on a real file.
+u64 fnv1a(u64 h, const void* p, size_t n) {
+    const unsigned char* b = static_cast<const unsigned char*>(p);
+    for (size_t i = 0; i < n; ++i) {
+        h ^= b[i];
+        h *= 1099511628211ull;
+    }
+    return h;
+}
+
+}  // namespace
+
+int main(int argc, char** argv) {
+    const char* model = nullptr;
+    int threads = 1;
+    bool paged = false;
+    bool zero_copy = true;
+    int slots = 0;
+    int steps = 24;
+    int loops = 1;
+    int loop_begin = 0;
+    int loop_end = 0;
+    moksha::EvictPolicy evict = moksha::EvictPolicy::Lfu;
+
+    for (int i = 1; i < argc; ++i) {
+        const char* k = argv[i];
+        auto val = [&]() -> const char* { return i + 1 < argc ? argv[++i] : nullptr; };
+        if (std::strcmp(k, "--model") == 0) {
+            model = val();
+        } else if (std::strcmp(k, "--threads") == 0) {
+            const char* v = val();
+            if (v) threads = std::atoi(v);
+        } else if (std::strcmp(k, "--paged") == 0) {
+            paged = true;
+        } else if (std::strcmp(k, "--copy") == 0) {
+            zero_copy = false;
+        } else if (std::strcmp(k, "--slots") == 0) {
+            const char* v = val();
+            if (v) slots = std::atoi(v);
+        } else if (std::strcmp(k, "--steps") == 0) {
+            const char* v = val();
+            if (v) steps = std::atoi(v);
+        } else if (std::strcmp(k, "--evict") == 0) {
+            const char* v = val();
+            if (v && std::strcmp(v, "lfu") == 0) {
+                evict = moksha::EvictPolicy::Lfu;
+            } else if (v && std::strcmp(v, "next-use") == 0) {
+                evict = moksha::EvictPolicy::NextUse;
+            } else {
+                std::fprintf(stderr, "--evict expects next-use or lfu\n");
+                return 2;
+            }
+        } else if (std::strcmp(k, "--loops") == 0) {
+            const char* v = val();
+            if (v) loops = std::atoi(v);
+        } else if (std::strcmp(k, "--loop-begin") == 0) {
+            const char* v = val();
+            if (v) loop_begin = std::atoi(v);
+        } else if (std::strcmp(k, "--loop-end") == 0) {
+            const char* v = val();
+            if (v) loop_end = std::atoi(v);
+        } else {
+            std::fprintf(stderr, "unknown argument %s\n", k);
+            return 2;
+        }
+    }
+    if (!model) {
+        std::fprintf(stderr,
+                     "usage: moksha_bench --model M.gguf [--threads N] [--paged] [--copy] [--slots N]\n"
+                     "                    [--evict lfu|next-use] [--loops N] [--loop-begin N] [--loop-end N]\n"
+                     "                    [--steps N]\n");
+        return 2;
+    }
+
+    const moksha::Topology& topo = moksha::topology_detect();
+    char isa[128];
+    std::printf("cpu        %s (%u cores: %u P / %u E)\n", topo.model, topo.n_cores, topo.n_perf,
+                topo.n_eff);
+    std::printf("isa        %s\n", moksha::isa_string(topo.isa, isa, sizeof(isa)));
+    std::printf("memory     %.1f GiB total / %.1f GiB available\n",
+                static_cast<double>(topo.mem_total) / (1024.0 * 1024.0 * 1024.0),
+                static_cast<double>(topo.mem_available) / (1024.0 * 1024.0 * 1024.0));
+
+    moksha::EngineOpts o;
+    o.n_threads = static_cast<u32>(threads > 0 ? threads : 1);
+    o.paged = paged;
+    o.zero_copy = zero_copy;
+    o.slots = static_cast<u32>(slots > 0 ? slots : 0);
+    o.evict = evict;
+    o.loops = static_cast<u32>(loops > 0 ? loops : 1);
+    o.loop_begin = static_cast<u32>(loop_begin > 0 ? loop_begin : 0);
+    o.loop_end = static_cast<u32>(loop_end > 0 ? loop_end : 0);
+
+    moksha::Engine e;
+    char err[512];
+    if (!e.load(model, o, err, sizeof(err))) {
+        std::fprintf(stderr, "load failed: %s\n", err);
+        return 1;
+    }
+    const moksha::ModelConfig& c = e.config();
+    std::printf("model      %s | %uL | embd %u | %u experts top-%u | %s\n", c.arch, c.n_layer,
+                c.n_embd, c.n_expert, c.n_expert_used, e.store().paged() ? "paged" : "resident");
+    std::printf("kernels    %s\n", e.kernel_table().isa);
+
+    const char* prompt = "The quick brown fox jumps over the lazy dog.";
+    std::vector<moksha::u32> ids(std::strlen(prompt) + 16);
+    const moksha::u32 n = e.tokenizer().encode(prompt, ids.data(), static_cast<moksha::u32>(ids.size()));
+    const f64 t0 = moksha::now_s();
+    if (!e.prefill(ids.data(), n, err, sizeof(err))) {
+        std::fprintf(stderr, "prefill failed: %s\n", err);
+        return 1;
+    }
+    const f64 prefill_s = moksha::now_s() - t0;
+
+    u64 fp = 1469598103934665603ull;
+    fp = fnv1a(fp, e.logits(), sizeof(f32) * e.vocab());
+    const f64 t1 = moksha::now_s();
+    int decoded = 0;
+    std::vector<moksha::u32> picked;
+    for (int i = 0; i < steps; ++i) {
+        if (e.position() >= e.n_ctx()) break;
+        const moksha::u32 next = argmax(e.logits(), e.vocab());
+        if (e.tokenizer().is_eog(next)) break;
+        picked.push_back(next);
+        if (!e.eval(next, e.position())) break;
+        fp = fnv1a(fp, e.logits(), sizeof(f32) * e.vocab());
+        ++decoded;
+    }
+    const f64 decode_s = moksha::now_s() - t1;
+    const moksha::StoreStats& st = e.store().stats();
+
+    std::printf("prefill    %u tokens in %.3f s (%.2f tok/s)\n", n, prefill_s,
+                n / (prefill_s > 0 ? prefill_s : 1.0));
+    std::printf("decode     %d tokens in %.3f s (%.2f tok/s, %.1f ms/token)\n", decoded, decode_s,
+                decoded / (decode_s > 0 ? decode_s : 1.0),
+                1000.0 * decode_s / (decoded > 0 ? decoded : 1));
+    std::printf("experts    loads %llu | %.1f MiB | hits %llu | misses %llu | evictions %llu | "
+                "protected %llu\n",
+                (unsigned long long)st.loads.load(),
+                static_cast<double>(st.bytes_read.load()) / (1024.0 * 1024.0),
+                (unsigned long long)st.hits.load(), (unsigned long long)st.misses.load(),
+                (unsigned long long)st.evictions.load(),
+                (unsigned long long)st.protected_evictions.load());
+    std::printf("geometry   loops %u (span %u..%u) | kv slots %u\n", e.loops(), e.loop_begin(),
+                e.loop_end(), e.kv_slots());
+    const moksha::EngineStats& es = e.stats();
+    const double reuse = es.reuse_slots ? 100.0 * static_cast<double>(es.reuse_hits) /
+                                              static_cast<double>(es.reuse_slots)
+                                        : 0.0;
+    const double look = es.lookahead_slots ? 100.0 * static_cast<double>(es.lookahead_hits) /
+                                                 static_cast<double>(es.lookahead_slots)
+                                           : 0.0;
+    std::printf("hint       cross-token reuse %.1f%% (%llu/%llu) | cross-layer lookahead "
+                "%.1f%% (%llu/%llu)\n",
+                reuse, (unsigned long long)es.reuse_hits, (unsigned long long)es.reuse_slots,
+                look, (unsigned long long)es.lookahead_hits,
+                (unsigned long long)es.lookahead_slots);
+    std::printf("fingerprint %016llx | tokens", (unsigned long long)fp);
+    for (moksha::u32 t : picked) std::printf(" %u", t);
+    std::printf("\n");
+    std::printf(
+        "{\"kind\":\"m0\",\"prefill_tok_s\":%.2f,\"decode_tok_s\":%.2f,\"arena_mb\":%.1f,"
+        "\"kv_mb\":%.1f,\"loads\":%llu,\"bytes\":%llu,\"fp\":\"%016llx\",\"misses\":%llu,"
+        "\"evictions\":%llu}\n",
+        n / (prefill_s > 0 ? prefill_s : 1.0), decoded / (decode_s > 0 ? decode_s : 1.0),
+        static_cast<double>(e.stats().arena_bytes) / (1024.0 * 1024.0),
+        static_cast<double>(e.stats().kv_bytes) / (1024.0 * 1024.0),
+        (unsigned long long)st.loads.load(), (unsigned long long)st.bytes_read.load(),
+        (unsigned long long)fp, (unsigned long long)st.misses.load(),
+        (unsigned long long)st.evictions.load());
+    return 0;
+}
