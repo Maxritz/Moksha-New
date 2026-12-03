@@ -1,0 +1,166 @@
+// MOKSHA — Windows x86-64 PAL: VirtualAlloc, ReadFile-with-OVERLAPPED pread,
+// section mapping, GlobalMemoryStatusEx.
+#ifdef _WIN32
+
+#include "pal/pal.h"
+
+#include <fcntl.h>
+#include <io.h>
+#include <sys/stat.h>
+#include <windows.h>
+
+#include <cstring>
+
+namespace moksha::pal {
+namespace {
+HANDLE handle_of(int fd) {
+    return reinterpret_cast<HANDLE>(_get_osfhandle(fd));
+}
+}  // namespace
+
+void* vm_reserve(u64 bytes) {
+    if (!bytes) return nullptr;
+    return VirtualAlloc(nullptr, static_cast<SIZE_T>(bytes), MEM_RESERVE | MEM_COMMIT,
+                        PAGE_READWRITE);
+}
+
+bool vm_commit(void* p, u64 bytes) {
+    if (!p || !bytes) return false;
+    // Memory is already committed; touch the first page of every 2 MiB region
+    // through a benign read so large (THP-like) mappings are backed promptly.
+    volatile u8* q = static_cast<volatile u8*>(p);
+    for (u64 off = 0; off < bytes; off += 2ull * 1024 * 1024) (void)q[off];
+    return true;
+}
+
+void vm_release(void* p, u64 bytes) {
+    (void)bytes;
+    if (p) VirtualFree(p, 0, MEM_RELEASE);
+}
+
+u64 vm_page_size() {
+    static u64 cached = 0;
+    if (!cached) {
+        SYSTEM_INFO si;
+        GetSystemInfo(&si);
+        cached = si.dwPageSize ? si.dwPageSize : 4096u;
+    }
+    return cached;
+}
+
+u64 vm_round_up(u64 bytes) {
+    const u64 ps = vm_page_size();
+    return (bytes + ps - 1) / ps * ps;
+}
+
+int open_ro(const char* path) {
+    return _open(path, _O_RDONLY | _O_BINARY);
+}
+
+void close_fd(int fd) {
+    if (fd >= 0) _close(fd);
+}
+
+u64 file_size(int fd) {
+    if (fd < 0) return 0;
+    struct _stat64 st;
+    if (_fstat64(fd, &st) != 0) return 0;
+    return static_cast<u64>(st.st_size);
+}
+
+void* file_map_ro(int fd, u64 bytes) {
+    if (fd < 0 || !bytes) return nullptr;
+    HANDLE h = handle_of(fd);
+    if (h == INVALID_HANDLE_VALUE) return nullptr;
+    HANDLE m = CreateFileMappingW(h, nullptr, PAGE_READONLY, 0, 0, nullptr);
+    if (!m) return nullptr;
+    void* p = MapViewOfFile(m, FILE_MAP_READ, 0, 0, 0);
+    CloseHandle(m);  // the view keeps the section alive
+    return p;
+}
+
+void file_unmap(void* p, u64 bytes) {
+    (void)bytes;
+    if (p) UnmapViewOfFile(p);
+}
+
+i64 pread_exact(int fd, void* buf, u64 len, u64 off) {
+    HANDLE h = handle_of(fd);
+    if (h == INVALID_HANDLE_VALUE) return -1;
+    u8* dst = static_cast<u8*>(buf);
+    u64 done = 0;
+    while (done < len) {
+        OVERLAPPED ov;
+        std::memset(&ov, 0, sizeof(ov));
+        const u64 at = off + done;
+        ov.Offset = static_cast<DWORD>(at & 0xFFFFFFFFull);
+        ov.OffsetHigh = static_cast<DWORD>(at >> 32);
+        DWORD got = 0;
+        const DWORD want = static_cast<DWORD>(len - done > 0x7FFFFFFFull
+                                                  ? 0x7FFFFFFFull
+                                                  : (len - done));
+        if (!ReadFile(h, dst + done, want, &got, &ov)) {
+            if (GetLastError() == ERROR_HANDLE_EOF) break;
+            return -1;
+        }
+        if (got == 0) break;  // EOF
+        done += got;
+    }
+    return static_cast<i64>(done);
+}
+
+void advise_willneed(int fd, u64 off, u64 len) {
+    (void)fd;
+    (void)off;
+    (void)len;  // mapped pages are demand-paged; see advise_willneed_map
+}
+
+void advise_willneed_map(void* addr, u64 len) {
+    if (!addr || !len) return;
+#if defined(_WIN32_WINNT) && _WIN32_WINNT >= 0x0602
+    WIN32_MEMORY_RANGE_ENTRY entry;
+    entry.VirtualAddress = addr;
+    entry.NumberOfBytes = static_cast<SIZE_T>(len);
+    (void)PrefetchVirtualMemory(GetCurrentProcess(), 1, &entry, 0);
+#else
+    (void)addr;
+    (void)len;
+#endif
+}
+
+void advise_dontneed(void* addr, u64 len) {
+    (void)addr;
+    (void)len;  // read-only file views cannot be discarded portably
+}
+
+bool advise_supported() { return true; }
+
+u64 mem_total_bytes() {
+    MEMORYSTATUSEX ms;
+    ms.dwLength = sizeof(ms);
+    if (!GlobalMemoryStatusEx(&ms)) return 0;
+    return static_cast<u64>(ms.ullTotalPhys);
+}
+
+u64 mem_available_bytes() {
+    MEMORYSTATUSEX ms;
+    ms.dwLength = sizeof(ms);
+    if (!GlobalMemoryStatusEx(&ms)) return 0;
+    return static_cast<u64>(ms.ullAvailPhys);
+}
+
+void cpu_relax() {
+#if defined(_MSC_VER)
+    YieldProcessor();
+#else
+    __builtin_ia32_pause();
+#endif
+}
+
+void sleep_us(u32 us) {
+    Sleep((us + 999u) / 1000u);
+}
+
+}  // namespace moksha::pal
+
+#endif  // _WIN32

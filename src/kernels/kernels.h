@@ -1,0 +1,54 @@
+// MOKSHA — quantized GEMV kernel dispatch table + shared math primitives.
+#ifndef MOKSHA_KERNELS_KERNELS_H
+#define MOKSHA_KERNELS_KERNELS_H
+
+#include "core/types.h"
+
+namespace moksha::kern {
+
+// y[rows] = W[rows x cols] * x[cols]. W is in the given GGML quant format and
+// rows are contiguous (row r starts at w + r * row_bytes(cols)).
+using GemvFn = void (*)(const void* w, const f32* x, f32* y, u32 rows, u32 cols);
+
+struct KernelTable {
+    GemvFn gemv[32] = {nullptr};  // indexed by TensorType id
+    const char* isa = "scalar";
+    bool avx2 = false;
+    bool avx_vnni = false;
+};
+
+const KernelTable& table();
+
+bool has_gemv(TensorType t);
+void matvec(TensorType t, const void* w, const f32* x, f32* y, u32 rows, u32 cols);
+void matvec_scalar(TensorType t, const void* w, const f32* x, f32* y, u32 rows, u32 cols);
+// Scalar reference entry point for one type (used by the dispatch table + Gate A).
+GemvFn scalar_gemv(TensorType t);
+
+// Convert one row of `n` elements from `t` to f32 (n block aligned).
+void dequant_row(TensorType t, const void* src, f32* dst, u32 n);
+
+// AVX2 kernels (runtime dispatched; no AVX-512 anywhere).
+namespace avx2 {
+void gemv_f32(const void* w, const f32* x, f32* y, u32 rows, u32 cols);
+void gemv_f16(const void* w, const f32* x, f32* y, u32 rows, u32 cols);
+void gemv_bf16(const void* w, const f32* x, f32* y, u32 rows, u32 cols);
+void gemv_q8_0(const void* w, const f32* x, f32* y, u32 rows, u32 cols);
+void gemv_q4_0(const void* w, const f32* x, f32* y, u32 rows, u32 cols);
+}  // namespace avx2
+
+// Shared math -----------------------------------------------------------------
+f32 dot_f32(const f32* a, const f32* b, u32 n);
+void rmsnorm(f32* out, const f32* x, const f32* w, u32 n, f32 eps);
+void softmax_inplace(f32* x, u32 n);
+void swiglu(f32* out, const f32* gate, const f32* up, u32 n);
+void rope_inplace(f32* q, f32* k, u32 n_head, u32 n_head_kv, u32 head_dim, u32 pos,
+                  f32 theta);
+void vec_add(f32* dst, const f32* src, u32 n);
+void vec_scale(f32* dst, f32 s, u32 n);
+void vec_copy(f32* dst, const f32* src, u32 n);
+void quantize_q8_0_row(const f32* x, block_q8_0* out, u32 n);
+
+}  // namespace moksha::kern
+
+#endif  // MOKSHA_KERNELS_KERNELS_H

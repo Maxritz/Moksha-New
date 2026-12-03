@@ -1,0 +1,62 @@
+// MOKSHA — runtime kernel selection (CPUID/Win) with a scalar fallback.
+#include <cstdio>
+#include <cstring>
+
+#include "core/topology.h"
+#include "kernels/kernels.h"
+
+namespace moksha::kern {
+
+const KernelTable& table() {
+    static KernelTable t;
+    static bool init = false;
+    static char isa_buf[192];
+    if (init) return t;
+    init = true;
+
+    const Topology& topo = topology_detect();
+    for (u32 i = 0; i < 32; ++i) t.gemv[i] = nullptr;
+
+    const TensorType types[] = {TensorType::F32,   TensorType::F16,   TensorType::BF16,
+                                TensorType::Q8_0,  TensorType::Q4_0,  TensorType::Q5_0,
+                                TensorType::Q5_1,  TensorType::Q2_K,  TensorType::Q3_K,
+                                TensorType::Q4_K,  TensorType::Q5_K,  TensorType::Q6_K,
+                                TensorType::IQ4_NL};
+    for (TensorType ty : types) t.gemv[static_cast<u32>(ty)] = scalar_gemv(ty);
+
+    t.avx2 = cpu_has(kIsaAvx2) && cpu_has(kIsaFma);
+    t.avx_vnni = cpu_has(kIsaAvxVnni);
+    if (t.avx2) {
+        t.gemv[static_cast<u32>(TensorType::F32)] = avx2::gemv_f32;
+        t.gemv[static_cast<u32>(TensorType::F16)] = avx2::gemv_f16;
+        t.gemv[static_cast<u32>(TensorType::BF16)] = avx2::gemv_bf16;
+        t.gemv[static_cast<u32>(TensorType::Q8_0)] = avx2::gemv_q8_0;
+        t.gemv[static_cast<u32>(TensorType::Q4_0)] = avx2::gemv_q4_0;
+    }
+
+    char isa[96];
+    isa_string(topo.isa, isa, sizeof(isa));
+    std::snprintf(isa_buf, sizeof(isa_buf), "%s | gemv: %s", isa,
+                  t.avx2 ? "avx2+fma (f32/f16/bf16/q8_0/q4_0), scalar (q5_0/q5_1/q2_k/q3_k/q4_k/"
+                           "q5_k/q6_k/iq4_nl)"
+                         : "scalar");
+    t.isa = isa_buf;
+    return t;
+}
+
+bool has_gemv(TensorType t) {
+    const u32 id = static_cast<u32>(t);
+    return id < 32 && table().gemv[id] != nullptr;
+}
+
+void matvec(TensorType t, const void* w, const f32* x, f32* y, u32 rows, u32 cols) {
+    const u32 id = static_cast<u32>(t);
+    const KernelTable& k = table();
+    if (id < 32 && k.gemv[id]) {
+        k.gemv[id](w, x, y, rows, cols);
+        return;
+    }
+    matvec_scalar(t, w, x, y, rows, cols);
+}
+
+}  // namespace moksha::kern
