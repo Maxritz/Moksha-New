@@ -1,0 +1,85 @@
+# MOKSHA — direct single-command build (g++/clang++ on Linux, MinGW on Windows).
+CXX ?= g++
+CXXFLAGS ?= -O2 -std=c++20 -Wall -Wextra -Wno-unused-parameter
+# Header dependency tracking is mandatory: struct layout changes must rebuild
+# every translation unit that embeds the type (a stale mix corrupts the heap).
+DEPFLAGS := -MMD -MP
+INCLUDES := -Iinclude -Isrc -Itests
+BUILD := build
+LDLIBS := -lpthread
+
+# Windows toolchains (native MinGW make, or a *-w64-mingw32 / clang-cl cross
+# compiler) name their binaries *.exe and must link the C++ runtime statically:
+# the DLL form would require libc++/libunwind/winpthread DLLs beside the
+# executable, which contradicts the zero-dependency promise.
+ifneq (,$(or $(findstring mingw,$(CXX)),$(findstring windows-gnu,$(CXX)),$(findstring clang-cl,$(CXX))))
+  MOKSHA_WINDOWS := 1
+endif
+ifeq ($(OS),Windows_NT)
+  MOKSHA_WINDOWS := 1
+endif
+ifdef MOKSHA_WINDOWS
+  EXEEXT := .exe
+  LDLIBS += -static
+endif
+
+SRCS := $(wildcard src/core/*.cpp) $(wildcard src/pal/*.cpp) $(wildcard src/gguf/*.cpp) \
+        $(wildcard src/kernels/*.cpp) $(wildcard src/tokenizer/*.cpp) \
+        $(wildcard src/moe/*.cpp) $(wildcard src/kv/*.cpp) $(wildcard src/vm/*.cpp) \
+        src/moksha_api.cpp
+OBJS := $(patsubst %.cpp,$(BUILD)/%.o,$(SRCS))
+TESTS := test_gguf test_tokenizer test_dequant test_gateA test_gateB test_loop test_evict
+
+.PHONY: all test clean
+all: moksha_cli$(EXEEXT) moksha_bench$(EXEEXT) $(TESTS:%=%$(EXEEXT))
+
+$(BUILD)/%.o: %.cpp
+	@mkdir -p $(dir $@)
+	$(CXX) $(CXXFLAGS) $(DEPFLAGS) $(INCLUDES) -c $< -o $@
+
+-include $(OBJS:.o=.d)
+
+libmoksha.a: $(OBJS)
+	ar rcs $@ $(OBJS)
+
+moksha_cli$(EXEEXT): tools/moksha_cli.cpp libmoksha.a
+	$(CXX) $(CXXFLAGS) $(INCLUDES) $< libmoksha.a -o $@ $(LDLIBS)
+
+moksha_bench$(EXEEXT): tools/moksha_bench.cpp libmoksha.a
+	$(CXX) $(CXXFLAGS) $(INCLUDES) $< libmoksha.a -o $@ $(LDLIBS)
+
+test_gguf$(EXEEXT): tests/test_gguf.cpp libmoksha.a
+	$(CXX) $(CXXFLAGS) $(INCLUDES) $< libmoksha.a -o $@ $(LDLIBS)
+
+test_tokenizer$(EXEEXT): tests/test_tokenizer.cpp libmoksha.a
+	$(CXX) $(CXXFLAGS) $(INCLUDES) $< libmoksha.a -o $@ $(LDLIBS)
+
+test_dequant$(EXEEXT): tests/test_dequant.cpp libmoksha.a
+	$(CXX) $(CXXFLAGS) $(INCLUDES) $< libmoksha.a -o $@ $(LDLIBS)
+
+test_gateA$(EXEEXT): tests/test_gateA.cpp libmoksha.a
+	$(CXX) $(CXXFLAGS) $(INCLUDES) $< libmoksha.a -o $@ $(LDLIBS)
+
+test_gateB$(EXEEXT): tests/test_gateB.cpp libmoksha.a
+	$(CXX) $(CXXFLAGS) $(INCLUDES) $< libmoksha.a -o $@ $(LDLIBS)
+
+test_loop$(EXEEXT): tests/test_loop.cpp libmoksha.a
+	$(CXX) $(CXXFLAGS) $(INCLUDES) $< libmoksha.a -o $@ $(LDLIBS)
+
+test_evict$(EXEEXT): tests/test_evict.cpp libmoksha.a
+	$(CXX) $(CXXFLAGS) $(INCLUDES) $< libmoksha.a -o $@ $(LDLIBS)
+
+test: all
+	./test_gguf$(EXEEXT)
+	./test_tokenizer$(EXEEXT)
+	./test_dequant$(EXEEXT)
+	./test_gateA$(EXEEXT)
+	./test_gateB$(EXEEXT)
+	./test_loop$(EXEEXT)
+	./test_evict$(EXEEXT)
+
+clean:
+	rm -rf $(BUILD) libmoksha.a moksha_cli$(EXEEXT) moksha_bench$(EXEEXT) \
+	       $(TESTS:%=%$(EXEEXT)) *.gguf
+
+# Note: CMake handles header dependencies natively.
