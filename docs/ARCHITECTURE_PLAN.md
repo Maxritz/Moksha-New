@@ -3,6 +3,7 @@
 
 > **Target Hardware Baseline:**
 > - **Laptops (<16 GB RAM):** Intel Core Ultra 5 **135H** (Meteor Lake: Redwood Cove P + Crestmont E + LPE + Arc Xe-LPG iGPU) & **235U** (Arrow Lake: Lion Cove P + Skymont E + LPE + Xe-LPG+ iGPU). **Strict x86_64 ISA ceiling: AVX2 + FMA3 + F16C + AVX-VNNI (`vpdpbusd` 256-bit) + BMI2. Zero AVX-512. Zero AMX.**
+> - check for u225h cpu as well.
 > - **Phones (<12 GB RAM, down to 8 GB):** ARM64 (`ARMv8.2-A` NEON + `dotprod` `sdot`/`udot` + `fp16` + `vtbl` baseline; runtime dispatch to `ARMv8.6/v9` `i8mm` `smmla`/`ummla`) + Mobile Vulkan 1.3 UMA (Adreno / Immortalis / Mali).
 > - **Operating Systems:** Windows (Win32 `IoRing` / Overlapped IOCP), Linux (`io_uring` / `preadv`), Android (NDK `io_uring` / `preadv` + `lmkd` memory-pressure elasticity).
 > - **Stack:** **Orthodox C++20** (`-fno-exceptions -fno-rtti`, zero STL hot-path allocations, zero Python, zero `ggml`/`llama.cpp`/PyTorch/ONNX dependencies).
