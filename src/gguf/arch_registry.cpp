@@ -173,7 +173,7 @@ bool arch_resolve(const GgufFile& g, ModelConfig* cfg, char* err, u64 err_len) {
             cfg->n_head_dim = static_cast<u32>(q->ne[1] / cfg->n_head);
     }
     // nemotron_h: blk.0 is recurrent; scan for the first attention block's attn_q.
-    if (cfg->n_head_dim == 0 && indep_head) {
+    if (cfg->n_head_dim == 0 && std::strcmp(a, "nemotron_h") == 0) {
         for (u32 l = 0; l < cfg->n_layer && cfg->n_head_dim == 0; ++l) {
             char nm[64];
             std::snprintf(nm, sizeof(nm), "blk.%u.attn_q.weight", l);
