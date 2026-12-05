@@ -195,6 +195,8 @@ bool arch_resolve(const GgufFile& g, ModelConfig* cfg, char* err, u64 err_len) {
     // deepseek2 MLA: low-rank compressed KV.
     if (std::strcmp(a, "deepseek2") == 0) {
         cfg->is_mla = true;
+        cfg->router_sigmoid = true;
+        cfg->norm_topk_prob = true;
         arch_u32(g, a, "attention.kv_lora_rank", &cfg->kv_lora);
         arch_u32(g, a, "attention.key_length", &cfg->head_k);
         arch_u32(g, a, "attention.value_length", &cfg->head_v);

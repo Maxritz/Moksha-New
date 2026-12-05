@@ -43,6 +43,7 @@ struct ModelConfig {
     u32 n_rot = 0;            // rope dims within head_k
     u32 leading_dense = 0;    // first N layers are dense FFN (not MoE)
     bool is_mla = false;
+    bool router_sigmoid = false;  // DeepSeek-V2/V3 sigmoid gating (not softmax)
     // qwen35 Gated DeltaNet (linear attention) hybrid.
     bool is_qwen35 = false;
     u32 full_attn_interval = 4;  // every Nth layer is full attention

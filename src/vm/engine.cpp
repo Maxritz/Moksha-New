@@ -239,7 +239,9 @@ bool Engine::load(const char* path, const EngineOpts& opts, char* err, u64 err_l
         mla_acc_ = arena_.alloc_array<f32>((u64)cfg_.n_head * cfg_.kv_lora);
         mla_kvc_ = arena_.alloc_array<f32>(cfg_.kv_lora + cfg_.n_rot);
         mla_scores_ = arena_.alloc_array<f32>((u64)n_ctx_ * nt);
-        if (!mla_cache_ || !mla_qabs_ || !mla_acc_ || !mla_kvc_ || !mla_scores_)
+        const u32 nope_mla = cfg_.head_k - cfg_.n_rot;
+        mla_wb_ = arena_.alloc_array<f32>((u64)std::max<u32>(nope_mla, cfg_.head_v) * cfg_.kv_lora);
+        if (!mla_cache_ || !mla_qabs_ || !mla_acc_ || !mla_kvc_ || !mla_scores_ || !mla_wb_)
             return fail("out of arena for MLA cache/scratch");
     }
 
@@ -353,7 +355,7 @@ void Engine::unload() {
     pred_ = nullptr;
     route_lists_ = nullptr;
     route_counts_ = nullptr;
-    mla_cache_ = mla_qabs_ = mla_acc_ = mla_kvc_ = mla_scores_ = nullptr;
+    mla_cache_ = mla_qabs_ = mla_acc_ = mla_kvc_ = mla_scores_ = mla_wb_ = nullptr;
     qg_full_ = ssm_qkv_ = ssm_z_ = ssm_beta_ = ssm_alpha_ = ssm_g_ = nullptr;
     ssm_q_ = ssm_k_ = ssm_v_ = ssm_o_ = nullptr;
     conv_state_ = ssm_state_ = nullptr;
@@ -681,7 +683,12 @@ bool Engine::moe(u32 layer, const f32* xin) {
     for (u32 d = 0; d < cfg_.n_expert; ++d) {
         if (!std::isfinite(router_[d])) router_[d] = 0.0f;
     }
-    kern::softmax_inplace(router_, cfg_.n_expert);
+    if (cfg_.router_sigmoid) {
+        // DeepSeek-V2/V3: per-expert sigmoid gate (no cross-expert normalisation).
+        for (u32 d = 0; d < cfg_.n_expert; ++d) router_[d] = 1.0f / (1.0f + std::exp(-router_[d]));
+    } else {
+        kern::softmax_inplace(router_, cfg_.n_expert);
+    }
 
     u32 k = cfg_.n_expert_used ? cfg_.n_expert_used : 1;
     if (k > cfg_.n_expert) k = cfg_.n_expert;
@@ -831,12 +838,12 @@ bool Engine::forward_mla(u32 token, u32 pos) {
         // partial RoPE on q_pe (last n_rot dims of each head)
         for (u32 h = 0; h < cfg_.n_head; ++h) {
             f32* qpe = q_ + (u64)h * hk + nope;
-            kern::rope_inplace(qpe, qpe, 1, 1, kr, pos, cfg_.rope_theta);
+            kern::rope_inplace(qpe, qpe, 1, 0, kr, pos, cfg_.rope_theta);  // rope q only (k arg unused)
         }
         // kv_cmpr_pe = Wkv_a·xb  [kv_lora + n_rot]
         gemv(L.wkv_a.t, L.wkv_a.p, xb_, mla_kvc_, kl + kr, cfg_.n_embd);
         // RoPE k_pe (single shared head)
-        kern::rope_inplace(mla_kvc_ + kl, mla_kvc_ + kl, 1, 1, kr, pos, cfg_.rope_theta);
+        kern::rope_inplace(mla_kvc_ + kl, mla_kvc_ + kl, 1, 0, kr, pos, cfg_.rope_theta);
         // store compressed KV for this position
         f32* dst = mla_cache_ + ((u64)kv_slot * n_ctx_ + pos) * (kl + kr);
         std::memcpy(dst, mla_kvc_, (u64)(kl + kr) * sizeof(f32));
@@ -864,11 +871,12 @@ bool Engine::forward_mla(u32 token, u32 pos) {
 
 void Engine::mla_attention(u32 kv_slot, u32 pos, const Layer& L) {
     const u32 nope = cfg_.head_k - cfg_.n_rot, hk = cfg_.head_k, hvv = cfg_.head_v, kr = cfg_.n_rot, kl = cfg_.kv_lora;
-    const u32 kvb_cols = cfg_.n_head * (nope + hvv);
-    const u64 wkv_b_row = type_row_bytes(L.wkv_b.t, kvb_cols);
+    // Wkv_b is [ne0=kv_lora, ne1=kvb_cols] (row-major: out*kv_lora + r).
+    const u64 wkv_b_row = type_row_bytes(L.wkv_b.t, kl);  // bytes for one out-row (kv_lora elems)
     const u8* wb = (const u8*)L.wkv_b.p;
     const u32 n = pos + 1;
     const f32 scale = 1.0f / std::sqrt((f32)hk);
+    f32* tmp = mla_wb_;  // [max(nope,hvv) * kl] dequant scratch
     for (u32 h = 0; h < cfg_.n_head; ++h) {
         const f32* qh = q_ + (u64)h * hk;
         const f32* q_nope = qh;
@@ -876,10 +884,15 @@ void Engine::mla_attention(u32 kv_slot, u32 pos, const Layer& L) {
         f32* qabs = mla_qabs_ + (u64)h * kl;
         f32* acc = mla_acc_ + (u64)h * kl;
         f32* sc = mla_scores_;  // serial: single buffer
-        // q_absorbed = Wkv_b_k[h] · q_nope
+        // q_absorbed[r] = sum_d Wkv_b_k[h][d][r] * q_nope[d]; dequant the nope k-rows.
+        for (u32 d = 0; d < nope; ++d) {
+            const u8* wrow = wb + (u64)(h * (nope + hvv) + d) * wkv_b_row;
+            kern::dequant_row(L.wkv_b.t, wrow, tmp + (u64)d * kl, kl);
+        }
         for (u32 r = 0; r < kl; ++r) {
-            const f32* wrow = (const f32*)(wb + (u64)r * wkv_b_row);
-            qabs[r] = kern::dot_f32(wrow + h * (nope + hvv), q_nope, nope);
+            f32 s = 0.0f;
+            for (u32 d = 0; d < nope; ++d) s += tmp[(u64)d * kl + r] * q_nope[d];
+            qabs[r] = s;
         }
         for (u32 t = 0; t < n; ++t) {
             const f32* ct = mla_cache_ + ((u64)kv_slot * n_ctx_ + t) * (kl + kr);
@@ -892,13 +905,15 @@ void Engine::mla_attention(u32 kv_slot, u32 pos, const Layer& L) {
             const f32* ct = mla_cache_ + ((u64)kv_slot * n_ctx_ + t) * (kl + kr);
             for (u32 r = 0; r < kl; ++r) acc[r] += p * ct[r];
         }
+        // out[h][d_v] = sum_r acc[r] * Wkv_b_v[h][d_v][r]; dequant the hvv v-rows.
+        for (u32 d = 0; d < hvv; ++d) {
+            const u8* wrow = wb + (u64)(h * (nope + hvv) + nope + d) * wkv_b_row;
+            kern::dequant_row(L.wkv_b.t, wrow, tmp + (u64)d * kl, kl);
+        }
         f32* oh = attn_ + (u64)h * hvv;
-        for (u32 d = 0; d < hvv; ++d) oh[d] = 0.0f;
-        for (u32 r = 0; r < kl; ++r) {
-            const f32 a = acc[r];
-            const f32* wrow = (const f32*)(wb + (u64)r * wkv_b_row);
-            const f32* wv = wrow + h * (nope + hvv) + nope;
-            for (u32 d = 0; d < hvv; ++d) oh[d] += a * wv[d];
+        for (u32 d = 0; d < hvv; ++d) {
+            const f32* wv = tmp + (u64)d * kl;
+            oh[d] = kern::dot_f32(acc, wv, kl);
         }
     }
 }

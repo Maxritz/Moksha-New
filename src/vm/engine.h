@@ -189,6 +189,7 @@ class Engine {
     f32* mla_acc_ = nullptr;     // [n_head * kv_lora] weighted kv_cmpr accumulator
     f32* mla_kvc_ = nullptr;     // [kv_lora + n_rot] kv_cmpr_pe scratch
     f32* mla_scores_ = nullptr;  // [n_workers * n_ctx] MLA scores
+    f32* mla_wb_ = nullptr;      // [max(nope,head_v) * kv_lora] Wkv_b dequant scratch
     // qwen35 Gated DeltaNet scratch + recurrent state.
     f32* qg_full_ = nullptr;     // [2 * n_head * head_dim] full-attn Q+gate
     f32* ssm_qkv_ = nullptr;     // [conv_dim] fused qkv_mixed
