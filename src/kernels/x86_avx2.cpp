@@ -204,6 +204,26 @@ MOKSHA_AVX2 void gemv_q4_0(const void* w, const f32* x, f32* y, u32 rows, u32 co
 // Q4_K GEMV. Matches ref_scalar's dequant exactly: 4 chunks of 64 elements;
 // per chunk two 32-wide sub-blocks (lo nibbles scaled by d1-dmin*m1, hi nibbles
 // by d2-dmin*m2), scales from the packed 6-bit q4k_scale_min layout.
+MOKSHA_AVX2 void gemv_q4_1(const void* w, const f32* x, f32* y, u32 rows, u32 cols) {
+    const block_q4_1* W = static_cast<const block_q4_1*>(w);
+    const u32 nb = cols / QK;
+    for (u32 r = 0; r < rows; ++r) {
+        const block_q4_1* row = W + static_cast<u64>(r) * nb;
+        f32 acc = 0.0f;
+        for (u32 b = 0; b < nb; ++b) {
+            const f32 d = half_to_float(row[b].d);
+            const f32 m = half_to_float(row[b].m);
+            const f32* xb = x + static_cast<u64>(b) * QK;
+            for (u32 j = 0; j < QK / 2; ++j) {
+                const u8 q = row[b].qs[j];
+                acc += (f32(q & 0x0F) * d + m) * xb[j];
+                acc += (f32(q >> 4) * d + m) * xb[j + QK / 2];
+            }
+        }
+        y[r] = acc;
+    }
+}
+
 MOKSHA_AVX2 void gemv_q4_K(const void* w, const f32* x, f32* y, u32 rows, u32 cols) {
     const block_q4_K* W = static_cast<const block_q4_K*>(w);
     const u32 nb = cols / QK_K;

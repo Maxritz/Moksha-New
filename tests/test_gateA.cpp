@@ -117,6 +117,25 @@ int main() {
         parity("q4_0", TensorType::Q4_0, w.data(), x, rows, cols);
     }
     {
+        const u32 nb = cols / QK;
+        std::vector<block_q4_1> w(rows * nb);
+        for (u32 r = 0; r < rows * nb; ++r) {
+            w[r].d = float_to_half(0.03f);
+            w[r].m = float_to_half(0.01f);
+            for (u32 j = 0; j < QK / 2; ++j) w[r].qs[j] = static_cast<u8>(rng.next() & 0xFF);
+        }
+        parity("q4_1", TensorType::Q4_1, w.data(), x, rows, cols);
+    }
+    {
+        const u32 nb = cols / QK2_0;
+        std::vector<block_q2_0> w(rows * nb);
+        for (u32 r = 0; r < rows * nb; ++r) {
+            w[r].d = float_to_half(0.03f);
+            for (u32 j = 0; j < QK2_0 / 4; ++j) w[r].qs[j] = static_cast<u8>(rng.next() & 0xFF);
+        }
+        parity("q2_0", TensorType::Q2_0, w.data(), x, rows, cols);
+    }
+    {
         // K-quants: one super-block per row, so cols = 256.
         const u32 krows = 4, kcols = QK_K;
         std::vector<f32> kx(kcols);
@@ -289,3 +308,4 @@ int main() {
     std::printf(g_fails ? "test_gateA: FAILED (%d)\n" : "test_gateA: PASSED\n", g_fails);
     return g_fails ? 1 : 0;
 }
+

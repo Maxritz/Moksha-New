@@ -43,6 +43,33 @@ void dequant_row(TensorType t, const void* src, f32* dst, u32 n) {
             }
             return;
         }
+        case TensorType::Q4_1: {
+            const block_q4_1* b = static_cast<const block_q4_1*>(src);
+            for (u32 i = 0; i < n / QK; ++i) {
+                const f32 d = half_to_float(b[i].d);
+                const f32 m = half_to_float(b[i].m);
+                for (u32 j = 0; j < QK / 2; ++j) {
+                    dst[i * QK + j] = f32(b[i].qs[j] & 0x0F) * d + m;
+                    dst[i * QK + j + QK / 2] = f32(b[i].qs[j] >> 4) * d + m;
+                }
+            }
+            return;
+        }
+        case TensorType::Q2_0: {
+            const block_q2_0* b = static_cast<const block_q2_0*>(src);
+            for (u32 i = 0; i < n / QK2_0; ++i) {
+                const f32 d = half_to_float(b[i].d);
+                f32* y = dst + static_cast<u64>(i) * QK2_0;
+                for (u32 j = 0; j < QK2_0 / 4; ++j) {
+                    const u8 q = b[i].qs[j];
+                    y[j * 4 + 0] = (f32(i32(q & 3) - 1)) * d;
+                    y[j * 4 + 1] = (f32(i32((q >> 2) & 3) - 1)) * d;
+                    y[j * 4 + 2] = (f32(i32((q >> 4) & 3) - 1)) * d;
+                    y[j * 4 + 3] = (f32(i32((q >> 6) & 3) - 1)) * d;
+                }
+            }
+            return;
+        }
         case TensorType::Q5_0: {
             const block_q5_0* b = static_cast<const block_q5_0*>(src);
             for (u32 i = 0; i < n / QK; ++i) {
@@ -565,6 +592,38 @@ f32 dot_f32(const f32* a, const f32* b, u32 n) {
 
 void matvec_scalar(TensorType t, const void* w, const f32* x, f32* y, u32 rows, u32 cols) {
     switch (t) {
+        case TensorType::Q4_1: {
+            const block_q4_1* W = static_cast<const block_q4_1*>(w);
+            const u32 nb = cols / QK;
+            f32 buf[QK_K];
+            for (u32 r = 0; r < rows; ++r) {
+                const block_q4_1* row = W + static_cast<u64>(r) * nb;
+                f32 acc = 0.0f;
+                for (u32 b = 0; b < nb; ++b) {
+                    dequant_row(TensorType::Q4_1, &row[b], buf, QK);
+                    const f32* xb = x + static_cast<u64>(b) * QK;
+                    for (u32 j = 0; j < QK; ++j) acc += buf[j] * xb[j];
+                }
+                y[r] = acc;
+            }
+            return;
+        }
+        case TensorType::Q2_0: {
+            const block_q2_0* W = static_cast<const block_q2_0*>(w);
+            const u32 nb = cols / QK2_0;
+            f32 buf[QK_K];
+            for (u32 r = 0; r < rows; ++r) {
+                const block_q2_0* row = W + static_cast<u64>(r) * nb;
+                f32 acc = 0.0f;
+                for (u32 b = 0; b < nb; ++b) {
+                    dequant_row(TensorType::Q2_0, &row[b], buf, QK2_0);
+                    const f32* xb = x + static_cast<u64>(b) * QK2_0;
+                    for (u32 j = 0; j < QK2_0; ++j) acc += buf[j] * xb[j];
+                }
+                y[r] = acc;
+            }
+            return;
+        }
         case TensorType::F32: {
             const f32* W = static_cast<const f32*>(w);
             for (u32 r = 0; r < rows; ++r) {
@@ -744,6 +803,20 @@ GemvFn scalar_gemv(TensorType t) {
         case TensorType::Q4_0:
             return [](const void* w, const f32* x, f32* y, u32 r, u32 c) {
                 matvec_scalar(TensorType::Q4_0, w, x, y, r, c);
+            };
+        case TensorType::Q4_1:
+            return [](const void* w, const f32* x, f32* y, u32 r, u32 c) {
+                gemv_generic<block_q4_1>(w, x, y, r, c, QK,
+                                         [](const block_q4_1& b, f32* o) {
+                                             dequant_row(TensorType::Q4_1, &b, o, QK);
+                                         });
+            };
+        case TensorType::Q2_0:
+            return [](const void* w, const f32* x, f32* y, u32 r, u32 c) {
+                gemv_generic<block_q2_0>(w, x, y, r, c, QK2_0,
+                                         [](const block_q2_0& b, f32* o) {
+                                             dequant_row(TensorType::Q2_0, &b, o, QK2_0);
+                                         });
             };
         case TensorType::Q4_K:
             return [](const void* w, const f32* x, f32* y, u32 r, u32 c) {

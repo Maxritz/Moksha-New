@@ -32,6 +32,7 @@ const KernelTable& table() {
         t.gemv[static_cast<u32>(TensorType::BF16)] = avx2::gemv_bf16;
         t.gemv[static_cast<u32>(TensorType::Q8_0)] = avx2::gemv_q8_0;
         t.gemv[static_cast<u32>(TensorType::Q4_0)] = avx2::gemv_q4_0;
+                t.gemv[static_cast<u32>(TensorType::Q4_1)] = avx2::gemv_q4_1;
         t.gemv[static_cast<u32>(TensorType::Q4_K)] = avx2::gemv_q4_K;
         t.gemv[static_cast<u32>(TensorType::Q6_K)] = avx2::gemv_q6_K;
         t.gemv[static_cast<u32>(TensorType::Q5_K)] = avx2::gemv_q5_K;

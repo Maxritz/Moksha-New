@@ -35,6 +35,7 @@ void gemv_f16(const void* w, const f32* x, f32* y, u32 rows, u32 cols);
 void gemv_bf16(const void* w, const f32* x, f32* y, u32 rows, u32 cols);
 void gemv_q8_0(const void* w, const f32* x, f32* y, u32 rows, u32 cols);
 void gemv_q4_0(const void* w, const f32* x, f32* y, u32 rows, u32 cols);
+void gemv_q4_1(const void* w, const f32* x, f32* y, u32 rows, u32 cols);
 void gemv_q4_K(const void* w, const f32* x, f32* y, u32 rows, u32 cols);
 void gemv_q6_K(const void* w, const f32* x, f32* y, u32 rows, u32 cols);
 void gemv_q5_K(const void* w, const f32* x, f32* y, u32 rows, u32 cols);

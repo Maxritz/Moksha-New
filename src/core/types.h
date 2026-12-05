@@ -27,6 +27,7 @@ constexpr u32 QK = 32;      // elements per classic quant block
 constexpr u32 QK_K = 256;   // elements per K-quant super-block
 constexpr u32 QK_NVFP4 = 64;  // elements per NVFP4 block
 constexpr u32 QK1_0 = 128;    // elements per Q1_0 block
+constexpr u32 QK2_0 = 64;     // elements per Q2_0 block
 constexpr u64 kCacheLine = 64;
 constexpr u64 kSector = 4096;  // expert extent alignment (page / NVMe sector)
 
@@ -118,6 +119,21 @@ struct block_q4_0 {
     u8 qs[QK / 2];  // 32 nibbles, low half first
 };
 static_assert(sizeof(block_q4_0) == 18, "block_q4_0 layout");
+
+// Q4_1: 32 elements, 20 bytes. fp16 scale + min + 16 nibble bytes.
+struct block_q4_1 {
+    u16 d;
+    u16 m;
+    u8 qs[QK / 2];
+};
+static_assert(sizeof(block_q4_1) == 20, "block_q4_1 layout");
+
+// Q2_0: 64 elements, 18 bytes. fp16 scale + 16 bytes (4 2-bit codes each).
+struct block_q2_0 {
+    u16 d;
+    u8 qs[QK2_0 / 4];
+};
+static_assert(sizeof(block_q2_0) == 18, "block_q2_0 layout");
 
 struct block_q5_0 {
     u16 d;        // fp16 scale
@@ -316,6 +332,7 @@ enum class TensorType : u32 {
     MXFP4 = 39,
     NVFP4 = 40,
     Q1_0 = 41,
+    Q2_0 = 42,
     TQ1_0 = 34,
     TQ2_0 = 35,
     Unknown = 0xFFFFFFFFu,
@@ -327,6 +344,7 @@ inline const char* type_name(TensorType t) {
         case TensorType::F16: return "F16";
         case TensorType::Q4_0: return "Q4_0";
         case TensorType::Q4_1: return "Q4_1";
+        case TensorType::Q2_0: return "Q2_0";
         case TensorType::Q5_0: return "Q5_0";
         case TensorType::Q5_1: return "Q5_1";
         case TensorType::Q8_0: return "Q8_0";
@@ -381,6 +399,7 @@ inline u32 type_block_elems(TensorType t) {
         case TensorType::Q1_0: return QK1_0;
         case TensorType::TQ1_0: return QK_K;
         case TensorType::TQ2_0: return QK_K;
+        case TensorType::Q2_0: return QK2_0;
         default: return 0;
     }
 }
@@ -413,6 +432,7 @@ inline u32 type_block_bytes(TensorType t) {
         case TensorType::Q1_0: return 18;
         case TensorType::TQ1_0: return 54;
         case TensorType::TQ2_0: return 66;
+        case TensorType::Q2_0: return 18;
         default: return 0;
     }
 }
@@ -431,6 +451,8 @@ inline bool type_supported(TensorType t) {
         case TensorType::F16:
         case TensorType::BF16:
         case TensorType::Q4_0:
+        case TensorType::Q4_1:
+        case TensorType::Q2_0:
         case TensorType::Q5_0:
         case TensorType::Q5_1:
         case TensorType::Q8_0:
