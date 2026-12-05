@@ -84,6 +84,8 @@ class GgufFile {
     const GgufKv* kv(const char* key) const;
     const GgufTensor* tensor(const char* name) const;
     const GgufTensor* tensor_index(u32 i) const { return i < n_tensors_ ? &tensors_[i] : nullptr; }
+    // gptoss_moe uses HF-style names; map blk.N.<suffix> to the HF equivalent.
+    const GgufTensor* hf_alias(const char* name) const;
 
     // Typed metadata helpers (return false when missing or wrong type).
     bool get_u32(const char* key, u32* out) const;

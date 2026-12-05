@@ -285,6 +285,46 @@ const GgufTensor* GgufFile::tensor(const char* name) const {
     for (u64 i = 0; i < n_tensors_; ++i) {
         if (tensors_[i].name.view() == name) return &tensors_[i];
     }
+    return hf_alias(name);
+}
+
+// gptoss_moe (and some superexpert GGUFs) keep HF tensor names. Map the standard
+// GGUF `blk.N.<suffix>` / top-level names to their HF equivalents.
+const GgufTensor* GgufFile::hf_alias(const char* name) const {
+    if (!name || !tensors_) return nullptr;
+    char hf[200];
+    int N = -1;
+    char suf[80] = {0};
+    if (std::sscanf(name, "blk.%d.%79s", &N, suf) == 2) {
+        struct Map { const char* g; const char* h; };
+        static const Map m[] = {
+            {"attn_q.weight", "self_attn.q_proj.weight"},
+            {"attn_k.weight", "self_attn.k_proj.weight"},
+            {"attn_v.weight", "self_attn.v_proj.weight"},
+            {"attn_output.weight", "self_attn.o_proj.weight"},
+            {"attn_sinks.weight", "self_attn.sinks.weight"},
+            {"attn_norm.weight", "input_layernorm.weight"},
+            {"ffn_norm.weight", "post_attention_layernorm.weight"},
+            {"ffn_gate.weight", "mlp.gate_proj.weight"},
+            {"ffn_up.weight", "mlp.up_proj.weight"},
+            {"ffn_down.weight", "mlp.down_proj.weight"},
+        };
+        for (const Map& e : m) {
+            if (std::strcmp(suf, e.g) == 0) {
+                std::snprintf(hf, sizeof(hf), "model.layers.%d.%s", N, e.h);
+                for (u64 i = 0; i < n_tensors_; ++i)
+                    if (tensors_[i].name.view() == hf) return &tensors_[i];
+                return nullptr;
+            }
+        }
+        return nullptr;
+    }
+    if (std::strcmp(name, "token_embd.weight") == 0) std::snprintf(hf, sizeof(hf), "model.embed_tokens.weight");
+    else if (std::strcmp(name, "output_norm.weight") == 0) std::snprintf(hf, sizeof(hf), "model.norm.weight");
+    else if (std::strcmp(name, "output.weight") == 0) std::snprintf(hf, sizeof(hf), "lm_head.weight");
+    else return nullptr;
+    for (u64 i = 0; i < n_tensors_; ++i)
+        if (tensors_[i].name.view() == hf) return &tensors_[i];
     return nullptr;
 }
 

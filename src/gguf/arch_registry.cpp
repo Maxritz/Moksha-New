@@ -13,7 +13,7 @@ namespace {
 // listed below and rejected with its missing subsystem named.
 const char* kSupported[] = {"llama", "mistral",  "qwen2",    "qwen3",   "qwen2moe",
                            "qwen3moe", "mixtral", "olmoe", "gpt-oss", "deepseek2", "qwen35",
-                           "nemotron_h"};
+                           "nemotron_h", "gptoss_moe"};
 
 struct ArchRequirement {
     const char* arch;
