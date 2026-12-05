@@ -387,3 +387,37 @@ All 8 test binaries PASS after T1+T7+T3(13 formats)+T6+T8(4 formats)+T11+T12+RAM
 **Zen3-specific plan:** real int8/4-bit speedup on this box must come from AVX2
 (`vpmaddubsw`/`vpshufb`), not VNNI; cold-expert `prefetch`/`stream_load` and 2 MB huge pages are
 the decode wins; the 16 identical cores validate flat work-queue scaling (T6).
+
+---
+
+## 11. Arch implementation research (authoritative specs, from cloned llama.cpp + HF)
+
+Cloned `ggml-org/llama.cpp` (all `src/models/*.cpp` builders) + PrismML docs. Specs below are
+implementation-ready; the remaining work is the forward-pass code + validation loop on the huge files.
+
+### deepseek2 MLA (e.g. DeepSeek-Coder-V2-Lite 9.6 GB)
+Hparams: n_embd 2048, n_head 16, kv_lora 512, head_k 192 (nope 128 + rope 64), head_v 128, n_rot 64,
+n_expert 64 top-6, leading_dense 1, ffn 10944, expert_ffn 1408, ctx 163840, YaRN factor 40 / orig 4096 / logmul 0.0707.
+Tensors: `attn_q.weight`[n_embd×n_head*head_k], `attn_kv_a_mqa.weight`[n_embd×(kv_lora+rope)],
+`attn_kv_a_norm.weight`[kv_lora], `attn_kv_b.weight`[kv_lora×n_head*(nope+head_v)], `attn_output.weight`.
+Forward (MHA form): q=Wq·x → split q_nope/q_pe, RoPE(q_pe); kv_cmpr_pe=Wkv_a·x → split kv_cmpr[kv_lora]/k_pe, RoPE(k_pe);
+kv=Wkv_b·kv_cmpr → per-head k_nope/v; K=concat(k_nope,k_pe); softmax(q·K/√head_k)·V; ·Wo.
+KV cache stores compressed (kv_cmpr + k_pe) per position; expand via Wkv_b on read.
+
+### qwen35 Gated DeltaNet (Qwen3.5/3.6/Next)
+Hybrid: ~75% linear (Gated DeltaNet) + 25% full attention (every 4th layer). Per linear layer:
+`attn_qkv`/`attn_gate` (or fused `attn_qkv_gate`), `ssm_conv1d`[dconv×conv_dim], `ssm_dt`[dt_rank],
+`ssm_a`[dt_rank], `ssm_alpha`/`ssm_beta`[n_embd×n_v_heads], `ssm_norm`[head_v], `ssm_out`[value_dim×n_embd].
+Forward: qkv_mixed = Wqkv·x; conv1d (causal, dconv=4) over qkv; split q,k,v; L2-norm q,k;
+alpha=exp(-A·softplus(a+dt)); beta=sigmoid(b); per-head gated delta rule:
+S=alpha·S; err=v−Sᵀk; S+=beta·k·errᵀ; o=Sᵀq; gated RMSNorm(o,z); ·Wout. M-RoPE (text→RoPE).
+
+### nemotron / mamba2
+Mamba2 fused selective scan (state per layer); `ssm_*` tensors + A/D params. Needs the fused scan kernel.
+
+### Bonsai ternary (PrismML): PTQ1_0 (type 143) = group-128 TQ1_0 packing (qs[24]+qh[2]+f16 d = 28 B/128);
+PQ2_0 = group-128 (34 B/128); Q2_0 (42) = upstream group-64. **Weights are Hadamard-rotated: runtime must apply
+matching FWHT + sign flips to activations or output is gibberish** (per PrismML docs).
+
+### ROCmFPX (fork types): 100 Q4_0_ROCMFP4 {u8 qs[16]; u8 e[2]} 18 B; 101 FAST {u8 qs[16]; u8 e} 17 B;
+102 Q6_0 {u8 qs[24]; u8 e[2]} 26 B; 107 Q2_0 {u8 qs[8]; u8 e[2]} 10 B. Codebook10 {0,1,2,3,4,6,8,10,…}. **DONE.**
