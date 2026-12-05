@@ -36,6 +36,13 @@ struct ModelConfig {
     bool has_attention_bias = false;
     u32 n_swa = 0;            // sliding-window size (0 = full attention)
     bool has_attn_sinks = false;  // per-head attention sink logits (gpt-oss)
+    // MLA (deepseek2/4): low-rank compressed KV.
+    u32 kv_lora = 0;          // kv_lora_rank
+    u32 head_k = 0;           // n_embd_head_k (nope + rope)
+    u32 head_v = 0;           // n_embd_head_v
+    u32 n_rot = 0;            // rope dims within head_k
+    u32 leading_dense = 0;    // first N layers are dense FFN (not MoE)
+    bool is_mla = false;
 };
 
 bool arch_supported(const char* arch);

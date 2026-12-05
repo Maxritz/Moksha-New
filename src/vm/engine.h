@@ -113,6 +113,8 @@ class Engine {
         f32* q_norm = nullptr;
         f32* k_norm = nullptr;
         Mat wq, wk, wv, wo, gate_inp;
+        Mat wkv_a, wkv_b;          // MLA compressed-KV projections
+        f32* kv_a_norm = nullptr;  // MLA kv_lora RMSNorm
         f32* bq = nullptr;
         f32* bk = nullptr;
         f32* bv = nullptr;
@@ -127,6 +129,8 @@ class Engine {
 
     bool resolve_tensors(char* err, u64 err_len);
     bool forward(u32 token, u32 pos);
+    bool forward_mla(u32 token, u32 pos);
+    void mla_attention(u32 kv_slot, u32 pos, const Layer& L);
     void gemv(TensorType t, const void* w, const f32* x, f32* y, u32 rows, u32 cols);
     void attention(u32 kv_slot, u32 pos, const f32* sinks);
     bool moe(u32 layer, const f32* x);
@@ -171,6 +175,11 @@ class Engine {
     u32 pred_n_ = 0;
     u32 ** route_lists_ = nullptr;
     u32* route_counts_ = nullptr;
+    f32* mla_cache_ = nullptr;   // [n_layer * n_ctx * (kv_lora + n_rot)] compressed KV
+    f32* mla_qabs_ = nullptr;    // [n_head * kv_lora] absorbed q scratch
+    f32* mla_acc_ = nullptr;     // [n_head * kv_lora] weighted kv_cmpr accumulator
+    f32* mla_kvc_ = nullptr;     // [kv_lora + n_rot] kv_cmpr_pe scratch
+    f32* mla_scores_ = nullptr;  // [n_workers * n_ctx] MLA scores
     u32 q_dim_ = 0;
     u32 kv_dim_ = 0;
     u32 n_ctx_ = 0;

@@ -21,7 +21,13 @@ bool ExpertIndex::build(const GgufFile& g, const ModelConfig& cfg, Arena& arena,
     n_layer_ = cfg.n_layer;
     n_expert_ = cfg.n_expert;
     n_embd_ = cfg.n_embd;
-    packed_ = cfg.experts_packed;
+    // Detect packed layout from the first layer that actually has experts
+    // (blk.0 may be dense for leading_dense models like deepseek2).
+    packed_ = false;
+    for (u32 l = 0; l < n_layer_ && !packed_; ++l) {
+        char nm[128]; std::snprintf(nm, sizeof(nm), "blk.%u.ffn_gate_exps.weight", l);
+        if (g.tensor(nm)) packed_ = true;
+    }
 
     static const char* kSuffix[kExpertParts] = {
         "ffn_gate_exps.weight", "ffn_up_exps.weight", "ffn_down_exps.weight"};
@@ -35,6 +41,8 @@ bool ExpertIndex::build(const GgufFile& g, const ModelConfig& cfg, Arena& arena,
 
     u64 total = 0;
     for (u32 l = 0; l < n_layer_; ++l) {
+        // Dense (leading_dense) layers carry no expert tensors.
+        if (l < cfg.leading_dense) { ff_layer_[l] = 0; continue; }
         for (u32 p = 0; p < kExpertParts; ++p) {
             char name[128];
             std::snprintf(name, sizeof(name), "blk.%u.%s", l, kSuffix[p]);

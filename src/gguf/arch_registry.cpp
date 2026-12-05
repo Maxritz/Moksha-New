@@ -12,7 +12,7 @@ namespace {
 // (qwen2moe/qwen3moe/mixtral/olmoe). Anything with a different block layout is
 // listed below and rejected with its missing subsystem named.
 const char* kSupported[] = {"llama", "mistral",  "qwen2",    "qwen3",   "qwen2moe",
-                           "qwen3moe", "mixtral", "olmoe", "gpt-oss"};
+                           "qwen3moe", "mixtral", "olmoe", "gpt-oss", "deepseek2"};
 
 struct ArchRequirement {
     const char* arch;
@@ -28,10 +28,7 @@ const ArchRequirement kNeeds[] = {
     {"qwen35", "Gated DeltaNet + gated full-attention hybrid layers (Bonsai 2 / Qwen3.5)"},
     {"qwen3_5", "Gated DeltaNet + gated full-attention hybrid layers"},
     {"qwen4_exp", "Gated DeltaNet + Qwen Sparse Attention + gated residual + n-gram embedding"},
-    {"deepseek2", "MLA absorbed attention (q_lora/kv_lora + compressed KV) blocks"},
-    {"deepseek2lite", "sparse/absorbed attention variant"},
     {"deepseek4", "the DeepSeek V4 sparse-attention block layout"},
-    {"deepseek3", "MLA absorbed attention (q_lora/kv_lora + compressed KV) blocks"},
     {"mellum", "the Mellum block layout (no verified GGUF mapping yet)"},
     {"flintmoe", "the Flint MoE block layout (no verified GGUF mapping yet)"},
 };
@@ -187,6 +184,15 @@ bool arch_resolve(const GgufFile& g, ModelConfig* cfg, char* err, u64 err_len) {
     // gpt-oss: per-head attention sinks + sliding-window attention.
     cfg->has_attn_sinks = g.tensor("blk.0.attn_sinks.weight") != nullptr;
     arch_u32(g, a, "attention.sliding_window", &cfg->n_swa);
+    // deepseek2 MLA: low-rank compressed KV.
+    if (std::strcmp(a, "deepseek2") == 0) {
+        cfg->is_mla = true;
+        arch_u32(g, a, "attention.kv_lora_rank", &cfg->kv_lora);
+        arch_u32(g, a, "attention.key_length", &cfg->head_k);
+        arch_u32(g, a, "attention.value_length", &cfg->head_v);
+        arch_u32(g, a, "rope.dimension_count", &cfg->n_rot);
+        arch_u32(g, a, "leading_dense_block_count", &cfg->leading_dense);
+    }
     return true;
 }
 

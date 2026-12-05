@@ -186,9 +186,12 @@ bool Engine::load(const char* path, const EngineOpts& opts, char* err, u64 err_l
     u32 n_ctx = opts.n_ctx ? opts.n_ctx : std::min<u32>(cfg_.n_ctx_train, 4096);
     n_ctx = std::min<u32>(n_ctx, cfg_.n_ctx_train ? cfg_.n_ctx_train : 4096);
     const bool kvq = opts_.kv_compressed && (cfg_.n_head_dim % QK) == 0;
-    const u64 kv_per_pos = kvq
-        ? 2ull * kv_slots_ * (kv_dim_ / QK) * sizeof(block_q4_0)
-        : 2ull * kv_slots_ * kv_dim_ * sizeof(f32);
+    const bool mla = cfg_.is_mla;
+    const u64 mla_row = mla ? (u64(cfg_.kv_lora) + cfg_.n_rot) : 0;  // f32 per pos per layer
+    const u64 kv_per_pos = mla
+        ? mla_row * kv_slots_ * sizeof(f32)
+        : (kvq ? 2ull * kv_slots_ * (kv_dim_ / QK) * sizeof(block_q4_0)
+               : 2ull * kv_slots_ * kv_dim_ * sizeof(f32));
     const u64 kv_budget = pal::mem_available_bytes() / 3;
     if (kv_per_pos && kv_per_pos * n_ctx > kv_budget) {
         n_ctx = static_cast<u32>(std::max<u64>(64, kv_budget / kv_per_pos));
@@ -203,6 +206,11 @@ bool Engine::load(const char* path, const EngineOpts& opts, char* err, u64 err_l
     need += align64((u64)cfg_.n_vocab * sizeof(f32));
     need += align64((u64)(n_ctx_ + 1) * sizeof(f32) * nt);  // scores (+1 sink slot)
     need += 2ull * nt * cfg_.n_head_dim * sizeof(f32);  // attention k/v scratch
+    if (mla) {
+        need += (u64)cfg_.n_head * cfg_.kv_lora * 2 * sizeof(f32);  // qabs + acc
+        need += (u64(cfg_.kv_lora) + cfg_.n_rot) * sizeof(f32);      // kvc
+        need += (u64)n_ctx * sizeof(f32) * nt;                       // mla scores
+    }
     need += 32ull << 20;  // activations, route tables, norms, alignment slack
     if (!arena_.init(need)) return fail("cannot reserve engine arena");
 
@@ -210,9 +218,20 @@ bool Engine::load(const char* path, const EngineOpts& opts, char* err, u64 err_l
     if (!layers_) return fail("out of arena for layers");
     for (u32 i = 0; i < cfg_.n_layer; ++i) layers_[i] = Layer{};
 
-    if (!kv_.init(arena_, kv_slots_, n_ctx_, cfg_.n_head_kv, cfg_.n_head_dim, kvq, err,
-                  err_len)) {
-        return fail("kv cache init failed");
+    if (!mla) {
+        if (!kv_.init(arena_, kv_slots_, n_ctx_, cfg_.n_head_kv, cfg_.n_head_dim, kvq, err,
+                      err_len)) {
+            return fail("kv cache init failed");
+        }
+    } else {
+        const u64 mla_bytes = (u64)kv_slots_ * n_ctx_ * (cfg_.kv_lora + cfg_.n_rot) * sizeof(f32);
+        mla_cache_ = static_cast<f32*>(arena_.alloc0(mla_bytes, 64));
+        mla_qabs_ = arena_.alloc_array<f32>((u64)cfg_.n_head * cfg_.kv_lora);
+        mla_acc_ = arena_.alloc_array<f32>((u64)cfg_.n_head * cfg_.kv_lora);
+        mla_kvc_ = arena_.alloc_array<f32>(cfg_.kv_lora + cfg_.n_rot);
+        mla_scores_ = arena_.alloc_array<f32>((u64)n_ctx_ * nt);
+        if (!mla_cache_ || !mla_qabs_ || !mla_acc_ || !mla_kvc_ || !mla_scores_)
+            return fail("out of arena for MLA cache/scratch");
     }
 
     if (!dense) {
@@ -388,6 +407,47 @@ bool Engine::resolve_tensors(char* err, u64 err_len) {
             vector_from_tensor(gguf_.tensor(name), L.attn_sinks, cfg_.n_head);
         }
 
+        // deepseek2 MLA: low-rank compressed-KV attention projections.
+        if (cfg_.is_mla) {
+            const u32 nope = cfg_.head_k - cfg_.n_rot;
+            const u32 q_dim_mla = cfg_.n_head * cfg_.head_k;
+            const u32 kvb_cols = cfg_.n_head * (nope + cfg_.head_v);
+            std::snprintf(name, sizeof(name), "blk.%u.attn_q.weight", l);
+            if (!bind(gguf_.tensor(name), L.wq, cfg_.n_embd, q_dim_mla, "attn_q")) return false;
+            std::snprintf(name, sizeof(name), "blk.%u.attn_kv_a_mqa.weight", l);
+            if (!bind(gguf_.tensor(name), L.wkv_a, cfg_.n_embd, cfg_.kv_lora + cfg_.n_rot, "attn_kv_a_mqa")) return false;
+            std::snprintf(name, sizeof(name), "blk.%u.attn_kv_a_norm.weight", l);
+            vector_from_tensor(gguf_.tensor(name), L.kv_a_norm, cfg_.kv_lora);
+            std::snprintf(name, sizeof(name), "blk.%u.attn_kv_b.weight", l);
+            if (!bind(gguf_.tensor(name), L.wkv_b, cfg_.kv_lora, kvb_cols, "attn_kv_b")) return false;
+            std::snprintf(name, sizeof(name), "blk.%u.attn_output.weight", l);
+            if (!bind(gguf_.tensor(name), L.wo, cfg_.n_head * cfg_.head_v, cfg_.n_embd, "attn_output")) return false;
+            // FFN (dense for leading_dense layers, else MoE) — fall through to shared FFN binding below.
+            if (cfg_.n_expert && l >= cfg_.leading_dense) {
+                std::snprintf(name, sizeof(name), "blk.%u.ffn_gate_inp.weight", l);
+                const GgufTensor* gi = gguf_.tensor(name);
+                if (!gi) return fail("missing ffn_gate_inp.weight (metadata says MoE)");
+                if (!bind(gi, L.gate_inp, cfg_.n_embd, cfg_.n_expert, "ffn_gate_inp")) return false;
+                std::snprintf(name, sizeof(name), "blk.%u.ffn_gate_inp.bias", l);
+                vector_from_tensor(gguf_.tensor(name), L.gate_inp_bias, cfg_.n_expert);
+            } else {
+                std::snprintf(name, sizeof(name), "blk.%u.ffn_gate.weight", l);
+                const GgufTensor* fg = gguf_.tensor(name);
+                std::snprintf(name, sizeof(name), "blk.%u.ffn_up.weight", l);
+                const GgufTensor* fu = gguf_.tensor(name);
+                std::snprintf(name, sizeof(name), "blk.%u.ffn_down.weight", l);
+                const GgufTensor* fd = gguf_.tensor(name);
+                if (!fg || !fu || !fd) return fail("missing dense FFN tensors (ffn_gate/up/down)");
+                const u32 ff = static_cast<u32>(fg->ne[1]);
+                if (!bind(fg, L.ffn_gate, cfg_.n_embd, ff, "ffn_gate") ||
+                    !bind(fu, L.ffn_up, cfg_.n_embd, ff, "ffn_up") ||
+                    !bind(fd, L.ffn_down, ff, cfg_.n_embd, "ffn_down")) return false;
+                L.has_dense_ffn = true;
+                if (ff > n_max_ff_) n_max_ff_ = ff;
+            }
+            continue;
+        }
+
         std::snprintf(name, sizeof(name), "blk.%u.attn_q.weight", l);
         if (!bind(gguf_.tensor(name), L.wq, cfg_.n_embd, q_dim_, "attn_q")) return false;
         std::snprintf(name, sizeof(name), "blk.%u.attn_k.weight", l);
@@ -507,8 +567,8 @@ void Engine::attention(u32 kv_slot, u32 pos, const f32* sinks) {
 bool Engine::moe(u32 layer, const f32* xin) {
     Layer& L = layers_[layer];
 
-    // Dense decoder (llama/mistral-style): one SwiGLU FFN, no routing.
-    if (!cfg_.n_expert) {
+    // Dense decoder (llama/mistral-style, or leading_dense MLA layers): one SwiGLU FFN, no routing.
+    if (!cfg_.n_expert || L.has_dense_ffn) {
         const u32 ff = L.ffn_gate.rows;
         gemv(L.ffn_gate.t, L.ffn_gate.p, xin, gu_, ff, cfg_.n_embd);
         gemv(L.ffn_up.t, L.ffn_up.p, xin, uu_, ff, cfg_.n_embd);
@@ -658,7 +718,96 @@ bool Engine::moe(u32 layer, const f32* xin) {
     return true;
 }
 
+// MLA (deepseek2) forward: absorbed low-rank KV attention.
+bool Engine::forward_mla(u32 token, u32 pos) {
+    if (token >= cfg_.n_vocab || pos >= n_ctx_) return false;
+    const u32 nope = cfg_.head_k - cfg_.n_rot;
+    const u32 hk = cfg_.head_k, hvv = cfg_.head_v, kr = cfg_.n_rot, kl = cfg_.kv_lora;
+    const u8* row = static_cast<const u8*>(tok_embd_.p) + static_cast<u64>(token) * tok_embd_.row_bytes();
+    kern::dequant_row(tok_embd_.t, row, x_, cfg_.n_embd);
+
+    auto run_layer = [&](u32 l, u32 kv_slot) -> bool {
+        Layer& L = layers_[l];
+        kern::rmsnorm(xb_, x_, L.attn_norm, cfg_.n_embd, cfg_.rms_eps);
+        // q = Wq·xb  [n_head*head_k]
+        gemv(L.wq.t, L.wq.p, xb_, q_, cfg_.n_head * hk, cfg_.n_embd);
+        // partial RoPE on q_pe (last n_rot dims of each head)
+        for (u32 h = 0; h < cfg_.n_head; ++h) {
+            f32* qpe = q_ + (u64)h * hk + nope;
+            kern::rope_inplace(qpe, qpe, 1, 1, kr, pos, cfg_.rope_theta);
+        }
+        // kv_cmpr_pe = Wkv_a·xb  [kv_lora + n_rot]
+        gemv(L.wkv_a.t, L.wkv_a.p, xb_, mla_kvc_, kl + kr, cfg_.n_embd);
+        // RoPE k_pe (single shared head)
+        kern::rope_inplace(mla_kvc_ + kl, mla_kvc_ + kl, 1, 1, kr, pos, cfg_.rope_theta);
+        // store compressed KV for this position
+        f32* dst = mla_cache_ + ((u64)kv_slot * n_ctx_ + pos) * (kl + kr);
+        std::memcpy(dst, mla_kvc_, (u64)(kl + kr) * sizeof(f32));
+        mla_attention(kv_slot, pos, L);
+        gemv(L.wo.t, L.wo.p, attn_, proj_, cfg_.n_embd, cfg_.n_head * hvv);
+        kern::vec_add(x_, proj_, cfg_.n_embd);
+        kern::rmsnorm(xb_, x_, L.ffn_norm, cfg_.n_embd, cfg_.rms_eps);
+        return moe(l, xb_);
+    };
+
+    for (u32 l = 0; l < loop_begin_; ++l) if (!run_layer(l, l)) return false;
+    const u32 span = loop_end_ - loop_begin_;
+    for (u32 r = 0; r < loops_; ++r)
+        for (u32 i = 0; i < span; ++i)
+            if (!run_layer(loop_begin_ + i, loop_begin_ + i * loops_ + r)) return false;
+    for (u32 l = loop_end_; l < cfg_.n_layer; ++l)
+        if (!run_layer(l, loop_begin_ + span * loops_ + (l - loop_end_))) return false;
+
+    kern::rmsnorm(xb_, x_, out_norm_, cfg_.n_embd, cfg_.rms_eps);
+    gemv(out_w_.t, out_w_.p, xb_, logits_, cfg_.n_vocab, cfg_.n_embd);
+    ++stats_.tokens;
+    ++pos_;
+    return true;
+}
+
+void Engine::mla_attention(u32 kv_slot, u32 pos, const Layer& L) {
+    const u32 nope = cfg_.head_k - cfg_.n_rot, hk = cfg_.head_k, hvv = cfg_.head_v, kr = cfg_.n_rot, kl = cfg_.kv_lora;
+    const u32 kvb_cols = cfg_.n_head * (nope + hvv);
+    const u64 wkv_b_row = type_row_bytes(L.wkv_b.t, kvb_cols);
+    const u8* wb = (const u8*)L.wkv_b.p;
+    const u32 n = pos + 1;
+    const f32 scale = 1.0f / std::sqrt((f32)hk);
+    for (u32 h = 0; h < cfg_.n_head; ++h) {
+        const f32* qh = q_ + (u64)h * hk;
+        const f32* q_nope = qh;
+        const f32* q_pe = qh + nope;
+        f32* qabs = mla_qabs_ + (u64)h * kl;
+        f32* acc = mla_acc_ + (u64)h * kl;
+        f32* sc = mla_scores_;  // serial: single buffer
+        // q_absorbed = Wkv_b_k[h] · q_nope
+        for (u32 r = 0; r < kl; ++r) {
+            const f32* wrow = (const f32*)(wb + (u64)r * wkv_b_row);
+            qabs[r] = kern::dot_f32(wrow + h * (nope + hvv), q_nope, nope);
+        }
+        for (u32 t = 0; t < n; ++t) {
+            const f32* ct = mla_cache_ + ((u64)kv_slot * n_ctx_ + t) * (kl + kr);
+            sc[t] = (kern::dot_f32(qabs, ct, kl) + kern::dot_f32(q_pe, ct + kl, kr)) * scale;
+        }
+        kern::softmax_inplace(sc, n);
+        for (u32 r = 0; r < kl; ++r) acc[r] = 0.0f;
+        for (u32 t = 0; t < n; ++t) {
+            const f32 p = sc[t];
+            const f32* ct = mla_cache_ + ((u64)kv_slot * n_ctx_ + t) * (kl + kr);
+            for (u32 r = 0; r < kl; ++r) acc[r] += p * ct[r];
+        }
+        f32* oh = attn_ + (u64)h * hvv;
+        for (u32 d = 0; d < hvv; ++d) oh[d] = 0.0f;
+        for (u32 r = 0; r < kl; ++r) {
+            const f32 a = acc[r];
+            const f32* wrow = (const f32*)(wb + (u64)r * wkv_b_row);
+            const f32* wv = wrow + h * (nope + hvv) + nope;
+            for (u32 d = 0; d < hvv; ++d) oh[d] += a * wv[d];
+        }
+    }
+}
+
 bool Engine::forward(u32 token, u32 pos) {
+    if (cfg_.is_mla) return forward_mla(token, pos);
     if (token >= cfg_.n_vocab) return false;
     if (pos >= n_ctx_) return false;
     const u32 hd = cfg_.n_head_dim;
