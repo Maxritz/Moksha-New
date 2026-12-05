@@ -275,6 +275,20 @@ struct block_rocmfp4_fast {
 };
 static_assert(sizeof(block_rocmfp4_fast) == 16 + 1, "block_rocmfp4_fast layout");
 
+// ROCmFP6: 32 elements, 26 bytes. 24 packed 6-bit codes (4/3 bytes) + 2 UE4M3 half-scales.
+struct block_rocmfp6 {
+    u8 qs[24];
+    u8 e[2];
+};
+static_assert(sizeof(block_rocmfp6) == 24 + 2, "block_rocmfp6 layout");
+
+// ROCmFP2: 32 elements, 10 bytes. 8 packed 2-bit S40 codes (4/byte) + 2 UE4M3 half-scales.
+struct block_rocmfp2 {
+    u8 qs[8];
+    u8 e[2];
+};
+static_assert(sizeof(block_rocmfp2) == 8 + 2, "block_rocmfp2 layout");
+
 // UE4M3 (bias 7, no sign) -> float, halved to fold the 2x-scaled kFp4Values LUT.
 inline f32 ue4m3_to_fp32(u8 x) {
     if (x == 0 || x == 0x7F) return 0.0f;
@@ -352,6 +366,8 @@ enum class TensorType : u32 {
     Q2_0 = 42,
     ROCMFP4 = 100,
     ROCMFP4_FAST = 101,
+    ROCMFP6 = 102,
+    ROCMFP2 = 107,
     TQ1_0 = 34,
     TQ2_0 = 35,
     Unknown = 0xFFFFFFFFu,
@@ -385,6 +401,8 @@ inline const char* type_name(TensorType t) {
         case TensorType::NVFP4: return "NVFP4";
         case TensorType::ROCMFP4: return "ROCMFP4";
         case TensorType::ROCMFP4_FAST: return "ROCMFP4_FAST";
+        case TensorType::ROCMFP6: return "ROCMFP6";
+        case TensorType::ROCMFP2: return "ROCMFP2";
         case TensorType::Q1_0: return "Q1_0";
         case TensorType::TQ1_0: return "TQ1_0";
         case TensorType::TQ2_0: return "TQ2_0";
@@ -419,6 +437,8 @@ inline u32 type_block_elems(TensorType t) {
         case TensorType::NVFP4: return QK_NVFP4;
         case TensorType::ROCMFP4: return QK;
         case TensorType::ROCMFP4_FAST: return QK;
+        case TensorType::ROCMFP6: return QK;
+        case TensorType::ROCMFP2: return QK;
         case TensorType::Q1_0: return QK1_0;
         case TensorType::TQ1_0: return QK_K;
         case TensorType::TQ2_0: return QK_K;
@@ -454,6 +474,8 @@ inline u32 type_block_bytes(TensorType t) {
         case TensorType::NVFP4: return 36;
         case TensorType::ROCMFP4: return 18;
         case TensorType::ROCMFP4_FAST: return 17;
+        case TensorType::ROCMFP6: return 26;
+        case TensorType::ROCMFP2: return 10;
         case TensorType::Q1_0: return 18;
         case TensorType::TQ1_0: return 54;
         case TensorType::TQ2_0: return 66;
@@ -497,6 +519,8 @@ inline bool type_supported(TensorType t) {
         case TensorType::NVFP4: return true;
         case TensorType::ROCMFP4: return true;
         case TensorType::ROCMFP4_FAST: return true;
+        case TensorType::ROCMFP6: return true;
+        case TensorType::ROCMFP2: return true;
         case TensorType::Q1_0: return true;
         case TensorType::TQ1_0: return true;
         case TensorType::TQ2_0: return true;

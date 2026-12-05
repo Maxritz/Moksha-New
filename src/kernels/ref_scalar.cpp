@@ -291,6 +291,50 @@ void dequant_row(TensorType t, const void* src, f32* dst, u32 n) {
             }
             return;
         }
+        case TensorType::ROCMFP6: {
+            const block_rocmfp6* b = static_cast<const block_rocmfp6*>(src);
+            for (u32 i = 0; i < n / QK; ++i) {
+                f32* y = dst + static_cast<u64>(i) * QK;
+                const u8* q = b[i].qs;
+                for (u32 half = 0; half < 2; ++half) {
+                    const f32 d = ue4m3_to_fp32(b[i].e[half]);
+                    const u8* qh = q + half * 12;
+                    for (u32 g = 0; g < 4; ++g) {
+                        const u8* s = qh + g * 3;
+                        i32 c0 = s[0] & 0x3F;
+                        i32 c1 = ((s[0] >> 6) & 3) | ((s[1] & 0x0F) << 2);
+                        i32 c2 = ((s[1] >> 4) & 0x0F) | ((s[2] & 3) << 4);
+                        i32 c3 = (s[2] >> 2) & 0x3F;
+                        i32 v0 = (c0 & 32) ? -(i32(c0 & 31) == 0 ? 32 : i32(c0 & 31)) : i32(c0 & 31);
+                        i32 v1 = (c1 & 32) ? -(i32(c1 & 31) == 0 ? 32 : i32(c1 & 31)) : i32(c1 & 31);
+                        i32 v2 = (c2 & 32) ? -(i32(c2 & 31) == 0 ? 32 : i32(c2 & 31)) : i32(c2 & 31);
+                        i32 v3 = (c3 & 32) ? -(i32(c3 & 31) == 0 ? 32 : i32(c3 & 31)) : i32(c3 & 31);
+                        const u32 base = half * 16 + g * 4;
+                        y[base + 0] = f32(v0) * d;
+                        y[base + 1] = f32(v1) * d;
+                        y[base + 2] = f32(v2) * d;
+                        y[base + 3] = f32(v3) * d;
+                    }
+                }
+            }
+            return;
+        }
+        case TensorType::ROCMFP2: {
+            const block_rocmfp2* b = static_cast<const block_rocmfp2*>(src);
+            static const i8 s40[4] = {-4, -1, 1, 4};
+            for (u32 i = 0; i < n / QK; ++i) {
+                f32* y = dst + static_cast<u64>(i) * QK;
+                for (u32 half = 0; half < 2; ++half) {
+                    const f32 d = ue4m3_to_fp32(b[i].e[half]);
+                    const u8* qh = b[i].qs + half * 4;
+                    for (u32 j = 0; j < 16; ++j) {
+                        const u8 code = (qh[j / 4] >> (2 * (j % 4))) & 3u;
+                        y[half * 16 + j] = f32(s40[code]) * d;
+                    }
+                }
+            }
+            return;
+        }
         case TensorType::MXFP4: {
             const block_mxfp4* b = static_cast<const block_mxfp4*>(src);
             for (u32 i = 0; i < n / QK; ++i) {
@@ -748,6 +792,18 @@ void matvec_scalar(TensorType t, const void* w, const f32* x, f32* y, u32 rows, 
                                              [](const block_rocmfp4_fast& b, f32* o) {
                                                  dequant_row(TensorType::ROCMFP4_FAST, &b, o, QK);
                                              });
+            return;
+        case TensorType::ROCMFP6:
+            gemv_generic<block_rocmfp6>(w, x, y, rows, cols, QK,
+                                        [](const block_rocmfp6& b, f32* o) {
+                                            dequant_row(TensorType::ROCMFP6, &b, o, QK);
+                                        });
+            return;
+        case TensorType::ROCMFP2:
+            gemv_generic<block_rocmfp2>(w, x, y, rows, cols, QK,
+                                        [](const block_rocmfp2& b, f32* o) {
+                                            dequant_row(TensorType::ROCMFP2, &b, o, QK);
+                                        });
             return;
         case TensorType::IQ2_XXS:
             gemv_generic<block_iq2_xxs>(w, x, y, rows, cols, QK_K,

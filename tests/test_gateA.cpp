@@ -209,6 +209,22 @@ int main() {
         }
         parity("rocmfp4_fast", TensorType::ROCMFP4_FAST, wrf.data(), kx, krows, kcols);
 
+        std::vector<block_rocmfp6> wr6(krows * fp4_nb);
+        for (u32 r = 0; r < krows * fp4_nb; ++r) {
+            wr6[r].e[0] = static_cast<u8>(100 + (rng.next() % 30));
+            wr6[r].e[1] = static_cast<u8>(100 + (rng.next() % 30));
+            for (auto& b : wr6[r].qs) b = static_cast<u8>(rng.next() & 0xFF);
+        }
+        parity("rocmfp6", TensorType::ROCMFP6, wr6.data(), kx, krows, kcols);
+
+        std::vector<block_rocmfp2> wr2(krows * fp4_nb);
+        for (u32 r = 0; r < krows * fp4_nb; ++r) {
+            wr2[r].e[0] = static_cast<u8>(100 + (rng.next() % 30));
+            wr2[r].e[1] = static_cast<u8>(100 + (rng.next() % 30));
+            for (auto& b : wr2[r].qs) b = static_cast<u8>(rng.next() & 0xFF);
+        }
+        parity("rocmfp2", TensorType::ROCMFP2, wr2.data(), kx, krows, kcols);
+
         std::vector<block_iq4_xs> wx(krows);
         for (u32 r = 0; r < krows; ++r) {
             wx[r].d = float_to_half(0.01f);
