@@ -189,6 +189,21 @@ struct block_q1_0 {
 };
 static_assert(sizeof(block_q1_0) == 2 + 16, "block_q1_0 layout");
 
+// TQ2_0: 256 elements, 66 bytes. 2-bit ternary codes (0,1,2,3 -> -1,0,+1,+1... (q-1)).
+struct block_tq2_0 {
+    u8 qs[QK_K / 4];  // 64 bytes -> 256 2-bit codes
+    u16 d;
+};
+static_assert(sizeof(block_tq2_0) == 64 + 2, "block_tq2_0 layout");
+
+// TQ1_0: 256 elements, 54 bytes. base-3 packed trits (5/byte) + 4 high trits/byte.
+struct block_tq1_0 {
+    u8 qs[(QK_K - 4 * QK_K / 64) / 5];  // 48 bytes
+    u8 qh[QK_K / 64];                   // 4 bytes
+    u16 d;
+};
+static_assert(sizeof(block_tq1_0) == 48 + 4 + 2, "block_tq1_0 layout");
+
 // UE4M3 (bias 7, no sign) -> float, halved to fold the 2x-scaled kFp4Values LUT.
 inline f32 ue4m3_to_fp32(u8 x) {
     if (x == 0 || x == 0x7F) return 0.0f;
@@ -255,6 +270,8 @@ enum class TensorType : u32 {
     MXFP4 = 39,
     NVFP4 = 40,
     Q1_0 = 41,
+    TQ1_0 = 34,
+    TQ2_0 = 35,
     Unknown = 0xFFFFFFFFu,
 };
 
@@ -279,6 +296,8 @@ inline const char* type_name(TensorType t) {
         case TensorType::MXFP4: return "MXFP4";
         case TensorType::NVFP4: return "NVFP4";
         case TensorType::Q1_0: return "Q1_0";
+        case TensorType::TQ1_0: return "TQ1_0";
+        case TensorType::TQ2_0: return "TQ2_0";
         default: return "UNKNOWN";
     }
 }
@@ -304,6 +323,8 @@ inline u32 type_block_elems(TensorType t) {
         case TensorType::MXFP4: return QK;
         case TensorType::NVFP4: return QK_NVFP4;
         case TensorType::Q1_0: return QK1_0;
+        case TensorType::TQ1_0: return QK_K;
+        case TensorType::TQ2_0: return QK_K;
         default: return 0;
     }
 }
@@ -329,6 +350,8 @@ inline u32 type_block_bytes(TensorType t) {
         case TensorType::MXFP4: return 17;
         case TensorType::NVFP4: return 36;
         case TensorType::Q1_0: return 18;
+        case TensorType::TQ1_0: return 54;
+        case TensorType::TQ2_0: return 66;
         default: return 0;
     }
 }
@@ -360,6 +383,8 @@ inline bool type_supported(TensorType t) {
         case TensorType::MXFP4: return true;
         case TensorType::NVFP4: return true;
         case TensorType::Q1_0: return true;
+        case TensorType::TQ1_0: return true;
+        case TensorType::TQ2_0: return true;
         default: return false;
     }
 }
