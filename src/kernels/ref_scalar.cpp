@@ -266,6 +266,31 @@ void dequant_row(TensorType t, const void* src, f32* dst, u32 n) {
             }
             return;
         }
+        case TensorType::ROCMFP4: {
+            const block_rocmfp4* b = static_cast<const block_rocmfp4*>(src);
+            for (u32 i = 0; i < n / QK; ++i) {
+                const f32 d0 = ue4m3_to_fp32(b[i].e[0]);
+                const f32 d1 = ue4m3_to_fp32(b[i].e[1]);
+                f32* y = dst + static_cast<u64>(i) * QK;
+                for (u32 j = 0; j < QK / 2; ++j) {
+                    y[j] = f32(kRocmFp4Values[b[i].qs[j] & 0x0F]) * d0;
+                    y[j + QK / 2] = f32(kRocmFp4Values[b[i].qs[j] >> 4]) * d1;
+                }
+            }
+            return;
+        }
+        case TensorType::ROCMFP4_FAST: {
+            const block_rocmfp4_fast* b = static_cast<const block_rocmfp4_fast*>(src);
+            for (u32 i = 0; i < n / QK; ++i) {
+                const f32 d = ue4m3_to_fp32(b[i].e);
+                f32* y = dst + static_cast<u64>(i) * QK;
+                for (u32 j = 0; j < QK / 2; ++j) {
+                    y[j] = f32(kRocmFp4Values[b[i].qs[j] & 0x0F]) * d;
+                    y[j + QK / 2] = f32(kRocmFp4Values[b[i].qs[j] >> 4]) * d;
+                }
+            }
+            return;
+        }
         case TensorType::MXFP4: {
             const block_mxfp4* b = static_cast<const block_mxfp4*>(src);
             for (u32 i = 0; i < n / QK; ++i) {
@@ -711,6 +736,18 @@ void matvec_scalar(TensorType t, const void* w, const f32* x, f32* y, u32 rows, 
                                       [](const block_mxfp4& b, f32* o) {
                                           dequant_row(TensorType::MXFP4, &b, o, QK);
                                       });
+            return;
+        case TensorType::ROCMFP4:
+            gemv_generic<block_rocmfp4>(w, x, y, rows, cols, QK,
+                                        [](const block_rocmfp4& b, f32* o) {
+                                            dequant_row(TensorType::ROCMFP4, &b, o, QK);
+                                        });
+            return;
+        case TensorType::ROCMFP4_FAST:
+            gemv_generic<block_rocmfp4_fast>(w, x, y, rows, cols, QK,
+                                             [](const block_rocmfp4_fast& b, f32* o) {
+                                                 dequant_row(TensorType::ROCMFP4_FAST, &b, o, QK);
+                                             });
             return;
         case TensorType::IQ2_XXS:
             gemv_generic<block_iq2_xxs>(w, x, y, rows, cols, QK_K,

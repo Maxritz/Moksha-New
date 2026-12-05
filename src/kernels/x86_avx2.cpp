@@ -556,6 +556,72 @@ MOKSHA_AVX2 void gemv_q1_0(const void* w, const f32* x, f32* y, u32 rows, u32 co
     }
 }
 
+// ROCmFP4 GEMV (dual UE4M3 half-scales) and ROCmFP4_FAST (single scale).
+MOKSHA_AVX2 void gemv_rocmfp4(const void* w, const f32* x, f32* y, u32 rows, u32 cols) {
+    const block_rocmfp4* W = static_cast<const block_rocmfp4*>(w);
+    const u32 nb = cols / QK;
+    const __m128i lut = _mm_setr_epi8(
+        kRocmFp4Values[0], kRocmFp4Values[1], kRocmFp4Values[2], kRocmFp4Values[3],
+        kRocmFp4Values[4], kRocmFp4Values[5], kRocmFp4Values[6], kRocmFp4Values[7],
+        kRocmFp4Values[8], kRocmFp4Values[9], kRocmFp4Values[10], kRocmFp4Values[11],
+        kRocmFp4Values[12], kRocmFp4Values[13], kRocmFp4Values[14], kRocmFp4Values[15]);
+    const __m128i mask = _mm_set1_epi8(0x0F);
+    for (u32 r = 0; r < rows; ++r) {
+        const block_rocmfp4* row = W + static_cast<u64>(r) * nb;
+        __m256 acc = _mm256_setzero_ps();
+        for (u32 b = 0; b < nb; ++b) {
+            __m128i raw = _mm_loadu_si128(reinterpret_cast<const __m128i*>(row[b].qs));
+            __m128i lo = _mm_and_si128(raw, mask);
+            __m128i hi = _mm_and_si128(_mm_srli_epi16(raw, 4), mask);
+            __m128i lv = _mm_shuffle_epi8(lut, lo);
+            __m128i hv = _mm_shuffle_epi8(lut, hi);
+            const f32* xb = x + static_cast<u64>(b) * QK;
+            __m256 f0 = _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(lv)), _mm256_set1_ps(ue4m3_to_fp32(row[b].e[0])));
+            __m256 f1 = _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128(lv, 8))), _mm256_set1_ps(ue4m3_to_fp32(row[b].e[0])));
+            acc = _mm256_fmadd_ps(f0, _mm256_loadu_ps(xb + 0), acc);
+            acc = _mm256_fmadd_ps(f1, _mm256_loadu_ps(xb + 8), acc);
+            __m256 g0 = _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(hv)), _mm256_set1_ps(ue4m3_to_fp32(row[b].e[1])));
+            __m256 g1 = _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128(hv, 8))), _mm256_set1_ps(ue4m3_to_fp32(row[b].e[1])));
+            acc = _mm256_fmadd_ps(g0, _mm256_loadu_ps(xb + 16), acc);
+            acc = _mm256_fmadd_ps(g1, _mm256_loadu_ps(xb + 24), acc);
+        }
+        y[r] = hsum256(acc);
+    }
+}
+
+MOKSHA_AVX2 void gemv_rocmfp4_fast(const void* w, const f32* x, f32* y, u32 rows, u32 cols) {
+    const block_rocmfp4_fast* W = static_cast<const block_rocmfp4_fast*>(w);
+    const u32 nb = cols / QK;
+    const __m128i lut = _mm_setr_epi8(
+        kRocmFp4Values[0], kRocmFp4Values[1], kRocmFp4Values[2], kRocmFp4Values[3],
+        kRocmFp4Values[4], kRocmFp4Values[5], kRocmFp4Values[6], kRocmFp4Values[7],
+        kRocmFp4Values[8], kRocmFp4Values[9], kRocmFp4Values[10], kRocmFp4Values[11],
+        kRocmFp4Values[12], kRocmFp4Values[13], kRocmFp4Values[14], kRocmFp4Values[15]);
+    const __m128i mask = _mm_set1_epi8(0x0F);
+    for (u32 r = 0; r < rows; ++r) {
+        const block_rocmfp4_fast* row = W + static_cast<u64>(r) * nb;
+        __m256 acc = _mm256_setzero_ps();
+        for (u32 b = 0; b < nb; ++b) {
+            __m128i raw = _mm_loadu_si128(reinterpret_cast<const __m128i*>(row[b].qs));
+            __m128i lo = _mm_and_si128(raw, mask);
+            __m128i hi = _mm_and_si128(_mm_srli_epi16(raw, 4), mask);
+            __m128i lv = _mm_shuffle_epi8(lut, lo);
+            __m128i hv = _mm_shuffle_epi8(lut, hi);
+            const f32* xb = x + static_cast<u64>(b) * QK;
+            __m256 dv = _mm256_set1_ps(ue4m3_to_fp32(row[b].e));
+            __m256 f0 = _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(lv)), dv);
+            __m256 f1 = _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128(lv, 8))), dv);
+            acc = _mm256_fmadd_ps(f0, _mm256_loadu_ps(xb + 0), acc);
+            acc = _mm256_fmadd_ps(f1, _mm256_loadu_ps(xb + 8), acc);
+            __m256 g0 = _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(hv)), dv);
+            __m256 g1 = _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128(hv, 8))), dv);
+            acc = _mm256_fmadd_ps(g0, _mm256_loadu_ps(xb + 16), acc);
+            acc = _mm256_fmadd_ps(g1, _mm256_loadu_ps(xb + 24), acc);
+        }
+        y[r] = hsum256(acc);
+    }
+}
+
 }  // namespace moksha::kern::avx2
 
 #endif  // __x86_64__ || _M_X64

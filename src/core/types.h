@@ -261,6 +261,20 @@ struct block_tq1_0 {
 };
 static_assert(sizeof(block_tq1_0) == 48 + 4 + 2, "block_tq1_0 layout");
 
+// ROCmFP4: 32 elements, 18 bytes. 16 packed Codebook10 nibbles + 2 UE4M3 half-scales.
+struct block_rocmfp4 {
+    u8 qs[QK / 2];  // 16 bytes -> 32 nibbles
+    u8 e[2];        // UE4M3 scale per 16-weight half
+};
+static_assert(sizeof(block_rocmfp4) == 16 + 2, "block_rocmfp4 layout");
+
+// ROCmFP4_FAST: 32 elements, 17 bytes. Single UE4M3 scale for the whole block.
+struct block_rocmfp4_fast {
+    u8 qs[QK / 2];
+    u8 e;
+};
+static_assert(sizeof(block_rocmfp4_fast) == 16 + 1, "block_rocmfp4_fast layout");
+
 // UE4M3 (bias 7, no sign) -> float, halved to fold the 2x-scaled kFp4Values LUT.
 inline f32 ue4m3_to_fp32(u8 x) {
     if (x == 0 || x == 0x7F) return 0.0f;
@@ -277,6 +291,9 @@ constexpr i8 kIq4NlValues[16] = {-127, -104, -83, -65, -49, -35, -22, -10,
 
 // E2M1 values (doubled), shared by MXFP4/NVFP4 (ggml kvalues_fp4).
 constexpr i8 kFp4Values[16] = {0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12};
+
+// ROCmFP4 Codebook10 (AMD-tuned: top magnitude 10 instead of 12).
+constexpr i8 kRocmFp4Values[16] = {0, 1, 2, 3, 4, 6, 8, 10, 0, -1, -2, -3, -4, -6, -8, -10};
 
 struct block_q4_K {
     u16 d;             // super-block scale for quants
@@ -333,6 +350,8 @@ enum class TensorType : u32 {
     NVFP4 = 40,
     Q1_0 = 41,
     Q2_0 = 42,
+    ROCMFP4 = 100,
+    ROCMFP4_FAST = 101,
     TQ1_0 = 34,
     TQ2_0 = 35,
     Unknown = 0xFFFFFFFFu,
@@ -364,6 +383,8 @@ inline const char* type_name(TensorType t) {
         case TensorType::BF16: return "BF16";
         case TensorType::MXFP4: return "MXFP4";
         case TensorType::NVFP4: return "NVFP4";
+        case TensorType::ROCMFP4: return "ROCMFP4";
+        case TensorType::ROCMFP4_FAST: return "ROCMFP4_FAST";
         case TensorType::Q1_0: return "Q1_0";
         case TensorType::TQ1_0: return "TQ1_0";
         case TensorType::TQ2_0: return "TQ2_0";
@@ -396,6 +417,8 @@ inline u32 type_block_elems(TensorType t) {
         case TensorType::IQ4_XS: return QK_K;
         case TensorType::MXFP4: return QK;
         case TensorType::NVFP4: return QK_NVFP4;
+        case TensorType::ROCMFP4: return QK;
+        case TensorType::ROCMFP4_FAST: return QK;
         case TensorType::Q1_0: return QK1_0;
         case TensorType::TQ1_0: return QK_K;
         case TensorType::TQ2_0: return QK_K;
@@ -429,6 +452,8 @@ inline u32 type_block_bytes(TensorType t) {
         case TensorType::IQ4_XS: return 136;
         case TensorType::MXFP4: return 17;
         case TensorType::NVFP4: return 36;
+        case TensorType::ROCMFP4: return 18;
+        case TensorType::ROCMFP4_FAST: return 17;
         case TensorType::Q1_0: return 18;
         case TensorType::TQ1_0: return 54;
         case TensorType::TQ2_0: return 66;
@@ -470,6 +495,8 @@ inline bool type_supported(TensorType t) {
         case TensorType::IQ4_XS: return true;
         case TensorType::MXFP4: return true;
         case TensorType::NVFP4: return true;
+        case TensorType::ROCMFP4: return true;
+        case TensorType::ROCMFP4_FAST: return true;
         case TensorType::Q1_0: return true;
         case TensorType::TQ1_0: return true;
         case TensorType::TQ2_0: return true;

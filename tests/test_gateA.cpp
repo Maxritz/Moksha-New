@@ -194,6 +194,21 @@ int main() {
         }
         parity("mxfp4", TensorType::MXFP4, wm.data(), kx, krows, kcols);
 
+        std::vector<block_rocmfp4> wr4(krows * fp4_nb);
+        for (u32 r = 0; r < krows * fp4_nb; ++r) {
+            wr4[r].e[0] = static_cast<u8>(100 + (rng.next() % 30));
+            wr4[r].e[1] = static_cast<u8>(100 + (rng.next() % 30));
+            for (auto& b : wr4[r].qs) b = static_cast<u8>(rng.next() & 0xFF);
+        }
+        parity("rocmfp4", TensorType::ROCMFP4, wr4.data(), kx, krows, kcols);
+
+        std::vector<block_rocmfp4_fast> wrf(krows * fp4_nb);
+        for (u32 r = 0; r < krows * fp4_nb; ++r) {
+            wrf[r].e = static_cast<u8>(100 + (rng.next() % 30));
+            for (auto& b : wrf[r].qs) b = static_cast<u8>(rng.next() & 0xFF);
+        }
+        parity("rocmfp4_fast", TensorType::ROCMFP4_FAST, wrf.data(), kx, krows, kcols);
+
         std::vector<block_iq4_xs> wx(krows);
         for (u32 r = 0; r < krows; ++r) {
             wx[r].d = float_to_half(0.01f);
