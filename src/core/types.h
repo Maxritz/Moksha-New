@@ -277,6 +277,14 @@ struct block_tq1_0 {
 };
 static_assert(sizeof(block_tq1_0) == 48 + 4 + 2, "block_tq1_0 layout");
 
+// PTQ1_0: 128 elements, 28 bytes. Prism/Bonsai ternary, group-128 TQ1_0 packing.
+struct block_ptq1_0 {
+    u8 qs[24];   // 120 weights, 5 base-3 digits per byte
+    u8 qh[2];    // 8 weights, 4 digits per byte
+    u16 d;       // fp16 block scale
+};
+static_assert(sizeof(block_ptq1_0) == 24 + 2 + 2, "block_ptq1_0 layout");
+
 // ROCmFP4: 32 elements, 18 bytes. 16 packed Codebook10 nibbles + 2 UE4M3 half-scales.
 struct block_rocmfp4 {
     u8 qs[QK / 2];  // 16 bytes -> 32 nibbles
@@ -388,6 +396,7 @@ enum class TensorType : u32 {
     ROCMFP2 = 107,
     TQ1_0 = 34,
     TQ2_0 = 35,
+    PTQ1_0 = 143,  // Prism/Bonsai ternary, group-128 (qs[24]+qh[2]+f16 d = 28 B)
     Unknown = 0xFFFFFFFFu,
 };
 
@@ -425,6 +434,7 @@ inline const char* type_name(TensorType t) {
         case TensorType::ROCMFP2: return "ROCMFP2";
         case TensorType::Q1_0: return "Q1_0";
         case TensorType::TQ1_0: return "TQ1_0";
+        case TensorType::PTQ1_0: return "PTQ1_0";
         case TensorType::TQ2_0: return "TQ2_0";
         default: return "UNKNOWN";
     }
@@ -464,6 +474,7 @@ inline u32 type_block_elems(TensorType t) {
         case TensorType::Q1_0: return QK1_0;
         case TensorType::TQ1_0: return QK_K;
         case TensorType::TQ2_0: return QK_K;
+        case TensorType::PTQ1_0: return 128;
         case TensorType::Q2_0: return QK2_0;
         default: return 0;
     }
@@ -503,6 +514,7 @@ inline u32 type_block_bytes(TensorType t) {
         case TensorType::Q1_0: return 18;
         case TensorType::TQ1_0: return 54;
         case TensorType::TQ2_0: return 66;
+        case TensorType::PTQ1_0: return 28;
         case TensorType::Q2_0: return 18;
         default: return 0;
     }
@@ -548,6 +560,7 @@ inline bool type_supported(TensorType t) {
         case TensorType::ROCMFP6: return true;
         case TensorType::ROCMFP2: return true;
         case TensorType::Q1_0: return true;
+        case TensorType::PTQ1_0: return true;
         case TensorType::TQ1_0: return true;
         case TensorType::TQ2_0: return true;
         default: return false;

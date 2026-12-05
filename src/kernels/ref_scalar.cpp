@@ -448,6 +448,38 @@ void dequant_row(TensorType t, const void* src, f32* dst, u32 n) {
             }
             return;
         }
+        case TensorType::PTQ1_0: {
+            const block_ptq1_0* b = static_cast<const block_ptq1_0*>(src);
+            static const u8 pow3[5] = {1, 3, 9, 27, 81};
+            for (u32 i = 0; i < n / 128; ++i) {
+                const f32 d = half_to_float(b[i].d);
+                const u8* qs = b[i].qs;
+                const u8* qh = b[i].qh;
+                f32* y = dst + (u64)i * 128;
+                for (u32 m = 0; m < 16; ++m) {
+                    const u8 byte = qs[m];
+                    for (u32 t = 0; t < 5; ++t) {
+                        const u8 digit = static_cast<u8>((static_cast<u8>(byte * pow3[t]) * 3) >> 8);
+                        y[m + 16 * t] = (f32(digit) - 1.0f) * d;
+                    }
+                }
+                for (u32 m = 0; m < 8; ++m) {
+                    const u8 byte = qs[16 + m];
+                    for (u32 t = 0; t < 5; ++t) {
+                        const u8 digit = static_cast<u8>((static_cast<u8>(byte * pow3[t]) * 3) >> 8);
+                        y[80 + m + 8 * t] = (f32(digit) - 1.0f) * d;
+                    }
+                }
+                for (u32 h = 0; h < 2; ++h) {
+                    const u8 byte = static_cast<u8>(qh[h] * 3);
+                    for (u32 t = 0; t < 4; ++t) {
+                        const u8 digit = static_cast<u8>((static_cast<u8>(byte * pow3[t]) * 3) >> 8);
+                        y[120 + h + 2 * t] = (f32(digit) - 1.0f) * d;
+                    }
+                }
+            }
+            return;
+        }
         case TensorType::TQ1_0: {
             const block_tq1_0* b = static_cast<const block_tq1_0*>(src);
             static const u8 pow3[5] = {1, 3, 9, 27, 81};
@@ -928,6 +960,12 @@ void matvec_scalar(TensorType t, const void* w, const f32* x, f32* y, u32 rows, 
                                       [](const block_tq1_0& b, f32* o) {
                                           dequant_row(TensorType::TQ1_0, &b, o, QK_K);
                                       });
+            return;
+        case TensorType::PTQ1_0:
+            gemv_generic<block_ptq1_0>(w, x, y, rows, cols, 128,
+                                       [](const block_ptq1_0& b, f32* o) {
+                                           dequant_row(TensorType::PTQ1_0, &b, o, 128);
+                                       });
             return;
         case TensorType::Q4_K:
             gemv_q4_k_scalar(w, x, y, rows, cols);
