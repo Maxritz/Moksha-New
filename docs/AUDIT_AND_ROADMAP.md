@@ -373,11 +373,12 @@ stay Performance). After fix: all 7 original tests PASS.
 | T12 — Windows prefetch | **DONE** | PrefetchVirtualMemory/DiscardVirtualMemory |
 | T2,T4,T5,T10 | NOT STARTED | sinks/SWA, io_uring(Linux-blocked), layer-major prefill, MTP |
 
-**Format support matrix (corpus-driven):** AVX2 for f32/f16/bf16/q8_0/q4_0/q4_K/q5_K/q6_K/q2_K/
-iq4_nl/iq4_xs/mxfp4/nvfp4/q1_0 (13). Scalar for q5_0/q5_1/q3_K. Remaining corpus formats:
-IQ2_XXS/IQ2_XS/IQ2_S/IQ3_XXS/IQ3_S/IQ1_S/IQ1_M (grids now available), TQ1_0/TQ2_0, ROCmFPX
-100/101/102/107, PTQ 142/143, Q4_1, Q2_0. Remaining archs: qwen35 (Gated DeltaNet+M-RoPE),
-gpt-oss (SWA+sink), deepseek2/4 (MLA), nemotron (Mamba2), bitnet/laguna/flint/dspark/granite.
+**Format support matrix (corpus-driven):** AVX2 for f32/f16/bf16/q8_0/q4_0/q4_1/q4_K/q5_K/q6_K/q2_K/
+iq4_nl/iq4_xs/mxfp4/nvfp4/q1_0 (14). Scalar for q5_0/q5_1/q3_K/tq1_0/tq2_0/q2_0/iq2_xxs/iq2_xs/
+iq2_s/iq3_xxs/iq3_s (11). **22 formats total.** Remaining corpus formats needing fork-specific
+specs: ROCmFPX 100/101/102/107 (layouts not in standard headers), PTQ 142/143, IQ1_S/IQ1_M (grid
+extraction), Q8_K (intermediate). Remaining archs: qwen35 (Gated DeltaNet+M-RoPE), gpt-oss
+(SWA+sink), deepseek2/4 (MLA), nemotron (Mamba2), bitnet/laguna/flint/dspark/granite.
 
 All 8 test binaries PASS after T1+T7+T3(13 formats)+T6+T8(4 formats)+T11+T12+RAM fix.
 
