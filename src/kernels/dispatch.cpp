@@ -21,7 +21,7 @@ const KernelTable& table() {
                                 TensorType::Q8_0,  TensorType::Q4_0,  TensorType::Q5_0,
                                 TensorType::Q5_1,  TensorType::Q2_K,  TensorType::Q3_K,
                                 TensorType::Q4_K,  TensorType::Q5_K,  TensorType::Q6_K,
-                                TensorType::IQ4_NL};
+                                TensorType::IQ4_NL, TensorType::IQ1_S, TensorType::IQ1_M};
     for (TensorType ty : types) t.gemv[static_cast<u32>(ty)] = scalar_gemv(ty);
 
     t.avx2 = cpu_has(kIsaAvx2) && cpu_has(kIsaFma);

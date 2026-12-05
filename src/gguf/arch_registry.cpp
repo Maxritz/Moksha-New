@@ -157,15 +157,31 @@ bool arch_resolve(const GgufFile& g, ModelConfig* cfg, char* err, u64 err_len) {
         }
     }
 
-    if (cfg->n_head == 0 || cfg->n_embd % cfg->n_head != 0) {
+    // qwen35/gpt-oss have an attention head_dim independent of n_embd/n_head, so
+    // skip the divisibility check and derive head_dim from the tensors instead.
+    const bool indep_head = std::strcmp(a, "qwen35") == 0 || std::strcmp(a, "qwen3_5") == 0 ||
+                            std::strcmp(a, "gpt-oss") == 0 || std::strcmp(a, "gptoss_moe") == 0;
+    if (cfg->n_head == 0 || (!indep_head && cfg->n_embd % cfg->n_head != 0)) {
         return fail("embedding_length not divisible by head_count", nullptr);
     }
-    cfg->n_head_dim = cfg->n_embd / cfg->n_head;
+    cfg->n_head_dim = indep_head ? 0 : cfg->n_embd / cfg->n_head;
     // Prefer the actual attn_q width (gpt-oss head_dim is independent of n_embd/n_head).
     if (const GgufTensor* q = g.tensor("blk.0.attn_q.weight")) {
         if (q->n_dims >= 2 && cfg->n_head && q->ne[1] % cfg->n_head == 0)
             cfg->n_head_dim = static_cast<u32>(q->ne[1] / cfg->n_head);
     }
+    // qwen35: blk.0 is recurrent; take head_dim from the first full-attention block.
+    if (cfg->n_head_dim == 0) {
+        for (u32 l = 0; l < cfg->n_layer; ++l) {
+            char nm[64];
+            std::snprintf(nm, sizeof(nm), "blk.%u.attn_q_norm.weight", l);
+            if (const GgufTensor* qn = g.tensor(nm)) {
+                if (qn->n_dims >= 1) cfg->n_head_dim = static_cast<u32>(qn->ne[0]);
+                break;
+            }
+        }
+    }
+    if (cfg->n_head_dim == 0) cfg->n_head_dim = cfg->n_embd / cfg->n_head;
     if (cfg->n_head_kv == 0) cfg->n_head_kv = cfg->n_head;
     if (cfg->n_head_kv > cfg->n_head) return fail("head_count_kv > head_count", nullptr);
     if (cfg->n_ff == 0) return fail("feed_forward_length is zero", nullptr);
