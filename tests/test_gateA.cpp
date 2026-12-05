@@ -149,6 +149,23 @@ int main() {
             for (auto& b : w5[r].qs) b = static_cast<u8>(rng.next() & 0xFF);
         }
         parity("q5_k", TensorType::Q5_K, w5.data(), kx, krows, kcols);
+
+        std::vector<block_q2_K> w2(krows);
+        for (u32 r = 0; r < krows; ++r) {
+            w2[r].d = float_to_half(0.01f);
+            w2[r].dmin = float_to_half(0.005f);
+            for (auto& s : w2[r].scales) s = static_cast<u8>(rng.next() & 0xFF);
+            for (auto& b : w2[r].qs) b = static_cast<u8>(rng.next() & 0xFF);
+        }
+        parity("q2_k", TensorType::Q2_K, w2.data(), kx, krows, kcols);
+
+        const u32 iq_nb = kcols / QK;   // 256/32 = 8 blocks per row
+        std::vector<block_iq4_nl> wi(krows * iq_nb);
+        for (u32 r = 0; r < krows * iq_nb; ++r) {
+            wi[r].d = float_to_half(0.01f);
+            for (auto& b : wi[r].qs) b = static_cast<u8>(rng.next() & 0xFF);
+        }
+        parity("iq4_nl", TensorType::IQ4_NL, wi.data(), kx, krows, kcols);
     }
     {
         // Q8_0 quantize/dequantize round-trip error bound.

@@ -35,13 +35,15 @@ const KernelTable& table() {
         t.gemv[static_cast<u32>(TensorType::Q4_K)] = avx2::gemv_q4_K;
         t.gemv[static_cast<u32>(TensorType::Q6_K)] = avx2::gemv_q6_K;
         t.gemv[static_cast<u32>(TensorType::Q5_K)] = avx2::gemv_q5_K;
+        t.gemv[static_cast<u32>(TensorType::IQ4_NL)] = avx2::gemv_iq4_nl;
+        t.gemv[static_cast<u32>(TensorType::Q2_K)] = avx2::gemv_q2_K;
     }
 
     char isa[96];
     isa_string(topo.isa, isa, sizeof(isa));
     std::snprintf(isa_buf, sizeof(isa_buf), "%s | gemv: %s", isa,
-                  t.avx2 ? "avx2+fma (f32/f16/bf16/q8_0/q4_0/q4_k/q5_k/q6_k), scalar (q5_0/q5_1/"
-                           "q2_k/q3_k/iq4_nl)"
+                  t.avx2 ? "avx2+fma (f32/f16/bf16/q8_0/q4_0/q4_k/q5_k/q6_k/q2_k/iq4_nl), scalar "
+                           "(q5_0/q5_1/q3_k)"
                          : "scalar");
     t.isa = isa_buf;
     return t;
