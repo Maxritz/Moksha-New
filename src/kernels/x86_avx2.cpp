@@ -341,32 +341,33 @@ MOKSHA_AVX2 void gemv_iq4_nl(const void* w, const f32* x, f32* y, u32 rows, u32 
 MOKSHA_AVX2 void gemv_q2_K(const void* w, const f32* x, f32* y, u32 rows, u32 cols) {
     const block_q2_K* W = static_cast<const block_q2_K*>(w);
     const u32 nb = cols / QK_K;
+    f32 tmp[QK_K];
     for (u32 r = 0; r < rows; ++r) {
         const block_q2_K* row = W + static_cast<u64>(r) * nb;
         __m256 acc = _mm256_setzero_ps();
         for (u32 b = 0; b < nb; ++b) {
             const f32 d = half_to_float(row[b].d);
             const f32 mn = half_to_float(row[b].dmin);
-            const u8* q = row[b].qs;
+            const u8* q0 = row[b].qs;
             u32 is = 0;
             for (u32 blk = 0; blk < QK_K; blk += 128) {
-                int shift = 0;
+                u32 shift = 0;
+                const u8* q = q0 + blk / 4;
                 for (u32 j = 0; j < 4; ++j) {
                     u8 sc = row[b].scales[is++];
-                    const __m256 dl = _mm256_set1_ps(d * f32(sc & 0x0F));
-                    const __m256 ml = _mm256_set1_ps(mn * f32(sc >> 4));
-                    const f32* xb = x + blk + j * 32;
-                    acc = _mm256_fmadd_ps(q2_8(q + 0, shift, dl, ml), _mm256_loadu_ps(xb + 0), acc);
-                    acc = _mm256_fmadd_ps(q2_8(q + 8, shift, dl, ml), _mm256_loadu_ps(xb + 8), acc);
+                    const f32 dl = d * f32(sc & 0x0F), ml = mn * f32(sc >> 4);
+                    for (u32 l = 0; l < 16; ++l)
+                        tmp[blk + j * 32 + l] = dl * f32((q[l] >> shift) & 3) - ml;
                     sc = row[b].scales[is++];
-                    const __m256 dl2 = _mm256_set1_ps(d * f32(sc & 0x0F));
-                    const __m256 ml2 = _mm256_set1_ps(mn * f32(sc >> 4));
-                    acc = _mm256_fmadd_ps(q2_8(q + 16, shift, dl2, ml2), _mm256_loadu_ps(xb + 16), acc);
-                    acc = _mm256_fmadd_ps(q2_8(q + 24, shift, dl2, ml2), _mm256_loadu_ps(xb + 24), acc);
+                    const f32 dl2 = d * f32(sc & 0x0F), ml2 = mn * f32(sc >> 4);
+                    for (u32 l = 0; l < 16; ++l)
+                        tmp[blk + j * 32 + 16 + l] = dl2 * f32((q[l + 16] >> shift) & 3) - ml2;
                     shift += 2;
                 }
-                q += 32;
             }
+            const f32* xb = x + static_cast<u64>(b) * QK_K;
+            for (u32 i = 0; i < QK_K; i += 8)
+                acc = _mm256_fmadd_ps(_mm256_loadu_ps(tmp + i), _mm256_loadu_ps(xb + i), acc);
         }
         y[r] = hsum256(acc);
     }
