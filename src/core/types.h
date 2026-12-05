@@ -180,13 +180,13 @@ struct block_iq1_s {
 };
 static_assert(sizeof(block_iq1_s) == 2 + 32 + 16, "block_iq1_s layout");
 
-// IQ1_M: 256 elements, 56 bytes. 8 scale bytes (4 u16) + 32 qs + 16 qh.
+// IQ1_M: 256 elements, 56 bytes. 32 qs + 16 qh + 8 scale bytes (4 u16).
 struct block_iq1_m {
-    u8 scales[QK_K / 32];  // 8 bytes: 4 u16 packed super-block scale
     u8 qs[QK_K / 8];       // 32 bytes: grid index low 8 bits
     u8 qh[QK_K / 16];      // 16 bytes: grid idx high bits + sign
+    u8 scales[QK_K / 32];  // 8 bytes: 4 u16 packed super-block scale
 };
-static_assert(sizeof(block_iq1_m) == 8 + 32 + 16, "block_iq1_m layout");
+static_assert(sizeof(block_iq1_m) == 32 + 16 + 8, "block_iq1_m layout");
 
 // IQ2_XXS: 256 elements, 66 bytes. fp16 scale + 32 u16 grid/sign indices.
 struct block_iq2_xxs {
