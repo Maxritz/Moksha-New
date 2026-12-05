@@ -1227,10 +1227,22 @@ void Engine::fwht_transform(f32* x, u32 n, u32 sign_off) {
 // Inverse of fwht_transform (FWHT then signs) — restores the primal basis.
 void Engine::fwht_inverse(f32* x, u32 n, u32 sign_off) {
     if (!has_hadamard_ || !hadamard_signs_) return;
-    fwht_transform(x, n, sign_off);  // FWHT is its own inverse (normalized)
-    // fwht_transform already applied signs; apply them again to cancel (signs^-1=signs)
+    const u32 B = hadamard_block_;
+    const f32 norm = 1.0f / std::sqrt(static_cast<f32>(B));
+    for (u32 base = 0; base < n; base += B) {
+        for (u32 h = 1; h < B; h <<= 1) {
+            for (u32 i = 0; i < B; i += (h << 1)) {
+                for (u32 j = 0; j < h; ++j) {
+                    const f32 a = x[base + i + j], b = x[base + i + j + h];
+                    x[base + i + j] = a + b;
+                    x[base + i + j + h] = a - b;
+                }
+            }
+        }
+        for (u32 i = 0; i < B; ++i) x[base + i] *= norm;
+    }
     const f32* s = hadamard_signs_ + sign_off;
-    for (u32 i = 0; i < n; ++i) x[i] *= s[i];
+    for (u32 i = 0; i < n; ++i) x[i] *= s[i];  // signs (inverse of signs-then-FWHT)
 }
 
 bool Engine::forward_qwen35(u32 token, u32 pos) {
@@ -1238,6 +1250,7 @@ bool Engine::forward_qwen35(u32 token, u32 pos) {
     const u8* row =
         static_cast<const u8*>(tok_embd_.p) + static_cast<u64>(token) * tok_embd_.row_bytes();
     kern::dequant_row(tok_embd_.t, row, x_, cfg_.n_embd);
+    if (has_hadamard_) fwht_inverse(x_, cfg_.n_embd, 0);  // tied embedding: restore primal basis
 
     for (u32 l = 0; l < cfg_.n_layer; ++l) {
         Layer& L = layers_[l];
@@ -1253,6 +1266,7 @@ bool Engine::forward_qwen35(u32 token, u32 pos) {
     }
 
     kern::rmsnorm(xb_, x_, out_norm_, cfg_.n_embd, cfg_.rms_eps);
+    if (has_hadamard_ && out_tied_) fwht_transform(xb_, cfg_.n_embd, 0);  // tied output head: rotate
     gemv(out_w_.t, out_w_.p, xb_, logits_, cfg_.n_vocab, cfg_.n_embd);
     ++stats_.tokens;
     ++pos_;
