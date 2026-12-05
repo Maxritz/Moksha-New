@@ -34,6 +34,8 @@ struct ModelConfig {
     bool experts_packed = true;
     bool has_output_weight = true;
     bool has_attention_bias = false;
+    u32 n_swa = 0;            // sliding-window size (0 = full attention)
+    bool has_attn_sinks = false;  // per-head attention sink logits (gpt-oss)
 };
 
 bool arch_supported(const char* arch);

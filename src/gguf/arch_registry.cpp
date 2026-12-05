@@ -12,7 +12,7 @@ namespace {
 // (qwen2moe/qwen3moe/mixtral/olmoe). Anything with a different block layout is
 // listed below and rejected with its missing subsystem named.
 const char* kSupported[] = {"llama", "mistral",  "qwen2",    "qwen3",   "qwen2moe",
-                           "qwen3moe", "mixtral", "olmoe"};
+                           "qwen3moe", "mixtral", "olmoe", "gpt-oss"};
 
 struct ArchRequirement {
     const char* arch;
@@ -34,7 +34,6 @@ const ArchRequirement kNeeds[] = {
     {"deepseek3", "MLA absorbed attention (q_lora/kv_lora + compressed KV) blocks"},
     {"mellum", "the Mellum block layout (no verified GGUF mapping yet)"},
     {"flintmoe", "the Flint MoE block layout (no verified GGUF mapping yet)"},
-    {"gptoss", "GPT-OSS sliding-window + attention-sink blocks"},
 };
 
 // Reads `<arch>.<suffix>` as u32, tolerating per-layer arrays (max element).
@@ -180,6 +179,9 @@ bool arch_resolve(const GgufFile& g, ModelConfig* cfg, char* err, u64 err_len) {
     cfg->experts_packed = g.tensor("blk.0.ffn_gate_exps.weight") != nullptr;
     cfg->has_output_weight = g.tensor("output.weight") != nullptr;
     cfg->has_attention_bias = g.tensor("blk.0.attn_q.bias") != nullptr;
+    // gpt-oss: per-head attention sinks + sliding-window attention.
+    cfg->has_attn_sinks = g.tensor("blk.0.attn_sinks.weight") != nullptr;
+    arch_u32(g, a, "attention.sliding_window", &cfg->n_swa);
     return true;
 }
 

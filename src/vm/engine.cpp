@@ -42,11 +42,13 @@ struct AttnCtx {
     f32* scores = nullptr;    // n_workers * n_ctx
     f32* kbuf = nullptr;      // n_workers * head_dim (dequant scratch)
     f32* vbuf = nullptr;      // n_workers * head_dim
+    const f32* sinks = nullptr;  // n_head sink logits (or nullptr)
     u32 n_head = 0;
     u32 n_head_kv = 0;
     u32 hd = 0;
     u32 n_ctx = 0;
     u32 pos = 0;
+    u32 swa = 0;              // sliding window (0 = full)
     f32 scale = 1.0f;
 };
 
@@ -59,14 +61,20 @@ void attn_task(void* raw, u32 h, u32 worker) {
     f32* kb = c->kbuf + static_cast<u64>(worker) * c->hd;
     f32* vb = c->vbuf + static_cast<u64>(worker) * c->hd;
     const u32 n = c->pos + 1;
-    for (u32 t = 0; t < n; ++t) {
+    const u32 t0 = (c->swa && n > c->swa) ? (n - c->swa) : 0;  // SWA window start
+    for (u32 t = t0; t < n; ++t) {
         c->kv->load_k(c->kv_slot, t, kvh, kb);
         sc[t] = kern::dot_f32(qh, kb, c->hd) * c->scale;
     }
-    kern::softmax_inplace(sc, n);
+    // Attention sinks: append the per-head sink logit as an extra always-present
+    // element in the softmax denominator (it has no value, so contributes 0 to
+    // the output). p_i = exp(s_i) / (exp(sink) + sum_j exp(s_j)).
+    u32 m = n - t0;
+    if (c->sinks) { sc[n] = c->sinks[h]; ++m; }
+    kern::softmax_inplace(sc + t0, m);
     f32* oh = c->out + static_cast<u64>(h) * c->hd;
     for (u32 i = 0; i < c->hd; ++i) oh[i] = 0.0f;
-    for (u32 t = 0; t < n; ++t) {
+    for (u32 t = t0; t < n; ++t) {
         const f32 w = sc[t];
         c->kv->load_v(c->kv_slot, t, kvh, vb);
         for (u32 i = 0; i < c->hd; ++i) oh[i] += w * vb[i];
@@ -193,7 +201,7 @@ bool Engine::load(const char* path, const EngineOpts& opts, char* err, u64 err_l
     need += kv_per_pos * n_ctx_;
     need += align64((u64)slots * slot_bytes) + (u64)slots * 128ull;
     need += align64((u64)cfg_.n_vocab * sizeof(f32));
-    need += align64((u64)n_ctx * sizeof(f32) * nt);
+    need += align64((u64)(n_ctx_ + 1) * sizeof(f32) * nt);  // scores (+1 sink slot)
     need += 2ull * nt * cfg_.n_head_dim * sizeof(f32);  // attention k/v scratch
     need += 32ull << 20;  // activations, route tables, norms, alignment slack
     if (!arena_.init(need)) return fail("cannot reserve engine arena");
@@ -238,7 +246,7 @@ bool Engine::load(const char* path, const EngineOpts& opts, char* err, u64 err_l
     router_ = arena_.alloc_array<f32>(std::max<u32>(1, cfg_.n_expert));
     used_ = arena_.alloc_array<u8>(std::max<u32>(1, cfg_.n_expert));
     logits_ = arena_.alloc_array<f32>(cfg_.n_vocab);
-    scores_ = arena_.alloc_array<f32>(static_cast<u64>(n_ctx_) * nt);
+    scores_ = arena_.alloc_array<f32>(static_cast<u64>(n_ctx_ + 1) * nt);  // +1 for sink logit
     kbuf_ = arena_.alloc_array<f32>(static_cast<u64>(nt) * cfg_.n_head_dim);
     vbuf_ = arena_.alloc_array<f32>(static_cast<u64>(nt) * cfg_.n_head_dim);
     pred_ = arena_.alloc_array<u32>(kMaxRoute);
@@ -367,7 +375,18 @@ bool Engine::resolve_tensors(char* err, u64 err_len) {
         vector_from_tensor(gguf_.tensor(name), L.attn_norm, cfg_.n_embd);
         std::snprintf(name, sizeof(name), "blk.%u.ffn_norm.weight", l);
         vector_from_tensor(gguf_.tensor(name), L.ffn_norm, cfg_.n_embd);
+        if (!L.ffn_norm) {
+            // gpt-oss names it post_attention_norm.
+            std::snprintf(name, sizeof(name), "blk.%u.post_attention_norm.weight", l);
+            vector_from_tensor(gguf_.tensor(name), L.ffn_norm, cfg_.n_embd);
+        }
         if (!L.attn_norm || !L.ffn_norm) return fail("missing layer norms");
+
+        // gpt-oss per-head attention sinks.
+        if (cfg_.has_attn_sinks) {
+            std::snprintf(name, sizeof(name), "blk.%u.attn_sinks.weight", l);
+            vector_from_tensor(gguf_.tensor(name), L.attn_sinks, cfg_.n_head);
+        }
 
         std::snprintf(name, sizeof(name), "blk.%u.attn_q.weight", l);
         if (!bind(gguf_.tensor(name), L.wq, cfg_.n_embd, q_dim_, "attn_q")) return false;
@@ -383,6 +402,8 @@ bool Engine::resolve_tensors(char* err, u64 err_len) {
             const GgufTensor* gi = gguf_.tensor(name);
             if (!gi) return fail("missing ffn_gate_inp.weight (metadata says MoE)");
             if (!bind(gi, L.gate_inp, cfg_.n_embd, cfg_.n_expert, "ffn_gate_inp")) return false;
+            std::snprintf(name, sizeof(name), "blk.%u.ffn_gate_inp.bias", l);
+            vector_from_tensor(gguf_.tensor(name), L.gate_inp_bias, cfg_.n_expert);
         } else {
             std::snprintf(name, sizeof(name), "blk.%u.ffn_gate.weight", l);
             const GgufTensor* fg = gguf_.tensor(name);
@@ -463,7 +484,7 @@ void Engine::gemv(TensorType t, const void* w, const f32* x, f32* y, u32 rows, u
     pool_.run(gemv_task, &job, tasks);
 }
 
-void Engine::attention(u32 kv_slot, u32 pos) {
+void Engine::attention(u32 kv_slot, u32 pos, const f32* sinks) {
     AttnCtx c;
     c.q = q_;
     c.kv = &kv_;
@@ -477,6 +498,8 @@ void Engine::attention(u32 kv_slot, u32 pos) {
     c.hd = cfg_.n_head_dim;
     c.n_ctx = n_ctx_;
     c.pos = pos;
+    c.swa = cfg_.n_swa;
+    c.sinks = sinks;
     c.scale = 1.0f / std::sqrt(static_cast<f32>(cfg_.n_head_dim));
     pool_.run(attn_task, &c, cfg_.n_head);
 }
@@ -497,6 +520,7 @@ bool Engine::moe(u32 layer, const f32* xin) {
     }
 
     gemv(L.gate_inp.t, L.gate_inp.p, xin, router_, cfg_.n_expert, cfg_.n_embd);
+    if (L.gate_inp_bias) kern::vec_add(router_, L.gate_inp_bias, cfg_.n_expert);
     for (u32 d = 0; d < cfg_.n_expert; ++d) {
         if (!std::isfinite(router_[d])) router_[d] = 0.0f;
     }
@@ -673,7 +697,7 @@ bool Engine::forward(u32 token, u32 pos) {
 
         kv_.store(kv_slot, pos, k_, v_);
 
-        attention(kv_slot, pos);
+        attention(kv_slot, pos, L.attn_sinks);
         gemv(L.wo.t, L.wo.p, attn_, proj_, cfg_.n_embd, q_dim_);
         kern::vec_add(x_, proj_, cfg_.n_embd);
 

@@ -116,8 +116,10 @@ class Engine {
         f32* bq = nullptr;
         f32* bk = nullptr;
         f32* bv = nullptr;
+        f32* gate_inp_bias = nullptr;   // router bias (gpt-oss)
         Mat shexp_gate, shexp_up, shexp_down, shexp_router;
         bool has_shexp = false;
+        f32* attn_sinks = nullptr;   // per-head sink logits (gpt-oss), n_head
         // Dense (single-expert) FFN used by llama/mistral-style decoders.
         Mat ffn_gate, ffn_up, ffn_down;
         bool has_dense_ffn = false;
@@ -126,7 +128,7 @@ class Engine {
     bool resolve_tensors(char* err, u64 err_len);
     bool forward(u32 token, u32 pos);
     void gemv(TensorType t, const void* w, const f32* x, f32* y, u32 rows, u32 cols);
-    void attention(u32 kv_slot, u32 pos);
+    void attention(u32 kv_slot, u32 pos, const f32* sinks);
     bool moe(u32 layer, const f32* x);
     void vector_from_tensor(const GgufTensor* t, f32*& dst, u32 expect);
 
