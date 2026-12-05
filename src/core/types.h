@@ -26,6 +26,7 @@ using f64 = double;
 constexpr u32 QK = 32;      // elements per classic quant block
 constexpr u32 QK_K = 256;   // elements per K-quant super-block
 constexpr u32 QK_NVFP4 = 64;  // elements per NVFP4 block
+constexpr u32 QK1_0 = 128;    // elements per Q1_0 block
 constexpr u64 kCacheLine = 64;
 constexpr u64 kSector = 4096;  // expert extent alignment (page / NVMe sector)
 
@@ -181,6 +182,13 @@ struct block_nvfp4 {
 };
 static_assert(sizeof(block_nvfp4) == 4 + 32, "block_nvfp4 layout");
 
+// Q1_0: 128 elements, 18 bytes. fp16 scale + 1 sign bit per element.
+struct block_q1_0 {
+    u16 d;
+    u8 qs[QK1_0 / 8];  // 16 bytes -> 128 sign bits
+};
+static_assert(sizeof(block_q1_0) == 2 + 16, "block_q1_0 layout");
+
 // UE4M3 (bias 7, no sign) -> float, halved to fold the 2x-scaled kFp4Values LUT.
 inline f32 ue4m3_to_fp32(u8 x) {
     if (x == 0 || x == 0x7F) return 0.0f;
@@ -246,6 +254,7 @@ enum class TensorType : u32 {
     BF16 = 30,
     MXFP4 = 39,
     NVFP4 = 40,
+    Q1_0 = 41,
     Unknown = 0xFFFFFFFFu,
 };
 
@@ -269,6 +278,7 @@ inline const char* type_name(TensorType t) {
         case TensorType::BF16: return "BF16";
         case TensorType::MXFP4: return "MXFP4";
         case TensorType::NVFP4: return "NVFP4";
+        case TensorType::Q1_0: return "Q1_0";
         default: return "UNKNOWN";
     }
 }
@@ -293,6 +303,7 @@ inline u32 type_block_elems(TensorType t) {
         case TensorType::IQ4_XS: return QK_K;
         case TensorType::MXFP4: return QK;
         case TensorType::NVFP4: return QK_NVFP4;
+        case TensorType::Q1_0: return QK1_0;
         default: return 0;
     }
 }
@@ -317,6 +328,7 @@ inline u32 type_block_bytes(TensorType t) {
         case TensorType::IQ4_XS: return 136;
         case TensorType::MXFP4: return 17;
         case TensorType::NVFP4: return 36;
+        case TensorType::Q1_0: return 18;
         default: return 0;
     }
 }
@@ -347,6 +359,7 @@ inline bool type_supported(TensorType t) {
         case TensorType::IQ4_XS: return true;
         case TensorType::MXFP4: return true;
         case TensorType::NVFP4: return true;
+        case TensorType::Q1_0: return true;
         default: return false;
     }
 }

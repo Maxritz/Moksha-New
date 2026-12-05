@@ -513,6 +513,29 @@ MOKSHA_AVX2 void gemv_nvfp4(const void* w, const f32* x, f32* y, u32 rows, u32 c
     }
 }
 
+// Q1_0 GEMV: 128 sign bits -> ±d.
+MOKSHA_AVX2 void gemv_q1_0(const void* w, const f32* x, f32* y, u32 rows, u32 cols) {
+    const block_q1_0* W = static_cast<const block_q1_0*>(w);
+    const u32 nb = cols / QK1_0;
+    for (u32 r = 0; r < rows; ++r) {
+        const block_q1_0* row = W + static_cast<u64>(r) * nb;
+        __m256 acc = _mm256_setzero_ps();
+        for (u32 b = 0; b < nb; ++b) {
+            const __m256 dv = _mm256_set1_ps(half_to_float(row[b].d));
+            const f32* xb = x + static_cast<u64>(b) * QK1_0;
+            for (u32 j = 0; j < QK1_0 / 8; ++j) {
+                const u8 q = row[b].qs[j];
+                i8 sgn8[8];
+                for (u32 k = 0; k < 8; ++k) sgn8[k] = ((q >> k) & 1) ? -1 : 1;
+                __m128i sv = _mm_loadl_epi64(reinterpret_cast<const __m128i*>(sgn8));
+                __m256 v = _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(sv)), dv);
+                acc = _mm256_fmadd_ps(v, _mm256_loadu_ps(xb + j * 8), acc);
+            }
+        }
+        y[r] = hsum256(acc);
+    }
+}
+
 }  // namespace moksha::kern::avx2
 
 #endif  // __x86_64__ || _M_X64

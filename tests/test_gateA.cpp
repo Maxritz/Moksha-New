@@ -191,6 +191,14 @@ int main() {
             for (auto& b : wn[r].qs) b = static_cast<u8>(rng.next() & 0xFF);
         }
         parity("nvfp4", TensorType::NVFP4, wn.data(), kx, krows, kcols);
+
+        const u32 q1_nb = kcols / QK1_0;   // 256/128 = 2 blocks per row
+        std::vector<block_q1_0> w1(krows * q1_nb);
+        for (u32 r = 0; r < krows * q1_nb; ++r) {
+            w1[r].d = float_to_half(0.01f);
+            for (auto& b : w1[r].qs) b = static_cast<u8>(rng.next() & 0xFF);
+        }
+        parity("q1_0", TensorType::Q1_0, w1.data(), kx, krows, kcols);
     }
     {
         // Q8_0 quantize/dequantize round-trip error bound.

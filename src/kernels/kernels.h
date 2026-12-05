@@ -43,6 +43,7 @@ void gemv_q2_K(const void* w, const f32* x, f32* y, u32 rows, u32 cols);
 void gemv_mxfp4(const void* w, const f32* x, f32* y, u32 rows, u32 cols);
 void gemv_iq4_xs(const void* w, const f32* x, f32* y, u32 rows, u32 cols);
 void gemv_nvfp4(const void* w, const f32* x, f32* y, u32 rows, u32 cols);
+void gemv_q1_0(const void* w, const f32* x, f32* y, u32 rows, u32 cols);
 }  // namespace avx2
 
 // Shared math -----------------------------------------------------------------

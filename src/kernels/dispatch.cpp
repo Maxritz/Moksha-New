@@ -40,6 +40,7 @@ const KernelTable& table() {
         t.gemv[static_cast<u32>(TensorType::MXFP4)] = avx2::gemv_mxfp4;
         t.gemv[static_cast<u32>(TensorType::IQ4_XS)] = avx2::gemv_iq4_xs;
         t.gemv[static_cast<u32>(TensorType::NVFP4)] = avx2::gemv_nvfp4;
+        t.gemv[static_cast<u32>(TensorType::Q1_0)] = avx2::gemv_q1_0;
     }
 
     char isa[96];
