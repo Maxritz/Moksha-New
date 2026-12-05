@@ -148,6 +148,11 @@ bool arch_resolve(const GgufFile& g, ModelConfig* cfg, char* err, u64 err_len) {
         return fail("embedding_length not divisible by head_count", nullptr);
     }
     cfg->n_head_dim = cfg->n_embd / cfg->n_head;
+    // Prefer the actual attn_q width (gpt-oss head_dim is independent of n_embd/n_head).
+    if (const GgufTensor* q = g.tensor("blk.0.attn_q.weight")) {
+        if (q->n_dims >= 2 && cfg->n_head && q->ne[1] % cfg->n_head == 0)
+            cfg->n_head_dim = static_cast<u32>(q->ne[1] / cfg->n_head);
+    }
     if (cfg->n_head_kv == 0) cfg->n_head_kv = cfg->n_head;
     if (cfg->n_head_kv > cfg->n_head) return fail("head_count_kv > head_count", nullptr);
     if (cfg->n_ff == 0) return fail("feed_forward_length is zero", nullptr);
