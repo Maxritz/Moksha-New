@@ -4,6 +4,7 @@
 #include <cstring>
 
 #include "kernels/kernels.h"
+#include "kernels/iq_tables.h"
 
 namespace moksha::kern {
 
@@ -103,6 +104,48 @@ void dequant_row(TensorType t, const void* src, f32* dst, u32 n) {
                         y[ib * 32 + 16 + j] = dl * f32(kIq4NlValues[q[j] >> 4]);
                     }
                     q += 16;
+                }
+            }
+            return;
+        }
+        case TensorType::IQ2_XXS: {
+            const block_iq2_xxs* b = static_cast<const block_iq2_xxs*>(src);
+            for (u32 i = 0; i < n / QK_K; ++i) {
+                const f32 d = half_to_float(b[i].d);
+                f32* y = dst + static_cast<u64>(i) * QK_K;
+                for (u32 ib32 = 0; ib32 < QK_K / 32; ++ib32) {
+                    u32 aux32[2];
+                    std::memcpy(aux32, b[i].qs + 4 * ib32, 2 * sizeof(u32));
+                    const u8* aux8 = reinterpret_cast<const u8*>(aux32);
+                    const f32 db = d * (0.5f + f32(aux32[1] >> 28)) * 0.25f;
+                    for (u32 l = 0; l < 4; ++l) {
+                        const u8* grid = reinterpret_cast<const u8*>(iqt::iq2xxs_grid + aux8[l]);
+                        const u8 signs = iqt::ksigns_iq2xs[(aux32[1] >> (7 * l)) & 127];
+                        for (u32 j = 0; j < 8; ++j)
+                            y[j] = db * f32(grid[j]) * ((signs & iqt::kmask_iq2xs[j]) ? -1.0f : 1.0f);
+                        y += 8;
+                    }
+                }
+            }
+            return;
+        }
+        case TensorType::IQ2_XS: {
+            const block_iq2_xs* b = static_cast<const block_iq2_xs*>(src);
+            for (u32 i = 0; i < n / QK_K; ++i) {
+                const f32 d = half_to_float(b[i].d);
+                f32* y = dst + static_cast<u64>(i) * QK_K;
+                for (u32 ib32 = 0; ib32 < QK_K / 32; ++ib32) {
+                    const f32 db0 = d * (0.5f + f32(b[i].scales[ib32] & 0x0F)) * 0.25f;
+                    const f32 db1 = d * (0.5f + f32(b[i].scales[ib32] >> 4)) * 0.25f;
+                    for (u32 l = 0; l < 4; ++l) {
+                        const u16 q = b[i].qs[4 * ib32 + l];
+                        const u8* grid = reinterpret_cast<const u8*>(iqt::iq2xs_grid + (q & 511));
+                        const u8 signs = iqt::ksigns_iq2xs[q >> 9];
+                        const f32 db = (l / 2 == 0) ? db0 : db1;
+                        for (u32 j = 0; j < 8; ++j)
+                            y[j] = db * f32(grid[j]) * ((signs & iqt::kmask_iq2xs[j]) ? -1.0f : 1.0f);
+                        y += 8;
+                    }
                 }
             }
             return;
@@ -520,6 +563,18 @@ void matvec_scalar(TensorType t, const void* w, const f32* x, f32* y, u32 rows, 
                                       [](const block_mxfp4& b, f32* o) {
                                           dequant_row(TensorType::MXFP4, &b, o, QK);
                                       });
+            return;
+        case TensorType::IQ2_XXS:
+            gemv_generic<block_iq2_xxs>(w, x, y, rows, cols, QK_K,
+                                        [](const block_iq2_xxs& b, f32* o) {
+                                            dequant_row(TensorType::IQ2_XXS, &b, o, QK_K);
+                                        });
+            return;
+        case TensorType::IQ2_XS:
+            gemv_generic<block_iq2_xs>(w, x, y, rows, cols, QK_K,
+                                       [](const block_iq2_xs& b, f32* o) {
+                                           dequant_row(TensorType::IQ2_XS, &b, o, QK_K);
+                                       });
             return;
         case TensorType::NVFP4:
             gemv_generic<block_nvfp4>(w, x, y, rows, cols, QK_NVFP4,

@@ -214,6 +214,21 @@ int main() {
             for (auto& b : wt1[r].qh) b = static_cast<u8>(rng.next() & 0xFF);
         }
         parity("tq1_0", TensorType::TQ1_0, wt1.data(), kx, krows, kcols);
+
+        std::vector<block_iq2_xxs> wxx(krows);
+        for (u32 r = 0; r < krows; ++r) {
+            wxx[r].d = float_to_half(0.01f);
+            for (auto& q : wxx[r].qs) q = static_cast<u16>(rng.next() & 0xFFFF);
+        }
+        parity("iq2_xxs", TensorType::IQ2_XXS, wxx.data(), kx, krows, kcols);
+
+        std::vector<block_iq2_xs> wxs(krows);
+        for (u32 r = 0; r < krows; ++r) {
+            wxs[r].d = float_to_half(0.01f);
+            for (auto& q : wxs[r].qs) q = static_cast<u16>(rng.next() & 0xFFFF);
+            for (auto& s : wxs[r].scales) s = static_cast<u8>(rng.next() & 0xFF);
+        }
+        parity("iq2_xs", TensorType::IQ2_XS, wxs.data(), kx, krows, kcols);
     }
     {
         // Q8_0 quantize/dequantize round-trip error bound.
