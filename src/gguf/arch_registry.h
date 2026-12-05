@@ -43,6 +43,14 @@ struct ModelConfig {
     u32 n_rot = 0;            // rope dims within head_k
     u32 leading_dense = 0;    // first N layers are dense FFN (not MoE)
     bool is_mla = false;
+    // qwen35 Gated DeltaNet (linear attention) hybrid.
+    bool is_qwen35 = false;
+    u32 full_attn_interval = 4;  // every Nth layer is full attention
+    u32 ssm_d_conv = 4;
+    u32 ssm_d_state = 128;
+    u32 ssm_dt_rank = 32;
+    u32 ssm_n_group = 16;
+    u32 ssm_d_inner = 4096;
 };
 
 bool arch_supported(const char* arch);

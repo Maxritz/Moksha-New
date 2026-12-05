@@ -12,7 +12,7 @@ namespace {
 // (qwen2moe/qwen3moe/mixtral/olmoe). Anything with a different block layout is
 // listed below and rejected with its missing subsystem named.
 const char* kSupported[] = {"llama", "mistral",  "qwen2",    "qwen3",   "qwen2moe",
-                           "qwen3moe", "mixtral", "olmoe", "gpt-oss", "deepseek2"};
+                           "qwen3moe", "mixtral", "olmoe", "gpt-oss", "deepseek2", "qwen35"};
 
 struct ArchRequirement {
     const char* arch;
@@ -23,10 +23,9 @@ struct ArchRequirement {
 // explicitly turns a confusing tensor-shape failure into an actionable error.
 const ArchRequirement kNeeds[] = {
     {"qwen3next", "Gated DeltaNet + gated full-attention hybrid layers"},
-    // Qwen3.5 writes the key as `qwen35` (this is what the Bonsai 2 GGUFs use);
-    // the underscore spelling is kept for conversions that emit it.
-    {"qwen35", "Gated DeltaNet + gated full-attention hybrid layers (Bonsai 2 / Qwen3.5)"},
-    {"qwen3_5", "Gated DeltaNet + gated full-attention hybrid layers"},
+    // Qwen3.5/3.6/3.8 and Bonsai 2 all emit `general.architecture = qwen35`
+    // (the underscore spelling `qwen3_5` appears in some conversions); both are
+    // handled by the Gated DeltaNet forward in the engine.
     {"qwen4_exp", "Gated DeltaNet + Qwen Sparse Attention + gated residual + n-gram embedding"},
     {"deepseek4", "the DeepSeek V4 sparse-attention block layout"},
     {"mellum", "the Mellum block layout (no verified GGUF mapping yet)"},
@@ -114,6 +113,15 @@ bool arch_resolve(const GgufFile& g, ModelConfig* cfg, char* err, u64 err_len) {
 
     const char* a = cfg->arch;
     if (!arch_u32(g, a, "block_count", &cfg->n_layer)) return fail("missing block_count", nullptr);
+    // MTP/NextN draft blocks are stored after the main decoder (e.g. Qwen3.5
+    // ships blk.32 as a full-attention MTP head). Exclude trailing nextn blocks
+    // so the recurrent/full-attention pattern matches the executed layers.
+    while (cfg->n_layer > 0) {
+        char nm[64];
+        std::snprintf(nm, sizeof(nm), "blk.%u.nextn.eh_proj.weight", cfg->n_layer - 1);
+        if (!g.tensor(nm)) break;
+        --cfg->n_layer;
+    }
     if (!arch_u32(g, a, "embedding_length", &cfg->n_embd)) return fail("missing embedding_length", nullptr);
     if (!arch_u32(g, a, "attention.head_count", &cfg->n_head)) return fail("missing head_count", nullptr);
     if (!arch_u32(g, a, "attention.head_count_kv", &cfg->n_head_kv)) cfg->n_head_kv = cfg->n_head;
@@ -192,6 +200,49 @@ bool arch_resolve(const GgufFile& g, ModelConfig* cfg, char* err, u64 err_len) {
         arch_u32(g, a, "attention.value_length", &cfg->head_v);
         arch_u32(g, a, "rope.dimension_count", &cfg->n_rot);
         arch_u32(g, a, "leading_dense_block_count", &cfg->leading_dense);
+    }
+    // qwen35 Gated DeltaNet hybrid. Prefer metadata, fall back to tensor shapes
+    // (the shapes are always present for the recurrent layers).
+    if (std::strcmp(a, "qwen35") == 0 || std::strcmp(a, "qwen3_5") == 0) {
+        cfg->is_qwen35 = true;
+        if (!arch_u32(g, a, "full_attention_interval", &cfg->full_attn_interval) ||
+            cfg->full_attn_interval == 0)
+            cfg->full_attn_interval = 4;
+        arch_u32(g, a, "ssm.conv_kernel", &cfg->ssm_d_conv);
+        arch_u32(g, a, "ssm.state_size", &cfg->ssm_d_state);
+        arch_u32(g, a, "ssm.time_step_rank", &cfg->ssm_dt_rank);
+        arch_u32(g, a, "ssm.group_count", &cfg->ssm_n_group);
+        arch_u32(g, a, "ssm.inner_size", &cfg->ssm_d_inner);
+        // rope dims for the full-attention layers (text 1-D M-RoPE -> RoPE).
+        if (!arch_u32(g, a, "rope.dimension_count", &cfg->n_rot) || cfg->n_rot == 0)
+            cfg->n_rot = cfg->n_head_dim;
+        // Derive the SSM geometry from blk.0 tensor shapes when metadata is absent.
+        if (const GgufTensor* t = g.tensor("blk.0.ssm_conv1d.weight")) {
+            if (t->n_dims >= 2) {
+                cfg->ssm_d_conv = static_cast<u32>(t->ne[0]);
+                const u64 conv_dim = t->ne[1];
+                if (const GgufTensor* o = g.tensor("blk.0.ssm_out.weight")) {
+                    cfg->ssm_d_inner = static_cast<u32>(o->ne[0]);  // value_dim
+                    if (cfg->ssm_d_state == 0) {
+                        // head_v == head_k == ssm_norm length
+                        if (const GgufTensor* nm = g.tensor("blk.0.ssm_norm.weight"))
+                            cfg->ssm_d_state = static_cast<u32>(nm->ne[0]);
+                    }
+                    if (cfg->ssm_dt_rank == 0) {
+                        if (const GgufTensor* a0 = g.tensor("blk.0.ssm_a"))
+                            cfg->ssm_dt_rank = static_cast<u32>(a0->ne[0]);
+                    }
+                    const u64 key_dim = (conv_dim - cfg->ssm_d_inner) / 2;
+                    if (cfg->ssm_d_state)
+                        cfg->ssm_n_group = static_cast<u32>(key_dim / cfg->ssm_d_state);
+                }
+            }
+        }
+        if (cfg->ssm_d_conv == 0) cfg->ssm_d_conv = 4;
+        if (cfg->ssm_d_state == 0) cfg->ssm_d_state = 128;
+        if (cfg->ssm_dt_rank == 0) cfg->ssm_dt_rank = 32;
+        if (cfg->ssm_n_group == 0) cfg->ssm_n_group = 16;
+        if (cfg->ssm_d_inner == 0) cfg->ssm_d_inner = cfg->n_embd;
     }
     return true;
 }

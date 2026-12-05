@@ -211,6 +211,15 @@ bool Engine::load(const char* path, const EngineOpts& opts, char* err, u64 err_l
         need += (u64(cfg_.kv_lora) + cfg_.n_rot) * sizeof(f32);      // kvc
         need += (u64)n_ctx * sizeof(f32) * nt;                       // mla scores
     }
+    if (cfg_.is_qwen35) {
+        const u32 key_dim = cfg_.ssm_n_group * cfg_.ssm_d_state;
+        const u32 value_dim = cfg_.ssm_d_inner;
+        const u32 conv_dim = 2u * key_dim + value_dim;
+        need += (u64)cfg_.n_layer * (cfg_.ssm_d_conv - 1) * conv_dim * sizeof(f32);  // conv state
+        need += (u64)cfg_.n_layer * cfg_.ssm_dt_rank * cfg_.ssm_d_state * cfg_.ssm_d_state * sizeof(f32);  // ssm state
+        need += (2ull * cfg_.n_head * cfg_.n_head_dim + 2ull * conv_dim + 2ull * value_dim +
+                 key_dim * 2 + cfg_.ssm_dt_rank * 3) * sizeof(f32);  // scratch
+    }
     need += 32ull << 20;  // activations, route tables, norms, alignment slack
     if (!arena_.init(need)) return fail("cannot reserve engine arena");
 
@@ -232,6 +241,31 @@ bool Engine::load(const char* path, const EngineOpts& opts, char* err, u64 err_l
         mla_scores_ = arena_.alloc_array<f32>((u64)n_ctx_ * nt);
         if (!mla_cache_ || !mla_qabs_ || !mla_acc_ || !mla_kvc_ || !mla_scores_)
             return fail("out of arena for MLA cache/scratch");
+    }
+
+    if (cfg_.is_qwen35) {
+        const u32 hd = cfg_.n_head_dim;
+        const u32 key_dim = cfg_.ssm_n_group * cfg_.ssm_d_state;
+        const u32 value_dim = cfg_.ssm_d_inner;
+        const u32 conv_dim = 2u * key_dim + value_dim;
+        qg_full_ = arena_.alloc_array<f32>(2u * cfg_.n_head * hd);
+        ssm_qkv_ = arena_.alloc_array<f32>(conv_dim);
+        ssm_z_ = arena_.alloc_array<f32>(value_dim);
+        ssm_beta_ = arena_.alloc_array<f32>(cfg_.ssm_dt_rank);
+        ssm_alpha_ = arena_.alloc_array<f32>(cfg_.ssm_dt_rank);
+        ssm_g_ = arena_.alloc_array<f32>(cfg_.ssm_dt_rank);
+        ssm_q_ = arena_.alloc_array<f32>(key_dim);
+        ssm_k_ = arena_.alloc_array<f32>(key_dim);
+        ssm_v_ = arena_.alloc_array<f32>(value_dim);
+        ssm_o_ = arena_.alloc_array<f32>(value_dim);
+        conv_state_ = static_cast<f32*>(arena_.alloc0(
+            (u64)cfg_.n_layer * (cfg_.ssm_d_conv - 1) * conv_dim * sizeof(f32), 64));
+        ssm_state_ = static_cast<f32*>(arena_.alloc0(
+            (u64)cfg_.n_layer * cfg_.ssm_dt_rank * cfg_.ssm_d_state * cfg_.ssm_d_state * sizeof(f32),
+            64));
+        if (!qg_full_ || !ssm_qkv_ || !ssm_z_ || !ssm_beta_ || !ssm_alpha_ || !ssm_g_ || !ssm_q_ ||
+            !ssm_k_ || !ssm_v_ || !ssm_o_ || !conv_state_ || !ssm_state_)
+            return fail("out of arena for qwen35 scratch/state");
     }
 
     if (!dense) {
@@ -319,6 +353,10 @@ void Engine::unload() {
     pred_ = nullptr;
     route_lists_ = nullptr;
     route_counts_ = nullptr;
+    mla_cache_ = mla_qabs_ = mla_acc_ = mla_kvc_ = mla_scores_ = nullptr;
+    qg_full_ = ssm_qkv_ = ssm_z_ = ssm_beta_ = ssm_alpha_ = ssm_g_ = nullptr;
+    ssm_q_ = ssm_k_ = ssm_v_ = ssm_o_ = nullptr;
+    conv_state_ = ssm_state_ = nullptr;
     q_dim_ = kv_dim_ = n_ctx_ = pos_ = 0;
     loops_ = 1;
     loop_begin_ = loop_end_ = kv_slots_ = 0;
@@ -445,6 +483,65 @@ bool Engine::resolve_tensors(char* err, u64 err_len) {
                 L.has_dense_ffn = true;
                 if (ff > n_max_ff_) n_max_ff_ = ff;
             }
+            continue;
+        }
+
+        // qwen35 Gated DeltaNet hybrid: recurrent layers carry the SSM tensors,
+        // every full_attn_interval-th layer is a gated full-attention block.
+        if (cfg_.is_qwen35) {
+            const u32 hd = cfg_.n_head_dim;
+            const bool is_recr = ((l + 1) % cfg_.full_attn_interval) != 0;
+            if (is_recr) {
+                const u32 key_dim = cfg_.ssm_n_group * cfg_.ssm_d_state;
+                const u32 value_dim = cfg_.ssm_d_inner;
+                const u32 conv_dim = 2u * key_dim + value_dim;
+                std::snprintf(name, sizeof(name), "blk.%u.attn_qkv.weight", l);
+                if (!bind(gguf_.tensor(name), L.wqkv, cfg_.n_embd, conv_dim, "attn_qkv")) return false;
+                std::snprintf(name, sizeof(name), "blk.%u.attn_gate.weight", l);
+                if (!bind(gguf_.tensor(name), L.wqkv_gate, cfg_.n_embd, value_dim, "attn_gate")) return false;
+                std::snprintf(name, sizeof(name), "blk.%u.ssm_conv1d.weight", l);
+                if (!bind(gguf_.tensor(name), L.ssm_conv1d, cfg_.ssm_d_conv, conv_dim, "ssm_conv1d")) return false;
+                std::snprintf(name, sizeof(name), "blk.%u.ssm_dt.bias", l);
+                vector_from_tensor(gguf_.tensor(name), L.ssm_dt, cfg_.ssm_dt_rank);
+                std::snprintf(name, sizeof(name), "blk.%u.ssm_a", l);
+                vector_from_tensor(gguf_.tensor(name), L.ssm_a, cfg_.ssm_dt_rank);
+                std::snprintf(name, sizeof(name), "blk.%u.ssm_alpha.weight", l);
+                if (!bind(gguf_.tensor(name), L.ssm_alpha, cfg_.n_embd, cfg_.ssm_dt_rank, "ssm_alpha")) return false;
+                std::snprintf(name, sizeof(name), "blk.%u.ssm_beta.weight", l);
+                if (!bind(gguf_.tensor(name), L.ssm_beta, cfg_.n_embd, cfg_.ssm_dt_rank, "ssm_beta")) return false;
+                std::snprintf(name, sizeof(name), "blk.%u.ssm_norm.weight", l);
+                vector_from_tensor(gguf_.tensor(name), L.ssm_norm, cfg_.ssm_d_state);
+                std::snprintf(name, sizeof(name), "blk.%u.ssm_out.weight", l);
+                if (!bind(gguf_.tensor(name), L.ssm_out, value_dim, cfg_.n_embd, "ssm_out")) return false;
+            } else {
+                const u32 qg_dim = 2u * cfg_.n_head * hd;
+                const u32 kvh_dim = cfg_.n_head_kv * hd;
+                std::snprintf(name, sizeof(name), "blk.%u.attn_q.weight", l);
+                if (!bind(gguf_.tensor(name), L.wq, cfg_.n_embd, qg_dim, "attn_q")) return false;
+                std::snprintf(name, sizeof(name), "blk.%u.attn_k.weight", l);
+                if (!bind(gguf_.tensor(name), L.wk, cfg_.n_embd, kvh_dim, "attn_k")) return false;
+                std::snprintf(name, sizeof(name), "blk.%u.attn_v.weight", l);
+                if (!bind(gguf_.tensor(name), L.wv, cfg_.n_embd, kvh_dim, "attn_v")) return false;
+                std::snprintf(name, sizeof(name), "blk.%u.attn_output.weight", l);
+                if (!bind(gguf_.tensor(name), L.wo, cfg_.n_head * hd, cfg_.n_embd, "attn_output")) return false;
+                std::snprintf(name, sizeof(name), "blk.%u.attn_q_norm.weight", l);
+                vector_from_tensor(gguf_.tensor(name), L.q_norm, hd);
+                std::snprintf(name, sizeof(name), "blk.%u.attn_k_norm.weight", l);
+                vector_from_tensor(gguf_.tensor(name), L.k_norm, hd);
+            }
+            std::snprintf(name, sizeof(name), "blk.%u.ffn_gate.weight", l);
+            const GgufTensor* fg = gguf_.tensor(name);
+            std::snprintf(name, sizeof(name), "blk.%u.ffn_up.weight", l);
+            const GgufTensor* fu = gguf_.tensor(name);
+            std::snprintf(name, sizeof(name), "blk.%u.ffn_down.weight", l);
+            const GgufTensor* fd = gguf_.tensor(name);
+            if (!fg || !fu || !fd) return fail("missing dense FFN tensors (ffn_gate/up/down)");
+            const u32 ff = static_cast<u32>(fg->ne[1]);
+            if (!bind(fg, L.ffn_gate, cfg_.n_embd, ff, "ffn_gate") ||
+                !bind(fu, L.ffn_up, cfg_.n_embd, ff, "ffn_up") ||
+                !bind(fd, L.ffn_down, ff, cfg_.n_embd, "ffn_down")) return false;
+            L.has_dense_ffn = true;
+            if (ff > n_max_ff_) n_max_ff_ = ff;
             continue;
         }
 
@@ -806,8 +903,176 @@ void Engine::mla_attention(u32 kv_slot, u32 pos, const Layer& L) {
     }
 }
 
+// qwen35 helpers ----------------------------------------------------------------
+// Partial RoPE over the first n_rot dims (NeoX half-split, matching Qwen3.5's
+// rotate_half). For text the three mrope sections share one position, so the
+// section recomposition reduces to this standard rotation.
+static void qwen35_rope_partial(f32* v, u32 n_head, u32 head_dim, u32 n_rot, u32 pos,
+                                f32 theta) {
+    const u32 half = n_rot / 2;
+    for (u32 h = 0; h < n_head; ++h) {
+        f32* p = v + static_cast<u64>(h) * head_dim;
+        for (u32 i = 0; i < half; ++i) {
+            const f32 inv = std::pow(theta, -2.0f * f32(i) / f32(n_rot));
+            const f32 ang = f32(pos) * inv;
+            const f32 c = std::cos(ang), s = std::sin(ang);
+            const f32 a = p[i], b = p[i + half];
+            p[i] = a * c - b * s;
+            p[i + half] = a * s + b * c;
+        }
+    }
+}
+
+static void qwen35_l2norm(f32* v, u32 n, f32 eps) {
+    f32 ss = 0.0f;
+    for (u32 i = 0; i < n; ++i) ss += v[i] * v[i];
+    const f32 inv = 1.0f / std::sqrt(ss + eps);
+    for (u32 i = 0; i < n; ++i) v[i] *= inv;
+}
+
+// Gated full-attention layer (every full_attn_interval-th block).
+void Engine::qwen35_full_attn(u32 l, u32 kv_slot, u32 pos) {
+    Layer& L = layers_[l];
+    const u32 hd = cfg_.n_head_dim;
+    const u32 nh = cfg_.n_head, nkv = cfg_.n_head_kv;
+    const u32 qdim = nh * hd;
+    // Fused Q+gate projection, interleaved per head: [q0|g0|q1|g1|...].
+    gemv(L.wq.t, L.wq.p, xb_, qg_full_, 2u * qdim, cfg_.n_embd);
+    for (u32 h = 0; h < nh; ++h) {
+        const f32* qh = qg_full_ + static_cast<u64>(h) * 2u * hd;   // query
+        f32* dst = q_ + static_cast<u64>(h) * hd;
+        kern::vec_copy(dst, qh, hd);
+        if (L.q_norm) kern::rmsnorm(dst, dst, L.q_norm, hd, cfg_.rms_eps);
+    }
+    gemv(L.wk.t, L.wk.p, xb_, k_, nkv * hd, cfg_.n_embd);
+    if (L.k_norm) {
+        for (u32 h = 0; h < nkv; ++h)
+            kern::rmsnorm(k_ + static_cast<u64>(h) * hd, k_ + static_cast<u64>(h) * hd, L.k_norm,
+                          hd, cfg_.rms_eps);
+    }
+    gemv(L.wv.t, L.wv.p, xb_, v_, nkv * hd, cfg_.n_embd);
+    qwen35_rope_partial(q_, nh, hd, cfg_.n_rot, pos, cfg_.rope_theta);
+    qwen35_rope_partial(k_, nkv, hd, cfg_.n_rot, pos, cfg_.rope_theta);
+    kv_.store(kv_slot, pos, k_, v_);
+    attention(kv_slot, pos, nullptr);
+    // sigmoid gate, interleaved per head (gate follows each query head).
+    for (u32 h = 0; h < nh; ++h) {
+        const f32* g = qg_full_ + static_cast<u64>(h) * 2u * hd + hd;
+        f32* o = attn_ + static_cast<u64>(h) * hd;
+        for (u32 i = 0; i < hd; ++i) o[i] /= (1.0f + std::exp(-g[i]));
+    }
+    gemv(L.wo.t, L.wo.p, attn_, proj_, cfg_.n_embd, qdim);
+}
+
+// Gated DeltaNet (linear attention) layer.
+void Engine::qwen35_linear(u32 l) {
+    Layer& L = layers_[l];
+    const u32 hd = cfg_.ssm_d_state;           // head_k == head_v
+    const u32 nk = cfg_.ssm_n_group;           // k-heads
+    const u32 nv = cfg_.ssm_dt_rank;           // v-heads
+    const u32 key_dim = nk * hd;
+    const u32 value_dim = cfg_.ssm_d_inner;
+    const u32 conv_dim = 2u * key_dim + value_dim;
+    const u32 dconv = cfg_.ssm_d_conv;
+    const f32 eps = cfg_.rms_eps;
+
+    gemv(L.wqkv.t, L.wqkv.p, xb_, ssm_qkv_, conv_dim, cfg_.n_embd);      // raw qkv
+    gemv(L.wqkv_gate.t, L.wqkv_gate.p, xb_, ssm_z_, value_dim, cfg_.n_embd);
+    gemv(L.ssm_beta.t, L.ssm_beta.p, xb_, ssm_beta_, nv, cfg_.n_embd);
+    gemv(L.ssm_alpha.t, L.ssm_alpha.p, xb_, ssm_alpha_, nv, cfg_.n_embd);
+    for (u32 h = 0; h < nv; ++h) {
+        const f32 b = ssm_beta_[h];
+        ssm_beta_[h] = 1.0f / (1.0f + std::exp(-b));                      // sigmoid(beta)
+        const f32 a = ssm_alpha_[h] + L.ssm_dt[h];
+        const f32 sp = (a > 20.0f) ? a : std::log1p(std::exp(a));         // softplus
+        ssm_g_[h] = sp * L.ssm_a[h];                                      // log-decay (<= 0)
+    }
+
+    // Causal depthwise conv over [history | current], then SiLU. qg_full_ is the
+    // conv-output buffer (size conv_dim); ssm_qkv_ stays raw for the history.
+    f32* cs = conv_state_ + static_cast<u64>(l) * (dconv - 1) * conv_dim;
+    const f32* w = static_cast<const f32*>(L.ssm_conv1d.p);               // w[c*dconv + tap]
+    for (u32 c = 0; c < conv_dim; ++c) {
+        f32 acc = 0.0f;
+        for (u32 j = 0; j < dconv - 1; ++j) acc += cs[j * conv_dim + c] * w[c * dconv + j];
+        acc += ssm_qkv_[c] * w[c * dconv + (dconv - 1)];
+        qg_full_[c] = acc / (1.0f + std::exp(-acc));                      // SiLU
+    }
+    for (u32 j = 0; j + 1 < dconv - 1; ++j)
+        std::memmove(cs + j * conv_dim, cs + (j + 1) * conv_dim,
+                     static_cast<size_t>(conv_dim) * sizeof(f32));
+    std::memcpy(cs + (dconv - 2) * conv_dim, ssm_qkv_,
+                static_cast<size_t>(conv_dim) * sizeof(f32));
+
+    f32* q = qg_full_;
+    f32* k = qg_full_ + key_dim;
+    f32* v = qg_full_ + 2u * key_dim;
+    for (u32 h = 0; h < nk; ++h) {                                        // L2 norm q,k per k-head
+        qwen35_l2norm(q + static_cast<u64>(h) * hd, hd, eps);
+        qwen35_l2norm(k + static_cast<u64>(h) * hd, hd, eps);
+    }
+
+    // Gated delta rule per v-head. State S is stored transposed: M[j*hd+i]=S[i][j].
+    // V heads are tiled (v-head h uses k-head h % nk) to match the GGUF layout.
+    const f32 scale = 1.0f / std::sqrt(static_cast<f32>(hd));
+    for (u32 h = 0; h < nv; ++h) {
+        const u32 kh = h % nk;
+        const f32* qh = q + static_cast<u64>(kh) * hd;
+        const f32* khv = k + static_cast<u64>(kh) * hd;
+        const f32* vh = v + static_cast<u64>(h) * hd;
+        f32* M = ssm_state_ + (static_cast<u64>(l) * nv + h) * hd * hd;
+        const f32 eg = std::exp(ssm_g_[h]);
+        for (u32 idx = 0; idx < hd * hd; ++idx) M[idx] *= eg;             // S *= exp(g)
+        const f32 beta = ssm_beta_[h];
+        for (u32 j = 0; j < hd; ++j) {                                    // err + outer update (row-wise)
+            f32* row = M + static_cast<u64>(j) * hd;
+            const f32 sum = kern::dot_f32(row, khv, hd);
+            const f32 e = (vh[j] - sum) * beta;
+            for (u32 i = 0; i < hd; ++i) row[i] += e * khv[i];
+        }
+        f32* oh = ssm_o_ + static_cast<u64>(h) * hd;
+        for (u32 j = 0; j < hd; ++j)
+            oh[j] = scale * kern::dot_f32(M + static_cast<u64>(j) * hd, qh, hd);
+    }
+
+    // Gated RMSNorm: normalize per v-head with ssm_norm, multiply by SiLU(z).
+    for (u32 h = 0; h < nv; ++h) {
+        f32* oh = ssm_o_ + static_cast<u64>(h) * hd;
+        kern::rmsnorm(oh, oh, L.ssm_norm, hd, eps);
+        const f32* zh = ssm_z_ + static_cast<u64>(h) * hd;
+        for (u32 i = 0; i < hd; ++i) oh[i] *= zh[i] / (1.0f + std::exp(-zh[i]));
+    }
+    gemv(L.ssm_out.t, L.ssm_out.p, ssm_o_, proj_, cfg_.n_embd, value_dim);
+}
+
+bool Engine::forward_qwen35(u32 token, u32 pos) {
+    if (token >= cfg_.n_vocab || pos >= n_ctx_) return false;
+    const u8* row =
+        static_cast<const u8*>(tok_embd_.p) + static_cast<u64>(token) * tok_embd_.row_bytes();
+    kern::dequant_row(tok_embd_.t, row, x_, cfg_.n_embd);
+
+    for (u32 l = 0; l < cfg_.n_layer; ++l) {
+        Layer& L = layers_[l];
+        kern::rmsnorm(xb_, x_, L.attn_norm, cfg_.n_embd, cfg_.rms_eps);
+        if (((l + 1) % cfg_.full_attn_interval) != 0)
+            qwen35_linear(l);
+        else
+            qwen35_full_attn(l, l, pos);
+        kern::vec_add(x_, proj_, cfg_.n_embd);
+        kern::rmsnorm(xb_, x_, L.ffn_norm, cfg_.n_embd, cfg_.rms_eps);
+        if (!moe(l, xb_)) return false;   // dense SwiGLU FFN
+    }
+
+    kern::rmsnorm(xb_, x_, out_norm_, cfg_.n_embd, cfg_.rms_eps);
+    gemv(out_w_.t, out_w_.p, xb_, logits_, cfg_.n_vocab, cfg_.n_embd);
+    ++stats_.tokens;
+    ++pos_;
+    return true;
+}
+
 bool Engine::forward(u32 token, u32 pos) {
     if (cfg_.is_mla) return forward_mla(token, pos);
+    if (cfg_.is_qwen35) return forward_qwen35(token, pos);
     if (token >= cfg_.n_vocab) return false;
     if (pos >= n_ctx_) return false;
     const u32 hd = cfg_.n_head_dim;

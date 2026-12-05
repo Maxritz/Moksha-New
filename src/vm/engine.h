@@ -115,6 +115,12 @@ class Engine {
         Mat wq, wk, wv, wo, gate_inp;
         Mat wkv_a, wkv_b;          // MLA compressed-KV projections
         f32* kv_a_norm = nullptr;  // MLA kv_lora RMSNorm
+        // qwen35 Gated DeltaNet (linear attention) tensors.
+        Mat wqkv, wqkv_gate;       // fused qkv + z-gate input projections
+        Mat ssm_conv1d, ssm_alpha, ssm_beta, ssm_out;
+        f32* ssm_dt = nullptr;     // [dt_rank]
+        f32* ssm_a = nullptr;      // [dt_rank] (negative A)
+        f32* ssm_norm = nullptr;   // [head_v]
         f32* bq = nullptr;
         f32* bk = nullptr;
         f32* bv = nullptr;
@@ -131,6 +137,9 @@ class Engine {
     bool forward(u32 token, u32 pos);
     bool forward_mla(u32 token, u32 pos);
     void mla_attention(u32 kv_slot, u32 pos, const Layer& L);
+    bool forward_qwen35(u32 token, u32 pos);
+    void qwen35_full_attn(u32 l, u32 kv_slot, u32 pos);
+    void qwen35_linear(u32 l);
     void gemv(TensorType t, const void* w, const f32* x, f32* y, u32 rows, u32 cols);
     void attention(u32 kv_slot, u32 pos, const f32* sinks);
     bool moe(u32 layer, const f32* x);
@@ -180,6 +189,19 @@ class Engine {
     f32* mla_acc_ = nullptr;     // [n_head * kv_lora] weighted kv_cmpr accumulator
     f32* mla_kvc_ = nullptr;     // [kv_lora + n_rot] kv_cmpr_pe scratch
     f32* mla_scores_ = nullptr;  // [n_workers * n_ctx] MLA scores
+    // qwen35 Gated DeltaNet scratch + recurrent state.
+    f32* qg_full_ = nullptr;     // [2 * n_head * head_dim] full-attn Q+gate
+    f32* ssm_qkv_ = nullptr;     // [conv_dim] fused qkv_mixed
+    f32* ssm_z_ = nullptr;       // [value_dim] z gate
+    f32* ssm_beta_ = nullptr;    // [num_v]
+    f32* ssm_alpha_ = nullptr;   // [num_v]
+    f32* ssm_g_ = nullptr;       // [num_v] log-decay
+    f32* ssm_q_ = nullptr;       // [key_dim]
+    f32* ssm_k_ = nullptr;       // [key_dim]
+    f32* ssm_v_ = nullptr;       // [value_dim]
+    f32* ssm_o_ = nullptr;       // [value_dim]
+    f32* conv_state_ = nullptr;  // [n_layer * (d_conv-1) * conv_dim]
+    f32* ssm_state_ = nullptr;   // [n_layer * num_v * head_v * head_v]
     u32 q_dim_ = 0;
     u32 kv_dim_ = 0;
     u32 n_ctx_ = 0;
