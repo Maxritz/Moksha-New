@@ -146,7 +146,15 @@ bool arch_resolve(const GgufFile& g, ModelConfig* cfg, char* err, u64 err_len) {
     u64 n_tokens = 0;
     if (g.token_array(&tokens, &n_tokens)) cfg->n_vocab = static_cast<u32>(n_tokens);
     if (cfg->n_vocab == 0) {
-        if (!arch_u32(g, a, "vocab_size", &cfg->n_vocab)) return fail("missing vocab size", nullptr);
+        if (!arch_u32(g, a, "vocab_size", &cfg->n_vocab)) {
+            // Fall back to the embedding/output row count (some conversions omit
+            // both the token array and vocab_size, e.g. gptoss_moe superexperts).
+            const GgufTensor* te = g.tensor("token_embd.weight");
+            const GgufTensor* ow = g.tensor("output.weight");
+            if (te && te->n_dims >= 2) cfg->n_vocab = static_cast<u32>(te->ne[1]);
+            else if (ow && ow->n_dims >= 2) cfg->n_vocab = static_cast<u32>(ow->ne[1]);
+            else return fail("missing vocab size", nullptr);
+        }
     }
 
     if (cfg->n_head == 0 || cfg->n_embd % cfg->n_head != 0) {
