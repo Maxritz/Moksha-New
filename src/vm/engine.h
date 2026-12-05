@@ -118,6 +118,9 @@ class Engine {
         // qwen35 Gated DeltaNet (linear attention) tensors.
         Mat wqkv, wqkv_gate;       // fused qkv + z-gate input projections
         Mat ssm_conv1d, ssm_alpha, ssm_beta, ssm_out;
+        Mat ssm_in;                // nemotron_h Mamba2 input projection
+        f32* ssm_d = nullptr;      // nemotron_h D (skip) term [n_head]
+        f32* ssm_conv1d_b = nullptr;  // nemotron_h conv1d bias [conv_dim]
         f32* ssm_dt = nullptr;     // [dt_rank]
         f32* ssm_a = nullptr;      // [dt_rank] (negative A)
         f32* ssm_norm = nullptr;   // [head_v]
@@ -140,6 +143,8 @@ class Engine {
     bool forward_qwen35(u32 token, u32 pos);
     void qwen35_full_attn(u32 l, u32 kv_slot, u32 pos);
     void qwen35_linear(u32 l);
+    bool forward_nemotron_h(u32 token, u32 pos);
+    void mamba2_layer(u32 l);
     void gemv(TensorType t, const void* w, const f32* x, f32* y, u32 rows, u32 cols);
     void attention(u32 kv_slot, u32 pos, const f32* sinks);
     bool moe(u32 layer, const f32* x);
@@ -203,6 +208,12 @@ class Engine {
     f32* ssm_o_ = nullptr;       // [value_dim]
     f32* conv_state_ = nullptr;  // [n_layer * (d_conv-1) * conv_dim]
     f32* ssm_state_ = nullptr;   // [n_layer * num_v * head_v * head_v]
+    // nemotron_h Mamba2 scratch + state.
+    f32* nm_zxBCdt_ = nullptr;   // [d_in_proj = 2*d_inner + 2*n_group*d_state + n_head]
+    f32* nm_conv_ = nullptr;     // [conv_dim]
+    f32* nm_y_ = nullptr;        // [d_inner]
+    f32* nm_state_ = nullptr;    // [n_layer * n_head * d_state * head_v]
+    f32* nm_conv_state_ = nullptr;  // [n_layer * (d_conv-1) * conv_dim]
     u32 q_dim_ = 0;
     u32 kv_dim_ = 0;
     u32 n_ctx_ = 0;

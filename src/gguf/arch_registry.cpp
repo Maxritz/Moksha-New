@@ -12,7 +12,8 @@ namespace {
 // (qwen2moe/qwen3moe/mixtral/olmoe). Anything with a different block layout is
 // listed below and rejected with its missing subsystem named.
 const char* kSupported[] = {"llama", "mistral",  "qwen2",    "qwen3",   "qwen2moe",
-                           "qwen3moe", "mixtral", "olmoe", "gpt-oss", "deepseek2", "qwen35"};
+                           "qwen3moe", "mixtral", "olmoe", "gpt-oss", "deepseek2", "qwen35",
+                           "nemotron_h"};
 
 struct ArchRequirement {
     const char* arch;
@@ -160,7 +161,8 @@ bool arch_resolve(const GgufFile& g, ModelConfig* cfg, char* err, u64 err_len) {
     // qwen35/gpt-oss have an attention head_dim independent of n_embd/n_head, so
     // skip the divisibility check and derive head_dim from the tensors instead.
     const bool indep_head = std::strcmp(a, "qwen35") == 0 || std::strcmp(a, "qwen3_5") == 0 ||
-                            std::strcmp(a, "gpt-oss") == 0 || std::strcmp(a, "gptoss_moe") == 0;
+                            std::strcmp(a, "gpt-oss") == 0 || std::strcmp(a, "gptoss_moe") == 0 ||
+                            std::strcmp(a, "nemotron_h") == 0;
     if (cfg->n_head == 0 || (!indep_head && cfg->n_embd % cfg->n_head != 0)) {
         return fail("embedding_length not divisible by head_count", nullptr);
     }
@@ -169,6 +171,17 @@ bool arch_resolve(const GgufFile& g, ModelConfig* cfg, char* err, u64 err_len) {
     if (const GgufTensor* q = g.tensor("blk.0.attn_q.weight")) {
         if (q->n_dims >= 2 && cfg->n_head && q->ne[1] % cfg->n_head == 0)
             cfg->n_head_dim = static_cast<u32>(q->ne[1] / cfg->n_head);
+    }
+    // nemotron_h: blk.0 is recurrent; scan for the first attention block's attn_q.
+    if (cfg->n_head_dim == 0 && indep_head) {
+        for (u32 l = 0; l < cfg->n_layer && cfg->n_head_dim == 0; ++l) {
+            char nm[64];
+            std::snprintf(nm, sizeof(nm), "blk.%u.attn_q.weight", l);
+            if (const GgufTensor* q = g.tensor(nm)) {
+                if (q->n_dims >= 2 && cfg->n_head && q->ne[1] % cfg->n_head == 0)
+                    cfg->n_head_dim = static_cast<u32>(q->ne[1] / cfg->n_head);
+            }
+        }
     }
     // qwen35: blk.0 is recurrent; take head_dim from the first full-attention block.
     if (cfg->n_head_dim == 0) {
@@ -268,6 +281,20 @@ bool arch_resolve(const GgufFile& g, ModelConfig* cfg, char* err, u64 err_len) {
         if (cfg->ssm_d_state == 0) cfg->ssm_d_state = 128;
         if (cfg->ssm_dt_rank == 0) cfg->ssm_dt_rank = 32;
         if (cfg->ssm_n_group == 0) cfg->ssm_n_group = 16;
+        if (cfg->ssm_d_inner == 0) cfg->ssm_d_inner = cfg->n_embd;
+    }
+    // nemotron_h Mamba2 hybrid.
+    if (std::strcmp(a, "nemotron_h") == 0) {
+        cfg->is_nemotron_h = true;
+        arch_u32(g, a, "ssm.conv_kernel", &cfg->ssm_d_conv);
+        arch_u32(g, a, "ssm.state_size", &cfg->ssm_d_state);
+        arch_u32(g, a, "ssm.inner_size", &cfg->ssm_d_inner);
+        arch_u32(g, a, "ssm.time_step_rank", &cfg->ssm_dt_rank);
+        arch_u32(g, a, "ssm.group_count", &cfg->ssm_n_group);
+        if (cfg->ssm_d_conv == 0) cfg->ssm_d_conv = 4;
+        if (cfg->ssm_d_state == 0) cfg->ssm_d_state = 128;
+        if (cfg->ssm_dt_rank == 0) cfg->ssm_dt_rank = 96;
+        if (cfg->ssm_n_group == 0) cfg->ssm_n_group = 8;
         if (cfg->ssm_d_inner == 0) cfg->ssm_d_inner = cfg->n_embd;
     }
     return true;

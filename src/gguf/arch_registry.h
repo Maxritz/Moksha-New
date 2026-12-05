@@ -46,6 +46,7 @@ struct ModelConfig {
     bool router_sigmoid = false;  // DeepSeek-V2/V3 sigmoid gating (not softmax)
     // qwen35 Gated DeltaNet (linear attention) hybrid.
     bool is_qwen35 = false;
+    bool is_nemotron_h = false;  // Mamba2 (SSM) + attention + FFN hybrid
     u32 full_attn_interval = 4;  // every Nth layer is full attention
     u32 ssm_d_conv = 4;
     u32 ssm_d_state = 128;

@@ -220,6 +220,18 @@ bool Engine::load(const char* path, const EngineOpts& opts, char* err, u64 err_l
         need += (2ull * cfg_.n_head * cfg_.n_head_dim + 2ull * conv_dim + 2ull * value_dim +
                  key_dim * 2 + cfg_.ssm_dt_rank * 3) * sizeof(f32);  // scratch
     }
+    if (cfg_.is_nemotron_h) {
+        const u32 d_inner = cfg_.ssm_d_inner;
+        const u32 n_group = cfg_.ssm_n_group;
+        const u32 d_state = cfg_.ssm_d_state;
+        const u32 n_head = cfg_.ssm_dt_rank;
+        const u32 head_v = d_inner / n_head;
+        const u32 conv_dim = d_inner + 2u * n_group * d_state;
+        const u32 d_in_proj = 2u * d_inner + 2u * n_group * d_state + n_head;
+        need += (u64)cfg_.n_layer * n_head * d_state * head_v * sizeof(f32);  // ssm state
+        need += (u64)cfg_.n_layer * (cfg_.ssm_d_conv - 1) * conv_dim * sizeof(f32);  // conv state
+        need += ((u64)d_in_proj + conv_dim + d_inner) * sizeof(f32);  // scratch
+    }
     need += 32ull << 20;  // activations, route tables, norms, alignment slack
     if (!arena_.init(need)) return fail("cannot reserve engine arena");
 
@@ -268,6 +280,25 @@ bool Engine::load(const char* path, const EngineOpts& opts, char* err, u64 err_l
         if (!qg_full_ || !ssm_qkv_ || !ssm_z_ || !ssm_beta_ || !ssm_alpha_ || !ssm_g_ || !ssm_q_ ||
             !ssm_k_ || !ssm_v_ || !ssm_o_ || !conv_state_ || !ssm_state_)
             return fail("out of arena for qwen35 scratch/state");
+    }
+
+    if (cfg_.is_nemotron_h) {
+        const u32 d_inner = cfg_.ssm_d_inner;
+        const u32 n_group = cfg_.ssm_n_group;
+        const u32 d_state = cfg_.ssm_d_state;
+        const u32 n_head = cfg_.ssm_dt_rank;
+        const u32 head_v = d_inner / n_head;
+        const u32 conv_dim = d_inner + 2u * n_group * d_state;
+        const u32 d_in_proj = 2u * d_inner + 2u * n_group * d_state + n_head;
+        nm_zxBCdt_ = arena_.alloc_array<f32>(d_in_proj);
+        nm_conv_ = arena_.alloc_array<f32>(conv_dim);
+        nm_y_ = arena_.alloc_array<f32>(d_inner);
+        nm_state_ = static_cast<f32*>(arena_.alloc0(
+            (u64)cfg_.n_layer * n_head * d_state * head_v * sizeof(f32), 64));
+        nm_conv_state_ = static_cast<f32*>(arena_.alloc0(
+            (u64)cfg_.n_layer * (cfg_.ssm_d_conv - 1) * conv_dim * sizeof(f32), 64));
+        if (!nm_zxBCdt_ || !nm_conv_ || !nm_y_ || !nm_state_ || !nm_conv_state_)
+            return fail("out of arena for nemotron_h scratch/state");
     }
 
     if (!dense) {
@@ -359,6 +390,7 @@ void Engine::unload() {
     qg_full_ = ssm_qkv_ = ssm_z_ = ssm_beta_ = ssm_alpha_ = ssm_g_ = nullptr;
     ssm_q_ = ssm_k_ = ssm_v_ = ssm_o_ = nullptr;
     conv_state_ = ssm_state_ = nullptr;
+    nm_zxBCdt_ = nm_conv_ = nm_y_ = nm_state_ = nm_conv_state_ = nullptr;
     q_dim_ = kv_dim_ = n_ctx_ = pos_ = 0;
     loops_ = 1;
     loop_begin_ = loop_end_ = kv_slots_ = 0;
@@ -439,7 +471,14 @@ bool Engine::resolve_tensors(char* err, u64 err_len) {
             std::snprintf(name, sizeof(name), "blk.%u.post_attention_norm.weight", l);
             vector_from_tensor(gguf_.tensor(name), L.ffn_norm, cfg_.n_embd);
         }
-        if (!L.attn_norm || !L.ffn_norm) return fail("missing layer norms");
+        if (!L.attn_norm || !L.ffn_norm) {
+            // nemotron_h reuses attn_norm for its FFN blocks (no separate ffn_norm).
+            if (cfg_.is_nemotron_h && L.attn_norm && !L.ffn_norm) {
+                L.ffn_norm = L.attn_norm;
+            } else {
+                return fail("missing layer norms");
+            }
+        }
 
         // gpt-oss per-head attention sinks.
         if (cfg_.has_attn_sinks) {
@@ -544,6 +583,64 @@ bool Engine::resolve_tensors(char* err, u64 err_len) {
                 !bind(fd, L.ffn_down, ff, cfg_.n_embd, "ffn_down")) return false;
             L.has_dense_ffn = true;
             if (ff > n_max_ff_) n_max_ff_ = ff;
+            continue;
+        }
+
+        // nemotron_h: each layer is an ssm (Mamba2), attention, or FFN block.
+        if (cfg_.is_nemotron_h) {
+            const u32 d_inner = cfg_.ssm_d_inner;
+            const u32 n_group = cfg_.ssm_n_group;
+            const u32 d_state = cfg_.ssm_d_state;
+            const u32 n_head = cfg_.ssm_dt_rank;
+            const u32 conv_dim = d_inner + 2u * n_group * d_state;
+            const u32 d_in_proj = 2u * d_inner + 2u * n_group * d_state + n_head;
+            char nm[64];
+            std::snprintf(nm, sizeof(nm), "blk.%u.ssm_in.weight", l);
+            if (gguf_.tensor(nm)) {
+                std::snprintf(name, sizeof(name), "blk.%u.ssm_in.weight", l);
+                if (!bind(gguf_.tensor(name), L.ssm_in, cfg_.n_embd, d_in_proj, "ssm_in")) return false;
+                std::snprintf(name, sizeof(name), "blk.%u.ssm_conv1d.weight", l);
+                if (!bind(gguf_.tensor(name), L.ssm_conv1d, cfg_.ssm_d_conv, conv_dim, "ssm_conv1d")) return false;
+                std::snprintf(name, sizeof(name), "blk.%u.ssm_conv1d.bias", l);
+                vector_from_tensor(gguf_.tensor(name), L.ssm_conv1d_b, conv_dim);
+                std::snprintf(name, sizeof(name), "blk.%u.ssm_dt.bias", l);
+                vector_from_tensor(gguf_.tensor(name), L.ssm_dt, n_head);
+                std::snprintf(name, sizeof(name), "blk.%u.ssm_a", l);
+                vector_from_tensor(gguf_.tensor(name), L.ssm_a, n_head);
+                std::snprintf(name, sizeof(name), "blk.%u.ssm_d", l);
+                vector_from_tensor(gguf_.tensor(name), L.ssm_d, n_head);
+                std::snprintf(name, sizeof(name), "blk.%u.ssm_norm.weight", l);
+                vector_from_tensor(gguf_.tensor(name), L.ssm_norm, d_inner);
+                std::snprintf(name, sizeof(name), "blk.%u.ssm_out.weight", l);
+                if (!bind(gguf_.tensor(name), L.ssm_out, d_inner, cfg_.n_embd, "ssm_out")) return false;
+                continue;  // ssm layer: no attn/ffn
+            }
+            std::snprintf(nm, sizeof(nm), "blk.%u.attn_q.weight", l);
+            if (gguf_.tensor(nm)) {
+                const u32 hd = cfg_.n_head_dim;
+                std::snprintf(name, sizeof(name), "blk.%u.attn_q.weight", l);
+                if (!bind(gguf_.tensor(name), L.wq, cfg_.n_embd, cfg_.n_head * hd, "attn_q")) return false;
+                std::snprintf(name, sizeof(name), "blk.%u.attn_k.weight", l);
+                if (!bind(gguf_.tensor(name), L.wk, cfg_.n_embd, cfg_.n_head_kv * hd, "attn_k")) return false;
+                std::snprintf(name, sizeof(name), "blk.%u.attn_v.weight", l);
+                if (!bind(gguf_.tensor(name), L.wv, cfg_.n_embd, cfg_.n_head_kv * hd, "attn_v")) return false;
+                std::snprintf(name, sizeof(name), "blk.%u.attn_output.weight", l);
+                if (!bind(gguf_.tensor(name), L.wo, cfg_.n_head * hd, cfg_.n_embd, "attn_output")) return false;
+            } else {
+                std::snprintf(name, sizeof(name), "blk.%u.ffn_up.weight", l);
+                const GgufTensor* fu = gguf_.tensor(name);
+                std::snprintf(name, sizeof(name), "blk.%u.ffn_down.weight", l);
+                const GgufTensor* fd = gguf_.tensor(name);
+                if (!fu || !fd) {
+                    if (err && err_len) std::snprintf(err, err_len, "engine: missing FFN tensors (ffn_up/down) at layer %u", l);
+                    return false;
+                }
+                const u32 ff = static_cast<u32>(fu->ne[1]);
+                if (!bind(fu, L.ffn_up, cfg_.n_embd, ff, "ffn_up") ||
+                    !bind(fd, L.ffn_down, ff, cfg_.n_embd, "ffn_down")) return false;
+                L.has_dense_ffn = true;  // no gate: relu² FFN
+                if (ff > n_max_ff_) n_max_ff_ = ff;
+            }
             continue;
         }
 
@@ -668,10 +765,15 @@ bool Engine::moe(u32 layer, const f32* xin) {
 
     // Dense decoder (llama/mistral-style, or leading_dense MLA layers): one SwiGLU FFN, no routing.
     if (!cfg_.n_expert || L.has_dense_ffn) {
-        const u32 ff = L.ffn_gate.rows;
-        gemv(L.ffn_gate.t, L.ffn_gate.p, xin, gu_, ff, cfg_.n_embd);
+        const u32 ff = L.ffn_up.rows;
         gemv(L.ffn_up.t, L.ffn_up.p, xin, uu_, ff, cfg_.n_embd);
-        kern::swiglu(act_, gu_, uu_, ff);
+        if (L.ffn_gate.p) {
+            gemv(L.ffn_gate.t, L.ffn_gate.p, xin, gu_, ff, cfg_.n_embd);
+            kern::swiglu(act_, gu_, uu_, ff);
+        } else {
+            // nemotron_h: relu² activation (no gate)
+            for (u32 i = 0; i < ff; ++i) { const f32 v = uu_[i]; act_[i] = v > 0.0f ? v * v : 0.0f; }
+        }
         gemv(L.ffn_down.t, L.ffn_down.p, act_, down_, cfg_.n_embd, ff);
         kern::vec_add(x_, down_, cfg_.n_embd);
         route_counts_[layer] = 0;
@@ -1087,9 +1189,109 @@ bool Engine::forward_qwen35(u32 token, u32 pos) {
     return true;
 }
 
+// nemotron_h Mamba2 (selective scan) layer.
+void Engine::mamba2_layer(u32 l) {
+    Layer& L = layers_[l];
+    const u32 d_inner = cfg_.ssm_d_inner;
+    const u32 n_group = cfg_.ssm_n_group;
+    const u32 d_state = cfg_.ssm_d_state;
+    const u32 n_head = cfg_.ssm_dt_rank;
+    const u32 head_v = d_inner / n_head;
+    const u32 conv_dim = d_inner + 2u * n_group * d_state;
+    const u32 dconv = cfg_.ssm_d_conv;
+    const u32 group_size = d_inner / n_group;
+
+    gemv(L.ssm_in.t, L.ssm_in.p, xb_, nm_zxBCdt_, 2u * d_inner + 2u * n_group * d_state + n_head, cfg_.n_embd);
+    f32* z = nm_zxBCdt_;
+    f32* xBC = nm_zxBCdt_ + d_inner;
+    f32* dt = nm_zxBCdt_ + d_inner + conv_dim;
+
+    // causal depthwise conv1d over xBC + bias + SiLU
+    f32* cs = nm_conv_state_ + (u64)l * (dconv - 1) * conv_dim;
+    const f32* w = static_cast<const f32*>(L.ssm_conv1d.p);  // w[c*dconv + tap]
+    for (u32 c = 0; c < conv_dim; ++c) {
+        f32 acc = L.ssm_conv1d_b ? L.ssm_conv1d_b[c] : 0.0f;
+        for (u32 j = 0; j < dconv - 1; ++j) acc += cs[j * conv_dim + c] * w[c * dconv + j];
+        acc += xBC[c] * w[c * dconv + (dconv - 1)];
+        nm_conv_[c] = acc / (1.0f + std::exp(-acc));  // SiLU
+    }
+    for (u32 j = 0; j + 1 < dconv - 1; ++j)
+        std::memmove(cs + j * conv_dim, cs + (j + 1) * conv_dim, (size_t)conv_dim * sizeof(f32));
+    std::memcpy(cs + (dconv - 2) * conv_dim, xBC, (size_t)conv_dim * sizeof(f32));
+
+    f32* x = nm_conv_;
+    f32* B = nm_conv_ + d_inner;
+    f32* C = nm_conv_ + d_inner + n_group * d_state;
+    for (u32 h = 0; h < n_head; ++h) dt[h] += L.ssm_dt[h];
+
+    // selective scan
+    f32* S = nm_state_ + (u64)l * n_head * d_state * head_v;
+    f32* y = nm_y_;
+    const u32 vper = n_head / n_group;
+    for (u32 h = 0; h < n_head; ++h) {
+        const f32 a = dt[h];
+        const f32 dt_soft = (a > 20.0f) ? a : std::log1p(std::exp(a));
+        const f32 dA = std::exp(dt_soft * L.ssm_a[h]);
+        const u32 g = h / vper;
+        f32* Sh = S + (u64)h * d_state * head_v;
+        for (u32 j = 0; j < head_v; ++j) {
+            const f32 x_dt = x[h * head_v + j] * dt_soft;
+            f32 sum = 0.0f;
+            for (u32 i = 0; i < d_state; ++i) {
+                Sh[i * head_v + j] = dA * Sh[i * head_v + j] + B[g * d_state + i] * x_dt;
+                sum += Sh[i * head_v + j] * C[g * d_state + i];
+            }
+            y[h * head_v + j] = sum + x[h * head_v + j] * L.ssm_d[h];
+        }
+    }
+    // SiLU(z) gate
+    for (u32 i = 0; i < d_inner; ++i) y[i] *= z[i] / (1.0f + std::exp(-z[i]));
+    // grouped RMS norm
+    for (u32 g = 0; g < n_group; ++g)
+        kern::rmsnorm(y + (u64)g * group_size, y + (u64)g * group_size,
+                      L.ssm_norm + (u64)g * group_size, group_size, cfg_.rms_eps);
+    gemv(L.ssm_out.t, L.ssm_out.p, y, proj_, cfg_.n_embd, d_inner);
+}
+
+bool Engine::forward_nemotron_h(u32 token, u32 pos) {
+    if (token >= cfg_.n_vocab || pos >= n_ctx_) return false;
+    const u8* row = static_cast<const u8*>(tok_embd_.p) + (u64)token * tok_embd_.row_bytes();
+    kern::dequant_row(tok_embd_.t, row, x_, cfg_.n_embd);
+    const u32 hd = cfg_.n_head_dim;
+
+    for (u32 l = 0; l < cfg_.n_layer; ++l) {
+        Layer& L = layers_[l];
+        kern::rmsnorm(xb_, x_, L.attn_norm, cfg_.n_embd, cfg_.rms_eps);
+        char nm[64];
+        std::snprintf(nm, sizeof(nm), "blk.%u.ssm_in.weight", l);
+        if (gguf_.tensor(nm)) {
+            mamba2_layer(l);
+            kern::vec_add(x_, proj_, cfg_.n_embd);
+        } else if (L.wq.p) {
+            // standard GQA attention
+            gemv(L.wq.t, L.wq.p, xb_, q_, cfg_.n_head * hd, cfg_.n_embd);
+            gemv(L.wk.t, L.wk.p, xb_, k_, cfg_.n_head_kv * hd, cfg_.n_embd);
+            gemv(L.wv.t, L.wv.p, xb_, v_, cfg_.n_head_kv * hd, cfg_.n_embd);
+            kern::rope_inplace(q_, k_, cfg_.n_head, cfg_.n_head_kv, hd, pos, cfg_.rope_theta);
+            kv_.store(l, pos, k_, v_);
+            attention(l, pos, nullptr);
+            gemv(L.wo.t, L.wo.p, attn_, proj_, cfg_.n_embd, cfg_.n_head * hd);
+            kern::vec_add(x_, proj_, cfg_.n_embd);
+        } else {
+            if (!moe(l, xb_)) return false;  // dense FFN
+        }
+    }
+    kern::rmsnorm(xb_, x_, out_norm_, cfg_.n_embd, cfg_.rms_eps);
+    gemv(out_w_.t, out_w_.p, xb_, logits_, cfg_.n_vocab, cfg_.n_embd);
+    ++stats_.tokens;
+    ++pos_;
+    return true;
+}
+
 bool Engine::forward(u32 token, u32 pos) {
     if (cfg_.is_mla) return forward_mla(token, pos);
     if (cfg_.is_qwen35) return forward_qwen35(token, pos);
+    if (cfg_.is_nemotron_h) return forward_nemotron_h(token, pos);
     if (token >= cfg_.n_vocab) return false;
     if (pos >= n_ctx_) return false;
     const u32 hd = cfg_.n_head_dim;
