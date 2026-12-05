@@ -368,10 +368,12 @@ stay Performance). After fix: all 7 original tests PASS.
 | T3 — AVX2 K-quant GEMV | **PARTIAL (high coverage)** | AVX2 `gemv_q4_K`+`gemv_q5_K`+`gemv_q6_K` done, Gate A parity 1.5e-05/9.5e-06/3.8e-06 (covers Q4_K_M/Q5_K_M/Q6_K models); Q2_K/Q3_K + IQ4_NL + VNNI remain |
 | T6 — O(1) slot table | **DONE** | direct-mapped (layer,expert)->slot+1; find_slot O(1); test_evict 18 configs bit-identical |
 | RAM overhead | **DONE** | meta arena 256→64 MB (was the ~244 MB fixed cost); measured private 325→132 MB with --kvq4 |
-| T8 — new formats | **PARTIAL** | MXFP4(39)+NVFP4(40)+IQ4_XS(23)+Q1_0(41) decode+AVX2, Gate A parity ≤6e-04. IQ2/IQ3/ternary/ROCmFPX/PTQ remain |
+| T8 — new formats | **DONE (26 formats)** | +IQ4_XS/IQ2_XXS/IQ2_XS/IQ2_S/IQ3_XXS/IQ3_S/TQ1_0/TQ2_0/Q1_0/Q4_1/Q2_0/MXFP4/NVFP4/ROCmFP4(100)/ROCMFP4_FAST(101)/ROCMFP6(102)/ROCMFP2(107). Remaining: IQ1_S/IQ1_M, PTQ 142/143 |
+| T9 — archs | **PARTIAL** | gpt-oss DONE (sinks+SWA+post_attention_norm+router bias+head_dim; **gpt-oss-120b 59GB loads+generates**). Remaining: qwen35 (Gated DeltaNet), deepseek (MLA), nemotron (Mamba2) |
 | T11 — long-ctx probe | **DONE** | `--ctx-tokens N` in bench |
 | T12 — Windows prefetch | **DONE** | PrefetchVirtualMemory/DiscardVirtualMemory |
-| T2,T4,T5,T10 | NOT STARTED | sinks/SWA, io_uring(Linux-blocked), layer-major prefill, MTP |
+| T2 (sinks/SWA) | **PARTIAL** | done for gpt-oss |
+| T4,T5,T10 | NOT STARTED/BLOCKED | io_uring(Linux-blocked), layer-major prefill, MTP |
 
 **Format support matrix (corpus-driven):** AVX2 for f32/f16/bf16/q8_0/q4_0/q4_1/q4_K/q5_K/q6_K/q2_K/
 iq4_nl/iq4_xs/mxfp4/nvfp4/q1_0 (14). Scalar for q5_0/q5_1/q3_K/tq1_0/tq2_0/q2_0/iq2_xxs/iq2_xs/
