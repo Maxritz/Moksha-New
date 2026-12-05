@@ -129,6 +129,31 @@ void dequant_row(TensorType t, const void* src, f32* dst, u32 n) {
             }
             return;
         }
+        case TensorType::IQ2_S: {
+            const block_iq2_s* b = static_cast<const block_iq2_s*>(src);
+            for (u32 i = 0; i < n / QK_K; ++i) {
+                const f32 d = half_to_float(b[i].d);
+                const u8* qs = b[i].qs;
+                const u8* qh = b[i].qh;
+                const u8* signs = qs + QK_K / 8;  // second half of qs
+                f32* y = dst + static_cast<u64>(i) * QK_K;
+                for (u32 ib32 = 0; ib32 < QK_K / 32; ++ib32) {
+                    const f32 db0 = d * (0.5f + f32(b[i].scales[ib32] & 0x0F)) * 0.25f;
+                    const f32 db1 = d * (0.5f + f32(b[i].scales[ib32] >> 4)) * 0.25f;
+                    for (u32 l = 0; l < 4; ++l) {
+                        const f32 dl = (l / 2 == 0) ? db0 : db1;
+                        const u32 gi = u32(qs[l]) | ((u32(qh[ib32]) << (8 - 2 * l)) & 0x300);
+                        const u8* grid = reinterpret_cast<const u8*>(iqt::iq2s_grid + gi);
+                        for (u32 j = 0; j < 8; ++j)
+                            y[j] = dl * f32(grid[j]) * ((signs[l] & iqt::kmask_iq2xs[j]) ? -1.0f : 1.0f);
+                        y += 8;
+                    }
+                    qs += 4;
+                    signs += 4;
+                }
+            }
+            return;
+        }
         case TensorType::IQ2_XS: {
             const block_iq2_xs* b = static_cast<const block_iq2_xs*>(src);
             for (u32 i = 0; i < n / QK_K; ++i) {
@@ -575,6 +600,12 @@ void matvec_scalar(TensorType t, const void* w, const f32* x, f32* y, u32 rows, 
                                        [](const block_iq2_xs& b, f32* o) {
                                            dequant_row(TensorType::IQ2_XS, &b, o, QK_K);
                                        });
+            return;
+        case TensorType::IQ2_S:
+            gemv_generic<block_iq2_s>(w, x, y, rows, cols, QK_K,
+                                      [](const block_iq2_s& b, f32* o) {
+                                          dequant_row(TensorType::IQ2_S, &b, o, QK_K);
+                                      });
             return;
         case TensorType::NVFP4:
             gemv_generic<block_nvfp4>(w, x, y, rows, cols, QK_NVFP4,

@@ -229,6 +229,15 @@ int main() {
             for (auto& s : wxs[r].scales) s = static_cast<u8>(rng.next() & 0xFF);
         }
         parity("iq2_xs", TensorType::IQ2_XS, wxs.data(), kx, krows, kcols);
+
+        std::vector<block_iq2_s> wss(krows);
+        for (u32 r = 0; r < krows; ++r) {
+            wss[r].d = float_to_half(0.01f);
+            for (auto& q : wss[r].qs) q = static_cast<u8>(rng.next() & 0xFF);
+            for (auto& q : wss[r].qh) q = static_cast<u8>(rng.next() & 0xFF);
+            for (auto& s : wss[r].scales) s = static_cast<u8>(rng.next() & 0xFF);
+        }
+        parity("iq2_s", TensorType::IQ2_S, wss.data(), kx, krows, kcols);
     }
     {
         // Q8_0 quantize/dequantize round-trip error bound.
