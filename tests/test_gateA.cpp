@@ -238,6 +238,23 @@ int main() {
             for (auto& s : wss[r].scales) s = static_cast<u8>(rng.next() & 0xFF);
         }
         parity("iq2_s", TensorType::IQ2_S, wss.data(), kx, krows, kcols);
+
+        std::vector<block_iq3_xxs> w3x(krows);
+        for (u32 r = 0; r < krows; ++r) {
+            w3x[r].d = float_to_half(0.01f);
+            for (auto& q : w3x[r].qs) q = static_cast<u8>(rng.next() & 0xFF);
+        }
+        parity("iq3_xxs", TensorType::IQ3_XXS, w3x.data(), kx, krows, kcols);
+
+        std::vector<block_iq3_s> w3s(krows);
+        for (u32 r = 0; r < krows; ++r) {
+            w3s[r].d = float_to_half(0.01f);
+            for (auto& q : w3s[r].qs) q = static_cast<u8>(rng.next() & 0xFF);
+            for (auto& q : w3s[r].qh) q = static_cast<u8>(rng.next() & 0xFF);
+            for (auto& q : w3s[r].signs) q = static_cast<u8>(rng.next() & 0xFF);
+            for (auto& s : w3s[r].scales) s = static_cast<u8>(rng.next() & 0xFF);
+        }
+        parity("iq3_s", TensorType::IQ3_S, w3s.data(), kx, krows, kcols);
     }
     {
         // Q8_0 quantize/dequantize round-trip error bound.

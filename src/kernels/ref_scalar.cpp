@@ -129,6 +129,70 @@ void dequant_row(TensorType t, const void* src, f32* dst, u32 n) {
             }
             return;
         }
+        case TensorType::IQ3_XXS: {
+            const block_iq3_xxs* b = static_cast<const block_iq3_xxs*>(src);
+            for (u32 i = 0; i < n / QK_K; ++i) {
+                const f32 d = half_to_float(b[i].d);
+                const u8* qs = b[i].qs;
+                const u8* ss = qs + QK_K / 4;  // scales_and_signs
+                f32* y = dst + static_cast<u64>(i) * QK_K;
+                for (u32 ib32 = 0; ib32 < QK_K / 32; ++ib32) {
+                    u32 aux32;
+                    std::memcpy(&aux32, ss + 4 * ib32, sizeof(u32));
+                    const f32 db = d * (0.5f + f32(aux32 >> 28)) * 0.5f;
+                    for (u32 l = 0; l < 4; ++l) {
+                        const u8 signs = iqt::ksigns_iq2xs[(aux32 >> (7 * l)) & 127];
+                        const u8* g1 = reinterpret_cast<const u8*>(iqt::iq3xxs_grid + qs[2 * l + 0]);
+                        const u8* g2 = reinterpret_cast<const u8*>(iqt::iq3xxs_grid + qs[2 * l + 1]);
+                        for (u32 j = 0; j < 4; ++j) {
+                            y[j + 0] = db * f32(g1[j]) * ((signs & iqt::kmask_iq2xs[j + 0]) ? -1.0f : 1.0f);
+                            y[j + 4] = db * f32(g2[j]) * ((signs & iqt::kmask_iq2xs[j + 4]) ? -1.0f : 1.0f);
+                        }
+                        y += 8;
+                    }
+                    qs += 8;
+                }
+            }
+            return;
+        }
+        case TensorType::IQ3_S: {
+            const block_iq3_s* b = static_cast<const block_iq3_s*>(src);
+            for (u32 i = 0; i < n / QK_K; ++i) {
+                const f32 d = half_to_float(b[i].d);
+                const u8* qs = b[i].qs;
+                const u8* qh = b[i].qh;
+                const u8* signs = b[i].signs;
+                f32* y = dst + static_cast<u64>(i) * QK_K;
+                for (u32 ib32 = 0; ib32 < QK_K / 32; ib32 += 2) {
+                    const f32 db1 = d * (1.0f + 2.0f * f32(b[i].scales[ib32 / 2] & 0x0F));
+                    const f32 db2 = d * (1.0f + 2.0f * f32(b[i].scales[ib32 / 2] >> 4));
+                    for (u32 l = 0; l < 4; ++l) {
+                        const u8* g1 = reinterpret_cast<const u8*>(iqt::iq3s_grid + (u32(qs[2 * l + 0]) | ((u32(qh[0]) << (8 - 2 * l)) & 256)));
+                        const u8* g2 = reinterpret_cast<const u8*>(iqt::iq3s_grid + (u32(qs[2 * l + 1]) | ((u32(qh[0]) << (7 - 2 * l)) & 256)));
+                        for (u32 j = 0; j < 4; ++j) {
+                            y[j + 0] = db1 * f32(g1[j]) * ((signs[l] & iqt::kmask_iq2xs[j + 0]) ? -1.0f : 1.0f);
+                            y[j + 4] = db1 * f32(g2[j]) * ((signs[l] & iqt::kmask_iq2xs[j + 4]) ? -1.0f : 1.0f);
+                        }
+                        y += 8;
+                    }
+                    qs += 8;
+                    signs += 4;
+                    for (u32 l = 0; l < 4; ++l) {
+                        const u8* g1 = reinterpret_cast<const u8*>(iqt::iq3s_grid + (u32(qs[2 * l + 0]) | ((u32(qh[1]) << (8 - 2 * l)) & 256)));
+                        const u8* g2 = reinterpret_cast<const u8*>(iqt::iq3s_grid + (u32(qs[2 * l + 1]) | ((u32(qh[1]) << (7 - 2 * l)) & 256)));
+                        for (u32 j = 0; j < 4; ++j) {
+                            y[j + 0] = db2 * f32(g1[j]) * ((signs[l] & iqt::kmask_iq2xs[j + 0]) ? -1.0f : 1.0f);
+                            y[j + 4] = db2 * f32(g2[j]) * ((signs[l] & iqt::kmask_iq2xs[j + 4]) ? -1.0f : 1.0f);
+                        }
+                        y += 8;
+                    }
+                    qh += 2;
+                    qs += 8;
+                    signs += 4;
+                }
+            }
+            return;
+        }
         case TensorType::IQ2_S: {
             const block_iq2_s* b = static_cast<const block_iq2_s*>(src);
             for (u32 i = 0; i < n / QK_K; ++i) {
@@ -605,6 +669,18 @@ void matvec_scalar(TensorType t, const void* w, const f32* x, f32* y, u32 rows, 
             gemv_generic<block_iq2_s>(w, x, y, rows, cols, QK_K,
                                       [](const block_iq2_s& b, f32* o) {
                                           dequant_row(TensorType::IQ2_S, &b, o, QK_K);
+                                      });
+            return;
+        case TensorType::IQ3_XXS:
+            gemv_generic<block_iq3_xxs>(w, x, y, rows, cols, QK_K,
+                                        [](const block_iq3_xxs& b, f32* o) {
+                                            dequant_row(TensorType::IQ3_XXS, &b, o, QK_K);
+                                        });
+            return;
+        case TensorType::IQ3_S:
+            gemv_generic<block_iq3_s>(w, x, y, rows, cols, QK_K,
+                                      [](const block_iq3_s& b, f32* o) {
+                                          dequant_row(TensorType::IQ3_S, &b, o, QK_K);
                                       });
             return;
         case TensorType::NVFP4:

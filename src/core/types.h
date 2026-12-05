@@ -180,6 +180,23 @@ struct block_iq2_s {
 };
 static_assert(sizeof(block_iq2_s) == 2 + 64 + 8 + 8, "block_iq2_s layout");
 
+// IQ3_XXS: 256 elements, 98 bytes. fp16 scale + 96 qs (64 grid + 32 scale/sign).
+struct block_iq3_xxs {
+    u16 d;
+    u8 qs[3 * QK_K / 8];  // 96 bytes
+};
+static_assert(sizeof(block_iq3_xxs) == 2 + 96, "block_iq3_xxs layout");
+
+// IQ3_S: 256 elements, 110 bytes.
+struct block_iq3_s {
+    u16 d;
+    u8 qs[QK_K / 4];    // 64
+    u8 qh[QK_K / 32];   // 8
+    u8 signs[QK_K / 8]; // 32
+    u8 scales[QK_K / 64];  // 4
+};
+static_assert(sizeof(block_iq3_s) == 2 + 64 + 8 + 32 + 4, "block_iq3_s layout");
+
 // IQ4_XS: 256 elements, 136 bytes. 8 sub-blocks of 32; 6-bit per-sub-block
 // scales (4 in scales_l, 2 high bits per sub-block in scales_h) + iq4_nl codebook.
 struct block_iq4_xs {
@@ -290,6 +307,8 @@ enum class TensorType : u32 {
     Q8_K = 15,
     IQ2_XXS = 16,
     IQ2_XS = 17,
+    IQ3_XXS = 18,
+    IQ3_S = 21,
     IQ2_S = 22,
     IQ4_NL = 20,
     IQ4_XS = 23,
@@ -319,6 +338,8 @@ inline const char* type_name(TensorType t) {
         case TensorType::Q8_K: return "Q8_K";
         case TensorType::IQ2_XXS: return "IQ2_XXS";
         case TensorType::IQ2_XS: return "IQ2_XS";
+        case TensorType::IQ3_XXS: return "IQ3_XXS";
+        case TensorType::IQ3_S: return "IQ3_S";
         case TensorType::IQ2_S: return "IQ2_S";
         case TensorType::IQ4_NL: return "IQ4_NL";
         case TensorType::IQ4_XS: return "IQ4_XS";
@@ -350,6 +371,8 @@ inline u32 type_block_elems(TensorType t) {
         case TensorType::Q8_K: return QK_K;
         case TensorType::IQ2_XXS: return QK_K;
         case TensorType::IQ2_XS: return QK_K;
+        case TensorType::IQ3_XXS: return QK_K;
+        case TensorType::IQ3_S: return QK_K;
         case TensorType::IQ2_S: return QK_K;
         case TensorType::IQ4_NL: return QK;
         case TensorType::IQ4_XS: return QK_K;
@@ -380,6 +403,8 @@ inline u32 type_block_bytes(TensorType t) {
         case TensorType::Q8_K: return 292;
         case TensorType::IQ2_XXS: return 66;
         case TensorType::IQ2_XS: return 74;
+        case TensorType::IQ3_XXS: return 98;
+        case TensorType::IQ3_S: return 110;
         case TensorType::IQ2_S: return 82;
         case TensorType::IQ4_NL: return 18;
         case TensorType::IQ4_XS: return 136;
@@ -417,6 +442,8 @@ inline bool type_supported(TensorType t) {
         case TensorType::IQ4_NL: return true;
         case TensorType::IQ2_XXS: return true;
         case TensorType::IQ2_XS: return true;
+        case TensorType::IQ3_XXS: return true;
+        case TensorType::IQ3_S: return true;
         case TensorType::IQ2_S: return true;
         case TensorType::IQ4_XS: return true;
         case TensorType::MXFP4: return true;
