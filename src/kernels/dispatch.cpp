@@ -15,7 +15,7 @@ const KernelTable& table() {
     init = true;
 
     const Topology& topo = topology_detect();
-    for (u32 i = 0; i < 32; ++i) t.gemv[i] = nullptr;
+    for (u32 i = 0; i < 64; ++i) t.gemv[i] = nullptr;
 
     const TensorType types[] = {TensorType::F32,   TensorType::F16,   TensorType::BF16,
                                 TensorType::Q8_0,  TensorType::Q4_0,  TensorType::Q5_0,
@@ -37,13 +37,16 @@ const KernelTable& table() {
         t.gemv[static_cast<u32>(TensorType::Q5_K)] = avx2::gemv_q5_K;
         t.gemv[static_cast<u32>(TensorType::IQ4_NL)] = avx2::gemv_iq4_nl;
         t.gemv[static_cast<u32>(TensorType::Q2_K)] = avx2::gemv_q2_K;
+        t.gemv[static_cast<u32>(TensorType::MXFP4)] = avx2::gemv_mxfp4;
+        t.gemv[static_cast<u32>(TensorType::IQ4_XS)] = avx2::gemv_iq4_xs;
+        t.gemv[static_cast<u32>(TensorType::NVFP4)] = avx2::gemv_nvfp4;
     }
 
     char isa[96];
     isa_string(topo.isa, isa, sizeof(isa));
     std::snprintf(isa_buf, sizeof(isa_buf), "%s | gemv: %s", isa,
-                  t.avx2 ? "avx2+fma (f32/f16/bf16/q8_0/q4_0/q4_k/q5_k/q6_k/q2_k/iq4_nl), scalar "
-                           "(q5_0/q5_1/q3_k)"
+                  t.avx2 ? "avx2+fma (f32/f16/bf16/q8_0/q4_0/q4_k/q5_k/q6_k/q2_k/iq4_nl/iq4_xs/"
+                           "mxfp4), scalar (q5_0/q5_1/q3_k)"
                          : "scalar");
     t.isa = isa_buf;
     return t;
@@ -51,13 +54,13 @@ const KernelTable& table() {
 
 bool has_gemv(TensorType t) {
     const u32 id = static_cast<u32>(t);
-    return id < 32 && table().gemv[id] != nullptr;
+    return id < 64 && table().gemv[id] != nullptr;
 }
 
 void matvec(TensorType t, const void* w, const f32* x, f32* y, u32 rows, u32 cols) {
     const u32 id = static_cast<u32>(t);
     const KernelTable& k = table();
-    if (id < 32 && k.gemv[id]) {
+    if (id < 64 && k.gemv[id]) {
         k.gemv[id](w, x, y, rows, cols);
         return;
     }

@@ -11,7 +11,7 @@ namespace moksha::kern {
 using GemvFn = void (*)(const void* w, const f32* x, f32* y, u32 rows, u32 cols);
 
 struct KernelTable {
-    GemvFn gemv[32] = {nullptr};  // indexed by TensorType id
+    GemvFn gemv[64] = {nullptr};  // indexed by TensorType id (max id 42)
     const char* isa = "scalar";
     bool avx2 = false;
     bool avx_vnni = false;
@@ -40,6 +40,9 @@ void gemv_q6_K(const void* w, const f32* x, f32* y, u32 rows, u32 cols);
 void gemv_q5_K(const void* w, const f32* x, f32* y, u32 rows, u32 cols);
 void gemv_iq4_nl(const void* w, const f32* x, f32* y, u32 rows, u32 cols);
 void gemv_q2_K(const void* w, const f32* x, f32* y, u32 rows, u32 cols);
+void gemv_mxfp4(const void* w, const f32* x, f32* y, u32 rows, u32 cols);
+void gemv_iq4_xs(const void* w, const f32* x, f32* y, u32 rows, u32 cols);
+void gemv_nvfp4(const void* w, const f32* x, f32* y, u32 rows, u32 cols);
 }  // namespace avx2
 
 // Shared math -----------------------------------------------------------------

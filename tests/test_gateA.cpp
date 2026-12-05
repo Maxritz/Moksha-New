@@ -166,6 +166,31 @@ int main() {
             for (auto& b : wi[r].qs) b = static_cast<u8>(rng.next() & 0xFF);
         }
         parity("iq4_nl", TensorType::IQ4_NL, wi.data(), kx, krows, kcols);
+
+        const u32 fp4_nb = kcols / QK;   // 256/32 = 8 blocks per row
+        std::vector<block_mxfp4> wm(krows * fp4_nb);
+        for (u32 r = 0; r < krows * fp4_nb; ++r) {
+            wm[r].e = static_cast<u8>(100 + (rng.next() % 40));   // 2^(e-127) in a sane range
+            for (auto& b : wm[r].qs) b = static_cast<u8>(rng.next() & 0xFF);
+        }
+        parity("mxfp4", TensorType::MXFP4, wm.data(), kx, krows, kcols);
+
+        std::vector<block_iq4_xs> wx(krows);
+        for (u32 r = 0; r < krows; ++r) {
+            wx[r].d = float_to_half(0.01f);
+            wx[r].scales_h = static_cast<u16>(rng.next() & 0xFFFF);
+            for (auto& s : wx[r].scales_l) s = static_cast<u8>(rng.next() & 0xFF);
+            for (auto& b : wx[r].qs) b = static_cast<u8>(rng.next() & 0xFF);
+        }
+        parity("iq4_xs", TensorType::IQ4_XS, wx.data(), kx, krows, kcols);
+
+        const u32 nv_nb = kcols / QK_NVFP4;   // 256/64 = 4 blocks per row
+        std::vector<block_nvfp4> wn(krows * nv_nb);
+        for (u32 r = 0; r < krows * nv_nb; ++r) {
+            for (auto& e : wn[r].d) e = static_cast<u8>(rng.next() & 0x7E);  // UE4M3, avoid 0x7F NaN
+            for (auto& b : wn[r].qs) b = static_cast<u8>(rng.next() & 0xFF);
+        }
+        parity("nvfp4", TensorType::NVFP4, wn.data(), kx, krows, kcols);
     }
     {
         // Q8_0 quantize/dequantize round-trip error bound.

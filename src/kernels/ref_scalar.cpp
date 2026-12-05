@@ -88,6 +88,52 @@ void dequant_row(TensorType t, const void* src, f32* dst, u32 n) {
             }
             return;
         }
+        case TensorType::IQ4_XS: {
+            const block_iq4_xs* b = static_cast<const block_iq4_xs*>(src);
+            for (u32 i = 0; i < n / QK_K; ++i) {
+                const f32 d = half_to_float(b[i].d);
+                const u8* q = b[i].qs;
+                f32* y = dst + static_cast<u64>(i) * QK_K;
+                for (u32 ib = 0; ib < QK_K / 32; ++ib) {
+                    const u32 ls = ((b[i].scales_l[ib / 2] >> (4 * (ib % 2))) & 0x0F) |
+                                   (((b[i].scales_h >> (2 * ib)) & 3) << 4);
+                    const f32 dl = d * f32(i32(ls) - 32);
+                    for (u32 j = 0; j < 16; ++j) {
+                        y[ib * 32 + j] = dl * f32(kIq4NlValues[q[j] & 0x0F]);
+                        y[ib * 32 + 16 + j] = dl * f32(kIq4NlValues[q[j] >> 4]);
+                    }
+                    q += 16;
+                }
+            }
+            return;
+        }
+        case TensorType::MXFP4: {
+            const block_mxfp4* b = static_cast<const block_mxfp4*>(src);
+            for (u32 i = 0; i < n / QK; ++i) {
+                // E8M0: d = 2^(e-127).
+                const f32 d = std::ldexp(1.0f, i32(b[i].e) - 127);
+                for (u32 j = 0; j < QK / 2; ++j) {
+                    dst[i * QK + j] = d * f32(kFp4Values[b[i].qs[j] & 0x0F]);
+                    dst[i * QK + j + QK / 2] = d * f32(kFp4Values[b[i].qs[j] >> 4]);
+                }
+            }
+            return;
+        }
+        case TensorType::NVFP4: {
+            const block_nvfp4* b = static_cast<const block_nvfp4*>(src);
+            for (u32 i = 0; i < n / QK_NVFP4; ++i) {
+                f32* y = dst + static_cast<u64>(i) * QK_NVFP4;
+                for (u32 s = 0; s < 4; ++s) {
+                    const f32 d = ue4m3_to_fp32(b[i].d[s]);
+                    const u8* q = b[i].qs + s * 8;
+                    for (u32 j = 0; j < 8; ++j) {
+                        y[s * 16 + j] = d * f32(kFp4Values[q[j] & 0x0F]);
+                        y[s * 16 + 8 + j] = d * f32(kFp4Values[q[j] >> 4]);
+                    }
+                }
+            }
+            return;
+        }
         case TensorType::Q2_K: {
             const block_q2_K* b = static_cast<const block_q2_K*>(src);
             for (u32 i = 0; i < n / QK_K; ++i) {
@@ -407,6 +453,24 @@ void matvec_scalar(TensorType t, const void* w, const f32* x, f32* y, u32 rows, 
                                          dequant_row(TensorType::Q3_K, &b, o, QK_K);
                                      });
             return;
+        case TensorType::IQ4_XS:
+            gemv_generic<block_iq4_xs>(w, x, y, rows, cols, QK_K,
+                                       [](const block_iq4_xs& b, f32* o) {
+                                           dequant_row(TensorType::IQ4_XS, &b, o, QK_K);
+                                       });
+            return;
+        case TensorType::MXFP4:
+            gemv_generic<block_mxfp4>(w, x, y, rows, cols, QK,
+                                      [](const block_mxfp4& b, f32* o) {
+                                          dequant_row(TensorType::MXFP4, &b, o, QK);
+                                      });
+            return;
+        case TensorType::NVFP4:
+            gemv_generic<block_nvfp4>(w, x, y, rows, cols, QK_NVFP4,
+                                      [](const block_nvfp4& b, f32* o) {
+                                          dequant_row(TensorType::NVFP4, &b, o, QK_NVFP4);
+                                      });
+            return;
         case TensorType::Q4_K:
             gemv_q4_k_scalar(w, x, y, rows, cols);
             return;
@@ -468,6 +532,14 @@ GemvFn scalar_gemv(TensorType t) {
         case TensorType::IQ4_NL:
             return [](const void* w, const f32* x, f32* y, u32 r, u32 c) {
                 matvec_scalar(TensorType::IQ4_NL, w, x, y, r, c);
+            };
+        case TensorType::IQ4_XS:
+            return [](const void* w, const f32* x, f32* y, u32 r, u32 c) {
+                matvec_scalar(TensorType::IQ4_XS, w, x, y, r, c);
+            };
+        case TensorType::MXFP4:
+            return [](const void* w, const f32* x, f32* y, u32 r, u32 c) {
+                matvec_scalar(TensorType::MXFP4, w, x, y, r, c);
             };
         case TensorType::Q2_K:
             return [](const void* w, const f32* x, f32* y, u32 r, u32 c) {

@@ -10,6 +10,8 @@
 
 #include <immintrin.h>
 
+#include <cmath>
+
 #include "kernels/kernels.h"
 
 // GCC/Clang get a per-function ISA attribute; cl.exe has no equivalent, so the
@@ -332,6 +334,9 @@ MOKSHA_AVX2 void gemv_q5_K(const void* w, const f32* x, f32* y, u32 rows, u32 co
 }
 
 // IQ4_NL GEMV: 16 nibbles -> non-linear 16-entry codebook via vpshufb, * d.
+// IQ4_NL-style 16-nibble LUT decode of 16 packed bytes * scale -> two __m256 (lo/hi halves).
+// (shared by iq4_nl / iq4_xs / mxfp4 inner loops)
+
 MOKSHA_AVX2 void gemv_iq4_nl(const void* w, const f32* x, f32* y, u32 rows, u32 cols) {
     const block_iq4_nl* W = static_cast<const block_iq4_nl*>(w);
     const u32 nb = cols / QK;
@@ -395,6 +400,113 @@ MOKSHA_AVX2 void gemv_q2_K(const void* w, const f32* x, f32* y, u32 rows, u32 co
                     shift += 2;
                 }
                 q += 32;
+            }
+        }
+        y[r] = hsum256(acc);
+    }
+}
+
+// MXFP4 GEMV: E8M0 scale (2^(e-127)) + E2M1 LUT.
+MOKSHA_AVX2 void gemv_mxfp4(const void* w, const f32* x, f32* y, u32 rows, u32 cols) {
+    const block_mxfp4* W = static_cast<const block_mxfp4*>(w);
+    const u32 nb = cols / QK;
+    const __m128i lut = _mm_setr_epi8(
+        kFp4Values[0], kFp4Values[1], kFp4Values[2], kFp4Values[3],
+        kFp4Values[4], kFp4Values[5], kFp4Values[6], kFp4Values[7],
+        kFp4Values[8], kFp4Values[9], kFp4Values[10], kFp4Values[11],
+        kFp4Values[12], kFp4Values[13], kFp4Values[14], kFp4Values[15]);
+    const __m128i mask = _mm_set1_epi8(0x0F);
+    for (u32 r = 0; r < rows; ++r) {
+        const block_mxfp4* row = W + static_cast<u64>(r) * nb;
+        __m256 acc = _mm256_setzero_ps();
+        for (u32 b = 0; b < nb; ++b) {
+            const __m256 dv = _mm256_set1_ps(std::ldexp(1.0f, i32(row[b].e) - 127));
+            __m128i raw = _mm_loadu_si128(reinterpret_cast<const __m128i*>(row[b].qs));
+            __m128i lo = _mm_and_si128(raw, mask);
+            __m128i hi = _mm_and_si128(_mm_srli_epi16(raw, 4), mask);
+            __m128i lv = _mm_shuffle_epi8(lut, lo);
+            __m128i hv = _mm_shuffle_epi8(lut, hi);
+            const f32* xb = x + static_cast<u64>(b) * QK;
+            __m256 f0 = _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(lv)), dv);
+            __m256 f1 = _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128(lv, 8))), dv);
+            acc = _mm256_fmadd_ps(f0, _mm256_loadu_ps(xb + 0), acc);
+            acc = _mm256_fmadd_ps(f1, _mm256_loadu_ps(xb + 8), acc);
+            __m256 g0 = _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(hv)), dv);
+            __m256 g1 = _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128(hv, 8))), dv);
+            acc = _mm256_fmadd_ps(g0, _mm256_loadu_ps(xb + 16), acc);
+            acc = _mm256_fmadd_ps(g1, _mm256_loadu_ps(xb + 24), acc);
+        }
+        y[r] = hsum256(acc);
+    }
+}
+
+// IQ4_XS GEMV: 8 sub-blocks of 32; 6-bit per-sub-block scale + iq4_nl LUT.
+MOKSHA_AVX2 void gemv_iq4_xs(const void* w, const f32* x, f32* y, u32 rows, u32 cols) {
+    const block_iq4_xs* W = static_cast<const block_iq4_xs*>(w);
+    const u32 nb = cols / QK_K;
+    const __m128i lut = _mm_setr_epi8(
+        kIq4NlValues[0], kIq4NlValues[1], kIq4NlValues[2], kIq4NlValues[3],
+        kIq4NlValues[4], kIq4NlValues[5], kIq4NlValues[6], kIq4NlValues[7],
+        kIq4NlValues[8], kIq4NlValues[9], kIq4NlValues[10], kIq4NlValues[11],
+        kIq4NlValues[12], kIq4NlValues[13], kIq4NlValues[14], kIq4NlValues[15]);
+    const __m128i mask = _mm_set1_epi8(0x0F);
+    for (u32 r = 0; r < rows; ++r) {
+        const block_iq4_xs* row = W + static_cast<u64>(r) * nb;
+        __m256 acc = _mm256_setzero_ps();
+        for (u32 b = 0; b < nb; ++b) {
+            const f32 d = half_to_float(row[b].d);
+            const u8* q = row[b].qs;
+            const f32* xb = x + static_cast<u64>(b) * QK_K;
+            for (u32 ib = 0; ib < QK_K / 32; ++ib) {
+                const u32 ls = ((row[b].scales_l[ib / 2] >> (4 * (ib % 2))) & 0x0F) |
+                               (((row[b].scales_h >> (2 * ib)) & 3) << 4);
+                const __m256 dv = _mm256_set1_ps(d * f32(i32(ls) - 32));
+                __m128i raw = _mm_loadu_si128(reinterpret_cast<const __m128i*>(q + 16 * ib));
+                __m128i lo = _mm_and_si128(raw, mask);
+                __m128i hi = _mm_and_si128(_mm_srli_epi16(raw, 4), mask);
+                __m128i lv = _mm_shuffle_epi8(lut, lo);
+                __m128i hv = _mm_shuffle_epi8(lut, hi);
+                const f32* xj = xb + ib * 32;
+                __m256 f0 = _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(lv)), dv);
+                __m256 f1 = _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128(lv, 8))), dv);
+                acc = _mm256_fmadd_ps(f0, _mm256_loadu_ps(xj + 0), acc);
+                acc = _mm256_fmadd_ps(f1, _mm256_loadu_ps(xj + 8), acc);
+                __m256 g0 = _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(hv)), dv);
+                __m256 g1 = _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128(hv, 8))), dv);
+                acc = _mm256_fmadd_ps(g0, _mm256_loadu_ps(xj + 16), acc);
+                acc = _mm256_fmadd_ps(g1, _mm256_loadu_ps(xj + 24), acc);
+            }
+        }
+        y[r] = hsum256(acc);
+    }
+}
+
+// NVFP4 GEMV: 4 sub-blocks of 16; UE4M3 sub-scale + E2M1 LUT.
+MOKSHA_AVX2 void gemv_nvfp4(const void* w, const f32* x, f32* y, u32 rows, u32 cols) {
+    const block_nvfp4* W = static_cast<const block_nvfp4*>(w);
+    const u32 nb = cols / QK_NVFP4;
+    const __m128i lut = _mm_setr_epi8(
+        kFp4Values[0], kFp4Values[1], kFp4Values[2], kFp4Values[3],
+        kFp4Values[4], kFp4Values[5], kFp4Values[6], kFp4Values[7],
+        kFp4Values[8], kFp4Values[9], kFp4Values[10], kFp4Values[11],
+        kFp4Values[12], kFp4Values[13], kFp4Values[14], kFp4Values[15]);
+    const __m128i mask = _mm_set1_epi8(0x0F);
+    for (u32 r = 0; r < rows; ++r) {
+        const block_nvfp4* row = W + static_cast<u64>(r) * nb;
+        __m256 acc = _mm256_setzero_ps();
+        for (u32 b = 0; b < nb; ++b) {
+            const f32* xb = x + static_cast<u64>(b) * QK_NVFP4;
+            for (u32 s = 0; s < 4; ++s) {
+                const __m256 dv = _mm256_set1_ps(ue4m3_to_fp32(row[b].d[s]));
+                __m128i raw = _mm_loadl_epi64(reinterpret_cast<const __m128i*>(row[b].qs + s * 8));
+                __m128i lo = _mm_and_si128(raw, mask);          // elements s*16 + 0..7
+                __m128i hi = _mm_and_si128(_mm_srli_epi16(raw, 4), mask);  // elements s*16 + 8..15
+                __m128i lv = _mm_shuffle_epi8(lut, lo);
+                __m128i hv = _mm_shuffle_epi8(lut, hi);
+                __m256 f0 = _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(lv)), dv);
+                __m256 g0 = _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(hv)), dv);
+                acc = _mm256_fmadd_ps(f0, _mm256_loadu_ps(xb + s * 16 + 0), acc);
+                acc = _mm256_fmadd_ps(g0, _mm256_loadu_ps(xb + s * 16 + 8), acc);
             }
         }
         y[r] = hsum256(acc);

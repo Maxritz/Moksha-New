@@ -8,6 +8,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <cmath>
 
 namespace moksha {
 
@@ -24,6 +25,7 @@ using f64 = double;
 
 constexpr u32 QK = 32;      // elements per classic quant block
 constexpr u32 QK_K = 256;   // elements per K-quant super-block
+constexpr u32 QK_NVFP4 = 64;  // elements per NVFP4 block
 constexpr u64 kCacheLine = 64;
 constexpr u64 kSector = 4096;  // expert extent alignment (page / NVMe sector)
 
@@ -153,9 +155,48 @@ struct block_iq4_nl {
 };
 static_assert(sizeof(block_iq4_nl) == 18, "block_iq4_nl layout");
 
+// IQ4_XS: 256 elements, 136 bytes. 8 sub-blocks of 32; 6-bit per-sub-block
+// scales (4 in scales_l, 2 high bits per sub-block in scales_h) + iq4_nl codebook.
+struct block_iq4_xs {
+    u16 d;            // fp16 super-block scale
+    u16 scales_h;     // 2 high scale bits per 32-elem sub-block (2 bits * 8)
+    u8 scales_l[4];   // 4 low scale bits per sub-block (2 sub-blocks per byte)
+    u8 qs[QK_K / 2];  // 128 bytes -> 256 nibbles
+};
+static_assert(sizeof(block_iq4_xs) == 2 + 2 + 4 + 128, "block_iq4_xs layout");
+
+// MXFP4: 32 elements, 17 bytes. E8M0 shared exponent + 16 packed E2M1 nibbles.
+struct block_mxfp4 {
+    u8 e;         // E8M0 scale (bias 127)
+    u8 qs[QK / 2];  // 16 bytes -> 32 nibbles
+};
+static_assert(sizeof(block_mxfp4) == 1 + 16, "block_mxfp4 layout");
+
+// NVFP4: 64 elements, 36 bytes. 4 UE4M3 sub-block scales (one per 16 elems) + 32
+// packed E2M1 nibbles. Sub-block s owns qs[s*8..s*8+8); byte j holds element s*16+j
+// in the low nibble and element s*16+j+8 in the high nibble.
+struct block_nvfp4 {
+    u8 d[4];        // UE4M3 scale per 16-element sub-block
+    u8 qs[QK_NVFP4 / 2];  // 32 bytes -> 64 nibbles
+};
+static_assert(sizeof(block_nvfp4) == 4 + 32, "block_nvfp4 layout");
+
+// UE4M3 (bias 7, no sign) -> float, halved to fold the 2x-scaled kFp4Values LUT.
+inline f32 ue4m3_to_fp32(u8 x) {
+    if (x == 0 || x == 0x7F) return 0.0f;
+    const i32 e = (x >> 3) & 0xF;
+    const i32 m = x & 7;
+    const f32 raw = (e == 0) ? (f32(m) * 0x1p-9f)
+                             : (1.0f + f32(m) / 8.0f) * std::ldexp(1.0f, e - 7);
+    return raw * 0.5f;
+}
+
 // Non-linear 4-bit codebook used by IQ4_NL (ggml kvalues_iq4nl).
 constexpr i8 kIq4NlValues[16] = {-127, -104, -83, -65, -49, -35, -22, -10,
                                  1,    13,   25,  38,  53,  69,  89,  113};
+
+// E2M1 values (doubled), shared by MXFP4/NVFP4 (ggml kvalues_fp4).
+constexpr i8 kFp4Values[16] = {0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12};
 
 struct block_q4_K {
     u16 d;             // super-block scale for quants
@@ -201,7 +242,10 @@ enum class TensorType : u32 {
     Q6_K = 14,
     Q8_K = 15,
     IQ4_NL = 20,
+    IQ4_XS = 23,
     BF16 = 30,
+    MXFP4 = 39,
+    NVFP4 = 40,
     Unknown = 0xFFFFFFFFu,
 };
 
@@ -221,7 +265,10 @@ inline const char* type_name(TensorType t) {
         case TensorType::Q6_K: return "Q6_K";
         case TensorType::Q8_K: return "Q8_K";
         case TensorType::IQ4_NL: return "IQ4_NL";
+        case TensorType::IQ4_XS: return "IQ4_XS";
         case TensorType::BF16: return "BF16";
+        case TensorType::MXFP4: return "MXFP4";
+        case TensorType::NVFP4: return "NVFP4";
         default: return "UNKNOWN";
     }
 }
@@ -243,6 +290,9 @@ inline u32 type_block_elems(TensorType t) {
         case TensorType::Q6_K:
         case TensorType::Q8_K: return QK_K;
         case TensorType::IQ4_NL: return QK;
+        case TensorType::IQ4_XS: return QK_K;
+        case TensorType::MXFP4: return QK;
+        case TensorType::NVFP4: return QK_NVFP4;
         default: return 0;
     }
 }
@@ -264,6 +314,9 @@ inline u32 type_block_bytes(TensorType t) {
         case TensorType::Q6_K: return 210;
         case TensorType::Q8_K: return 292;
         case TensorType::IQ4_NL: return 18;
+        case TensorType::IQ4_XS: return 136;
+        case TensorType::MXFP4: return 17;
+        case TensorType::NVFP4: return 36;
         default: return 0;
     }
 }
@@ -291,6 +344,9 @@ inline bool type_supported(TensorType t) {
         case TensorType::Q5_K:
         case TensorType::Q6_K:
         case TensorType::IQ4_NL: return true;
+        case TensorType::IQ4_XS: return true;
+        case TensorType::MXFP4: return true;
+        case TensorType::NVFP4: return true;
         default: return false;
     }
 }
