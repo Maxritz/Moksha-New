@@ -101,6 +101,30 @@ bool Engine::load(const char* path, const EngineOpts& opts, char* err, u64 err_l
         return false;
     }
     if (!arch_resolve(gguf_, &cfg_, err, err_len)) return fail("architecture resolution failed");
+
+    // prism.hadamard (Bonsai folded weights): read the activation-rotation params.
+    if (gguf_.kv("prism.hadamard.block_size")) {
+        has_hadamard_ = true;
+        u32 bs = 0;
+        if (gguf_.get_u32("prism.hadamard.block_size", &bs)) hadamard_block_ = bs;
+        if (const GgufKv* w = gguf_.kv("prism.hadamard.sign_widths")) {
+            if (w->value.type == GGUF_ARRAY && w->value.arr_count >= 2) {
+                const u32* sw = static_cast<const u32*>(w->value.arr_data);
+                hadamard_w0_ = sw[0];
+                hadamard_w1_ = sw[1];
+            }
+        }
+        if (const GgufKv* s = gguf_.kv("prism.hadamard.sign_values")) {
+            if (s->value.type == GGUF_ARRAY && s->value.arr_count) {
+                const i32* sv = static_cast<const i32*>(s->value.arr_data);
+                const u64 n = s->value.arr_count;
+                hadamard_signs_ = meta_arena_.alloc_array<f32>(n);
+                if (hadamard_signs_) for (u64 i = 0; i < n; ++i) hadamard_signs_[i] = sv[i] < 0 ? -1.0f : 1.0f;
+            }
+        }
+        std::fprintf(stderr, "moksha: prism.hadamard block=%u widths=[%u,%u] signs=%p\n",
+                     hadamard_block_, hadamard_w0_, hadamard_w1_, (void*)hadamard_signs_);
+    }
     if (const GgufTensor* bad = gguf_.first_unsupported()) {
         if (err && err_len) {
             std::snprintf(err, err_len,
@@ -391,6 +415,8 @@ void Engine::unload() {
     ssm_q_ = ssm_k_ = ssm_v_ = ssm_o_ = nullptr;
     conv_state_ = ssm_state_ = nullptr;
     nm_zxBCdt_ = nm_conv_ = nm_y_ = nm_state_ = nm_conv_state_ = nullptr;
+    hadamard_signs_ = nullptr;
+    has_hadamard_ = false;
     q_dim_ = kv_dim_ = n_ctx_ = pos_ = 0;
     loops_ = 1;
     loop_begin_ = loop_end_ = kv_slots_ = 0;
@@ -774,6 +800,7 @@ bool Engine::moe(u32 layer, const f32* xin) {
             // nemotron_h: relu² activation (no gate)
             for (u32 i = 0; i < ff; ++i) { const f32 v = uu_[i]; act_[i] = v > 0.0f ? v * v : 0.0f; }
         }
+        if (has_hadamard_) fwht_transform(act_, ff, (ff == hadamard_w1_) ? hadamard_w0_ : 0);  // folded ffn_down input
         gemv(L.ffn_down.t, L.ffn_down.p, act_, down_, cfg_.n_embd, ff);
         kern::vec_add(x_, down_, cfg_.n_embd);
         route_counts_[layer] = 0;
@@ -1055,6 +1082,7 @@ void Engine::qwen35_full_attn(u32 l, u32 kv_slot, u32 pos) {
     const u32 hd = cfg_.n_head_dim;
     const u32 nh = cfg_.n_head, nkv = cfg_.n_head_kv;
     const u32 qdim = nh * hd;
+    if (has_hadamard_) fwht_transform(xb_, cfg_.n_embd, (cfg_.n_embd == hadamard_w1_) ? hadamard_w0_ : 0);
     // Fused Q+gate projection, interleaved per head: [q0|g0|q1|g1|...].
     gemv(L.wq.t, L.wq.p, xb_, qg_full_, 2u * qdim, cfg_.n_embd);
     for (u32 h = 0; h < nh; ++h) {
@@ -1080,6 +1108,10 @@ void Engine::qwen35_full_attn(u32 l, u32 kv_slot, u32 pos) {
         f32* o = attn_ + static_cast<u64>(h) * hd;
         for (u32 i = 0; i < hd; ++i) o[i] /= (1.0f + std::exp(-g[i]));
     }
+    if (has_hadamard_ && L.wo.p) {
+        const u32 qdim2 = nh * hd;
+        fwht_transform(attn_, qdim2, (qdim2 == hadamard_w1_) ? hadamard_w0_ : 0);  // folded attn_output input
+    }
     gemv(L.wo.t, L.wo.p, attn_, proj_, cfg_.n_embd, qdim);
 }
 
@@ -1094,7 +1126,9 @@ void Engine::qwen35_linear(u32 l) {
     const u32 conv_dim = 2u * key_dim + value_dim;
     const u32 dconv = cfg_.ssm_d_conv;
     const f32 eps = cfg_.rms_eps;
+    const u32 so_nm = (cfg_.n_embd == hadamard_w1_) ? hadamard_w0_ : 0;
 
+    if (has_hadamard_) fwht_transform(xb_, cfg_.n_embd, so_nm);  // folded attn_qkv/gate input
     gemv(L.wqkv.t, L.wqkv.p, xb_, ssm_qkv_, conv_dim, cfg_.n_embd);      // raw qkv
     gemv(L.wqkv_gate.t, L.wqkv_gate.p, xb_, ssm_z_, value_dim, cfg_.n_embd);
     gemv(L.ssm_beta.t, L.ssm_beta.p, xb_, ssm_beta_, nv, cfg_.n_embd);
@@ -1161,7 +1195,42 @@ void Engine::qwen35_linear(u32 l) {
         const f32* zh = ssm_z_ + static_cast<u64>(h) * hd;
         for (u32 i = 0; i < hd; ++i) oh[i] *= zh[i] / (1.0f + std::exp(-zh[i]));
     }
+    if (has_hadamard_) {
+        const u32 so = (value_dim == hadamard_w1_) ? hadamard_w0_ : 0;
+        fwht_transform(ssm_o_, value_dim, so);  // folded ssm_out input
+    }
     gemv(L.ssm_out.t, L.ssm_out.p, ssm_o_, proj_, cfg_.n_embd, value_dim);
+}
+
+// prism.hadamard: blockwise normalized Walsh-Hadamard + explicit sign flips on
+// a folded weight's input activation (Bonsai). `sign_off` selects the sign block.
+void Engine::fwht_transform(f32* x, u32 n, u32 sign_off) {
+    if (!has_hadamard_ || !hadamard_signs_) return;
+    const f32* s = hadamard_signs_ + sign_off;
+    for (u32 i = 0; i < n; ++i) x[i] *= s[i];  // explicit sign flips (signs then FWHT)
+    const u32 B = hadamard_block_;
+    const f32 norm = 1.0f / std::sqrt(static_cast<f32>(B));
+    for (u32 base = 0; base < n; base += B) {
+        for (u32 h = 1; h < B; h <<= 1) {
+            for (u32 i = 0; i < B; i += (h << 1)) {
+                for (u32 j = 0; j < h; ++j) {
+                    const f32 a = x[base + i + j], b = x[base + i + j + h];
+                    x[base + i + j] = a + b;
+                    x[base + i + j + h] = a - b;
+                }
+            }
+        }
+        for (u32 i = 0; i < B; ++i) x[base + i] *= norm;
+    }
+}
+
+// Inverse of fwht_transform (FWHT then signs) — restores the primal basis.
+void Engine::fwht_inverse(f32* x, u32 n, u32 sign_off) {
+    if (!has_hadamard_ || !hadamard_signs_) return;
+    fwht_transform(x, n, sign_off);  // FWHT is its own inverse (normalized)
+    // fwht_transform already applied signs; apply them again to cancel (signs^-1=signs)
+    const f32* s = hadamard_signs_ + sign_off;
+    for (u32 i = 0; i < n; ++i) x[i] *= s[i];
 }
 
 bool Engine::forward_qwen35(u32 token, u32 pos) {
@@ -1179,6 +1248,7 @@ bool Engine::forward_qwen35(u32 token, u32 pos) {
             qwen35_full_attn(l, l, pos);
         kern::vec_add(x_, proj_, cfg_.n_embd);
         kern::rmsnorm(xb_, x_, L.ffn_norm, cfg_.n_embd, cfg_.rms_eps);
+        if (has_hadamard_) fwht_transform(xb_, cfg_.n_embd, (cfg_.n_embd == hadamard_w1_) ? hadamard_w0_ : 0);
         if (!moe(l, xb_)) return false;   // dense SwiGLU FFN
     }
 

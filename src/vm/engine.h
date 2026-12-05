@@ -145,6 +145,8 @@ class Engine {
     void qwen35_linear(u32 l);
     bool forward_nemotron_h(u32 token, u32 pos);
     void mamba2_layer(u32 l);
+    void fwht_transform(f32* x, u32 n, u32 sign_off);  // prism.hadamard activation rotation
+    void fwht_inverse(f32* x, u32 n, u32 sign_off);    // inverse (FWHT then signs)
     void gemv(TensorType t, const void* w, const f32* x, f32* y, u32 rows, u32 cols);
     void attention(u32 kv_slot, u32 pos, const f32* sinks);
     bool moe(u32 layer, const f32* x);
@@ -214,6 +216,11 @@ class Engine {
     f32* nm_y_ = nullptr;        // [d_inner]
     f32* nm_state_ = nullptr;    // [n_layer * n_head * d_state * head_v]
     f32* nm_conv_state_ = nullptr;  // [n_layer * (d_conv-1) * conv_dim]
+    // prism.hadamard (Bonsai): folded weights need a blockwise FWHT on activations.
+    bool has_hadamard_ = false;
+    u32 hadamard_block_ = 512;
+    f32* hadamard_signs_ = nullptr;  // flat ±1 array (sign_widths[0]+sign_widths[1])
+    u32 hadamard_w0_ = 0, hadamard_w1_ = 0;  // sign_widths
     u32 q_dim_ = 0;
     u32 kv_dim_ = 0;
     u32 n_ctx_ = 0;
