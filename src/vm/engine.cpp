@@ -842,6 +842,8 @@ bool Engine::forward_mla(u32 token, u32 pos) {
         }
         // kv_cmpr_pe = Wkv_a·xb  [kv_lora + n_rot]
         gemv(L.wkv_a.t, L.wkv_a.p, xb_, mla_kvc_, kl + kr, cfg_.n_embd);
+        // normalize the compressed-KV part (attn_kv_a_norm), not the k_pe tail
+        if (L.kv_a_norm) kern::rmsnorm(mla_kvc_, mla_kvc_, L.kv_a_norm, kl, cfg_.rms_eps);
         // RoPE k_pe (single shared head)
         kern::rope_inplace(mla_kvc_ + kl, mla_kvc_ + kl, 1, 0, kr, pos, cfg_.rope_theta);
         // store compressed KV for this position
