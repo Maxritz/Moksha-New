@@ -503,6 +503,29 @@ void quantize_q8_0_row(const f32* x, block_q8_0* out, u32 n) {
     }
 }
 
+// Q4_0 quantize: symmetric 4-bit, scale = amax/7, zero-point fixed at 8.
+// `out` points at `nblocks` contiguous block_q4_0 (used by the compressed KV ring).
+void quantize_q4_0_row(const f32* x, block_q4_0* out, u32 nblocks) {
+    for (u32 b = 0; b < nblocks; ++b) {
+        const f32* xb = x + static_cast<u64>(b) * QK;
+        f32 amax = 0.0f;
+        for (u32 j = 0; j < QK; ++j) {
+            const f32 a = std::fabs(xb[j]);
+            if (a > amax) amax = a;
+        }
+        const f32 d = amax / 7.0f;
+        const f32 inv = d != 0.0f ? 1.0f / d : 0.0f;
+        out[b].d = float_to_half(d);
+        for (u32 j = 0; j < QK / 2; ++j) {
+            i32 lo = static_cast<i32>(std::lrintf(xb[j] * inv)) + 8;
+            i32 hi = static_cast<i32>(std::lrintf(xb[j + QK / 2] * inv)) + 8;
+            if (lo < 0) lo = 0; else if (lo > 15) lo = 15;
+            if (hi < 0) hi = 0; else if (hi > 15) hi = 15;
+            out[b].qs[j] = static_cast<u8>((lo & 0x0F) | ((hi & 0x0F) << 4));
+        }
+    }
+}
+
 void rmsnorm(f32* out, const f32* x, const f32* w, u32 n, f32 eps) {
     f32 sum = 0.0f;
     for (u32 i = 0; i < n; ++i) sum += x[i] * x[i];

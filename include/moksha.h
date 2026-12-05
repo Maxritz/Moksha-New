@@ -35,6 +35,8 @@ typedef struct moksha_opts {
      * protects the experts the running layer needs or the Fate predictor
      * expects). Pure cache policy, so it changes I/O counts but never logits. */
     int evict;
+    /* 1 => store KV in the Q4_0-compressed ring (7.1x smaller than FP32). */
+    int kv_compressed;
 } moksha_opts;
 
 /* Loads a GGUF model. Returns NULL and fills err on failure. */

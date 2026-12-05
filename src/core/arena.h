@@ -40,6 +40,7 @@ class Arena {
     u64 capacity() const { return cap_; }
     u64 remaining() const { return cap_ - off_; }
     u64 peak() const { return peak_; }
+    u64 committed() const { return committed_; }
     bool owns(const void* p) const {
         const u8* b = static_cast<const u8*>(p);
         return base_ && b >= base_ && b < base_ + cap_;
@@ -57,6 +58,7 @@ class Arena {
     u64 cap_ = 0;
     u64 off_ = 0;
     u64 peak_ = 0;
+    u64 committed_ = 0;   // bytes of the reservation actually committed (lazy)
 };
 
 }  // namespace moksha

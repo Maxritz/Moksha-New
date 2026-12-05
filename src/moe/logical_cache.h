@@ -4,6 +4,12 @@
 // canonical order, independent of what happens to be resident. This is what
 // makes paged runs bit-identical to resident runs (Gate B): physical residency
 // can never influence routing or reduction order.
+//
+// The Fate predictor is per-layer: co-selection counts are kept per (layer) so
+// predict(layer) scores candidates from *that* layer's learned co-selection with
+// the previous layer's selection (`recent_`). When the per-layer table would be
+// too large it transparently falls back to one shared table (the original
+// global behaviour), so memory stays bounded on huge expert counts.
 #ifndef MOKSHA_MOE_LOGICAL_CACHE_H
 #define MOKSHA_MOE_LOGICAL_CACHE_H
 
@@ -27,14 +33,25 @@ class LogicalCache {
     static void order_ascending(u32* ids, f32* weights, u32 n);
 
     bool enabled() const { return co_ != nullptr; }
+    bool per_layer() const { return per_layer_; }
     u64 records() const { return records_; }
     u64 tokens() const { return tokens_; }
     void begin_token() { ++tokens_; }
 
   private:
+    u16* layer_co(u32 layer) {
+        return per_layer_ ? co_ + static_cast<u64>(layer) * layer_stride_ : co_;
+    }
+    const u16* layer_co(u32 layer) const {
+        return per_layer_ ? co_ + static_cast<u64>(layer) * layer_stride_ : co_;
+    }
+
     u32 n_expert_ = 0;
     u32 top_k_ = 0;
-    u16* co_ = nullptr;        // n_expert^2 co-selection counts
+    u32 n_layer_ = 0;
+    u64 layer_stride_ = 0;   // n_expert^2 (per-layer) or 0 (global)
+    bool per_layer_ = false;
+    u16* co_ = nullptr;        // [n_layer or 1] x n_expert^2 co-selection counts
     u8* recent_ = nullptr;     // membership flags of the last selection
     u32* recent_ids_ = nullptr;
     u32 n_recent_ = 0;

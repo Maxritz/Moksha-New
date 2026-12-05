@@ -50,6 +50,7 @@ moksha_ctx* moksha_load(const char* path, const moksha_opts* o, char* err, size_
     // 1 opts into the next-use victim choice for A/B measurement.
     eo.evict = (o && o->evict == 1) ? moksha::EvictPolicy::NextUse
                                     : moksha::EvictPolicy::Lfu;
+    eo.kv_compressed = o && o->kv_compressed;
     if (!ctx->engine.load(path, eo, err, err_len)) {
         delete ctx;
         return nullptr;

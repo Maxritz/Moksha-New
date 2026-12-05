@@ -36,14 +36,15 @@ void gemv_task(void* raw, u32 idx, u32) {
 
 struct AttnCtx {
     const f32* q = nullptr;
-    const f32* k = nullptr;   // layer base (pos 0)
-    const f32* v = nullptr;
+    const KvCache* kv = nullptr;
+    u32 kv_slot = 0;
     f32* out = nullptr;
     f32* scores = nullptr;    // n_workers * n_ctx
+    f32* kbuf = nullptr;      // n_workers * head_dim (dequant scratch)
+    f32* vbuf = nullptr;      // n_workers * head_dim
     u32 n_head = 0;
     u32 n_head_kv = 0;
     u32 hd = 0;
-    u32 stride = 0;
     u32 n_ctx = 0;
     u32 pos = 0;
     f32 scale = 1.0f;
@@ -55,18 +56,20 @@ void attn_task(void* raw, u32 h, u32 worker) {
     const u32 kvh = h / (rep ? rep : 1);
     const f32* qh = c->q + static_cast<u64>(h) * c->hd;
     f32* sc = c->scores + static_cast<u64>(worker) * c->n_ctx;
+    f32* kb = c->kbuf + static_cast<u64>(worker) * c->hd;
+    f32* vb = c->vbuf + static_cast<u64>(worker) * c->hd;
     const u32 n = c->pos + 1;
     for (u32 t = 0; t < n; ++t) {
-        const f32* kh = c->k + static_cast<u64>(t) * c->stride + static_cast<u64>(kvh) * c->hd;
-        sc[t] = kern::dot_f32(qh, kh, c->hd) * c->scale;
+        c->kv->load_k(c->kv_slot, t, kvh, kb);
+        sc[t] = kern::dot_f32(qh, kb, c->hd) * c->scale;
     }
     kern::softmax_inplace(sc, n);
     f32* oh = c->out + static_cast<u64>(h) * c->hd;
     for (u32 i = 0; i < c->hd; ++i) oh[i] = 0.0f;
     for (u32 t = 0; t < n; ++t) {
         const f32 w = sc[t];
-        const f32* vh = c->v + static_cast<u64>(t) * c->stride + static_cast<u64>(kvh) * c->hd;
-        for (u32 i = 0; i < c->hd; ++i) oh[i] += w * vh[i];
+        c->kv->load_v(c->kv_slot, t, kvh, vb);
+        for (u32 i = 0; i < c->hd; ++i) oh[i] += w * vb[i];
     }
 }
 
@@ -84,7 +87,7 @@ bool Engine::load(const char* path, const EngineOpts& opts, char* err, u64 err_l
     };
     opts_ = opts;
 
-    if (!meta_arena_.init(256ull << 20)) return fail("cannot reserve metadata arena");
+    if (!meta_arena_.init(64ull << 20)) return fail("cannot reserve metadata arena");
     if (!gguf_.open(path, meta_arena_, err, err_len)) {
         unload();
         return false;
@@ -170,10 +173,14 @@ bool Engine::load(const char* path, const EngineOpts& opts, char* err, u64 err_l
     loop_end_ = le;
     kv_slots_ = cfg_.n_layer + (loops - 1) * (le - lb);
 
-    // Context budget: KV is FP32 today, so fit it to a third of free memory.
+    // Context budget. KV is FP32 by default, or Q4_0-compressed (7.1x smaller)
+    // when --kvq4 is set; either way fit it to a third of free memory.
     u32 n_ctx = opts.n_ctx ? opts.n_ctx : std::min<u32>(cfg_.n_ctx_train, 4096);
     n_ctx = std::min<u32>(n_ctx, cfg_.n_ctx_train ? cfg_.n_ctx_train : 4096);
-    const u64 kv_per_pos = 2ull * kv_slots_ * kv_dim_ * sizeof(f32);
+    const bool kvq = opts_.kv_compressed && (cfg_.n_head_dim % QK) == 0;
+    const u64 kv_per_pos = kvq
+        ? 2ull * kv_slots_ * (kv_dim_ / QK) * sizeof(block_q4_0)
+        : 2ull * kv_slots_ * kv_dim_ * sizeof(f32);
     const u64 kv_budget = pal::mem_available_bytes() / 3;
     if (kv_per_pos && kv_per_pos * n_ctx > kv_budget) {
         n_ctx = static_cast<u32>(std::max<u64>(64, kv_budget / kv_per_pos));
@@ -183,10 +190,11 @@ bool Engine::load(const char* path, const EngineOpts& opts, char* err, u64 err_l
     n_ctx_ = n_ctx;
 
     u64 need = 0;
-    need += 2ull * kv_slots_ * n_ctx_ * kv_dim_ * sizeof(f32);
+    need += kv_per_pos * n_ctx_;
     need += align64((u64)slots * slot_bytes) + (u64)slots * 128ull;
     need += align64((u64)cfg_.n_vocab * sizeof(f32));
     need += align64((u64)n_ctx * sizeof(f32) * nt);
+    need += 2ull * nt * cfg_.n_head_dim * sizeof(f32);  // attention k/v scratch
     need += 32ull << 20;  // activations, route tables, norms, alignment slack
     if (!arena_.init(need)) return fail("cannot reserve engine arena");
 
@@ -194,7 +202,8 @@ bool Engine::load(const char* path, const EngineOpts& opts, char* err, u64 err_l
     if (!layers_) return fail("out of arena for layers");
     for (u32 i = 0; i < cfg_.n_layer; ++i) layers_[i] = Layer{};
 
-    if (!kv_.init(arena_, kv_slots_, n_ctx_, cfg_.n_head_kv, cfg_.n_head_dim, err, err_len)) {
+    if (!kv_.init(arena_, kv_slots_, n_ctx_, cfg_.n_head_kv, cfg_.n_head_dim, kvq, err,
+                  err_len)) {
         return fail("kv cache init failed");
     }
 
@@ -230,12 +239,14 @@ bool Engine::load(const char* path, const EngineOpts& opts, char* err, u64 err_l
     used_ = arena_.alloc_array<u8>(std::max<u32>(1, cfg_.n_expert));
     logits_ = arena_.alloc_array<f32>(cfg_.n_vocab);
     scores_ = arena_.alloc_array<f32>(static_cast<u64>(n_ctx_) * nt);
+    kbuf_ = arena_.alloc_array<f32>(static_cast<u64>(nt) * cfg_.n_head_dim);
+    vbuf_ = arena_.alloc_array<f32>(static_cast<u64>(nt) * cfg_.n_head_dim);
     pred_ = arena_.alloc_array<u32>(kMaxRoute);
     route_lists_ = arena_.alloc_array<u32*>(cfg_.n_layer);
     route_counts_ = arena_.alloc_array<u32>(cfg_.n_layer);
     if (!x_ || !xb_ || !proj_ || !moe_out_ || !down_ || !q_ || !k_ || !v_ || !attn_ || !gu_ ||
-        !uu_ || !act_ || !router_ || !used_ || !logits_ || !scores_ || !pred_ || !route_lists_ ||
-        !route_counts_) {
+        !uu_ || !act_ || !router_ || !used_ || !logits_ || !scores_ || !kbuf_ || !vbuf_ ||
+        !pred_ || !route_lists_ || !route_counts_) {
         return fail("out of arena for activations");
     }
     std::memset(route_counts_, 0, static_cast<u64>(cfg_.n_layer) * sizeof(u32));
@@ -277,6 +288,7 @@ void Engine::unload() {
     gu_ = uu_ = act_ = router_ = nullptr;
     used_ = nullptr;
     logits_ = scores_ = nullptr;
+    kbuf_ = vbuf_ = nullptr;
     pred_ = nullptr;
     route_lists_ = nullptr;
     route_counts_ = nullptr;
@@ -454,14 +466,15 @@ void Engine::gemv(TensorType t, const void* w, const f32* x, f32* y, u32 rows, u
 void Engine::attention(u32 kv_slot, u32 pos) {
     AttnCtx c;
     c.q = q_;
-    c.k = kv_.k(kv_slot, 0);
-    c.v = kv_.v(kv_slot, 0);
+    c.kv = &kv_;
+    c.kv_slot = kv_slot;
     c.out = attn_;
     c.scores = scores_;
+    c.kbuf = kbuf_;
+    c.vbuf = vbuf_;
     c.n_head = cfg_.n_head;
     c.n_head_kv = cfg_.n_head_kv;
     c.hd = cfg_.n_head_dim;
-    c.stride = kv_dim_;
     c.n_ctx = n_ctx_;
     c.pos = pos;
     c.scale = 1.0f / std::sqrt(static_cast<f32>(cfg_.n_head_dim));
@@ -658,8 +671,7 @@ bool Engine::forward(u32 token, u32 pos) {
 
         kern::rope_inplace(q_, k_, cfg_.n_head, cfg_.n_head_kv, hd, pos, cfg_.rope_theta);
 
-        std::memcpy(kv_.k(kv_slot, pos), k_, static_cast<u64>(kv_dim_) * sizeof(f32));
-        std::memcpy(kv_.v(kv_slot, pos), v_, static_cast<u64>(kv_dim_) * sizeof(f32));
+        kv_.store(kv_slot, pos, k_, v_);
 
         attention(kv_slot, pos);
         gemv(L.wo.t, L.wo.p, attn_, proj_, cfg_.n_embd, q_dim_);

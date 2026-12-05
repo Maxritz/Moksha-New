@@ -35,6 +35,9 @@ void gemv_f16(const void* w, const f32* x, f32* y, u32 rows, u32 cols);
 void gemv_bf16(const void* w, const f32* x, f32* y, u32 rows, u32 cols);
 void gemv_q8_0(const void* w, const f32* x, f32* y, u32 rows, u32 cols);
 void gemv_q4_0(const void* w, const f32* x, f32* y, u32 rows, u32 cols);
+void gemv_q4_K(const void* w, const f32* x, f32* y, u32 rows, u32 cols);
+void gemv_q6_K(const void* w, const f32* x, f32* y, u32 rows, u32 cols);
+void gemv_q5_K(const void* w, const f32* x, f32* y, u32 rows, u32 cols);
 }  // namespace avx2
 
 // Shared math -----------------------------------------------------------------
@@ -48,6 +51,7 @@ void vec_add(f32* dst, const f32* src, u32 n);
 void vec_scale(f32* dst, f32 s, u32 n);
 void vec_copy(f32* dst, const f32* src, u32 n);
 void quantize_q8_0_row(const f32* x, block_q8_0* out, u32 n);
+void quantize_q4_0_row(const f32* x, block_q4_0* out, u32 nblocks);
 
 }  // namespace moksha::kern
 

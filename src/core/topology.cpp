@@ -127,6 +127,18 @@ void detect_classes_linux(Topology& t) {
     }
 }
 #else
+// PROCESSOR_RELATIONSHIP::EfficiencyClass only exists in the Windows 10 SDK
+// (NTDDI_WIN10_RS1+). Older MinGW headers (e.g. Strawberry r8) omit it, so the
+// efficiency-class probe is compiled only when the field is actually declared;
+// otherwise every core stays Performance (correct on Zen3, which has no E-cores).
+#if defined(NTDDI_VERSION) && (NTDDI_VERSION >= NTDDI_WIN10_RS1)
+#define MOKSHA_HAS_EFFCLASS 1
+#elif defined(_WIN32_WINNT) && (_WIN32_WINNT >= 0x0A00)
+#define MOKSHA_HAS_EFFCLASS 1
+#else
+#define MOKSHA_HAS_EFFCLASS 0
+#endif
+
 void detect_classes_windows(Topology& t) {
     DWORD len = 0;
     GetLogicalProcessorInformationEx(RelationProcessorCore, nullptr, &len);
@@ -143,6 +155,7 @@ void detect_classes_windows(Topology& t) {
     u32 idx = 0;
     while (off < len && idx < t.n_cores) {
         auto* info = reinterpret_cast<PSYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX>(buf + off);
+#if MOKSHA_HAS_EFFCLASS
         if (info->Relationship == RelationProcessorCore &&
             info->Processor.EfficiencyClass > 0) {
             // Map this core's first logical CPU to the topology table.
@@ -160,6 +173,11 @@ void detect_classes_windows(Topology& t) {
                 }
             }
         }
+#else
+        // No EfficiencyClass in this SDK: leave every core at the Performance
+        // default (correct for Zen3 / all-P-core parts).
+        (void)info;
+#endif
         off += info->Size;
         ++idx;
     }

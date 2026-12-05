@@ -77,6 +77,12 @@ bool PhysicalStore::init(const GgufFile& g, const ExpertIndex& idx, Arena& arena
     slots_ = arena.alloc_array<Slot>(cfg_.n_slots);
     if (!slots_) return fail("out of arena for slot table");
     for (u32 i = 0; i < cfg_.n_slots; ++i) slots_[i] = Slot{};
+    // Direct-mapped (layer,expert) -> slot+1 index. u16 caps at 65535 slots.
+    if (cfg_.n_slots > 65535) return fail("slot count too large for index");
+    slot_table_ = static_cast<u16*>(arena.alloc0(static_cast<u64>(idx.n_layer()) * idx.n_expert() *
+                                                     sizeof(u16),
+                                                 64));
+    if (!slot_table_) return fail("out of arena for slot index");
 
     if (!cfg_.zero_copy) {
         const u64 bytes = static_cast<u64>(cfg_.n_slots) * slot_bytes_;
@@ -100,6 +106,9 @@ void PhysicalStore::reset() {
     stamp_ = 0;
     hint_layer_ = 0;
     hint_set_ = false;
+    if (slot_table_ && idx_)
+        std::memset(slot_table_, 0,
+                    static_cast<u64>(idx_->n_layer()) * idx_->n_expert() * sizeof(u16));
     if (hint_) std::memset(hint_, 0, idx_->n_expert());
     stats_.hits.store(0);
     stats_.misses.store(0);
@@ -115,18 +124,19 @@ bool PhysicalStore::has_expert(u32 layer, u32 expert) const {
 }
 
 i64 PhysicalStore::find_slot(u32 layer, u32 expert) const {
-    if (!slots_) return -1;
-    for (u32 i = 0; i < cfg_.n_slots; ++i) {
-        if (slots_[i].valid && slots_[i].layer == layer && slots_[i].expert == expert) {
-            return static_cast<i64>(i);
-        }
-    }
-    return -1;
+    if (!slot_table_) return -1;
+    const u16 v = slot_table_[static_cast<u64>(layer) * idx_->n_expert() + expert];
+    return v ? static_cast<i64>(v - 1) : -1;
 }
 
 void PhysicalStore::release_slot(u32 slot) {
     if (!slots_ || slot >= cfg_.n_slots) return;
-    if (slots_[slot].valid && resident_ > 0) --resident_;
+    if (slots_[slot].valid) {
+        if (slot_table_)
+            slot_table_[static_cast<u64>(slots_[slot].layer) * idx_->n_expert() +
+                        slots_[slot].expert] = 0;
+        if (resident_ > 0) --resident_;
+    }
     slots_[slot].valid = false;
 }
 
@@ -206,11 +216,16 @@ u32 PhysicalStore::alloc_slot(u32 layer, u32 expert) {
         stats_.evictions.fetch_add(1);
         ++stamp_;  // one tick of aging for every live slot, applied lazily
     }
+    // Drop the victim's previous (layer,expert) index entry, if any.
+    if (slot_table_ && slots_[victim].valid)
+        slot_table_[static_cast<u64>(slots_[victim].layer) * idx_->n_expert() +
+                    slots_[victim].expert] = 0;
     slots_[victim].layer = layer;
     slots_[victim].expert = expert;
     slots_[victim].lfu = 1;
     slots_[victim].stamp = stamp_;
     slots_[victim].valid = true;
+    if (slot_table_) slot_table_[static_cast<u64>(layer) * idx_->n_expert() + expert] = victim + 1;
     return victim;
 }
 

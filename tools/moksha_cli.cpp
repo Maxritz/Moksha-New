@@ -40,6 +40,7 @@ struct Args {
     int loop_begin = 0;
     int loop_end = 0;
     bool evict_lfu = true;
+    bool kv_compressed = false;
 };
 
 void usage() {
@@ -61,6 +62,7 @@ void usage() {
         "  --loop-begin N     first layer of the looped span (default 0)\n"
         "  --loop-end N       one past the last looped layer (default all layers)\n"
         "  --evict RULE       slot victim rule: lfu (default) or next-use\n"
+        "  --kvq4             store KV in the Q4_0-compressed ring (7.1x smaller)\n"
         "  --inspect          print GGUF tensor table and exit\n"
         "  --bench            run a decode benchmark and exit\n"
         "  --telemetry PATH   JSONL trace\n",
@@ -133,6 +135,8 @@ bool parse(int argc, char** argv, Args& a) {
             }
         } else if (k == "--inspect") {
             a.inspect = true;
+        } else if (k == "--kvq4") {
+            a.kv_compressed = true;
         } else if (k == "--bench") {
             a.bench = true;
         } else if (k == "--greedy") {
@@ -303,6 +307,7 @@ int main(int argc, char** argv) {
     o.loop_begin = static_cast<u32>(a.loop_begin > 0 ? a.loop_begin : 0);
     o.loop_end = static_cast<u32>(a.loop_end > 0 ? a.loop_end : 0);
     o.evict = a.evict_lfu ? moksha::EvictPolicy::Lfu : moksha::EvictPolicy::NextUse;
+    o.kv_compressed = a.kv_compressed;
 
     if (a.inspect) return inspect_file(a.model);
 

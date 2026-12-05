@@ -139,6 +139,16 @@ int main() {
             for (auto& s : w6[r].scales) s = static_cast<i8>(static_cast<int>(rng.next() % 41) - 20);
         }
         parity("q6_k", TensorType::Q6_K, w6.data(), kx, krows, kcols);
+
+        std::vector<block_q5_K> w5(krows);
+        for (u32 r = 0; r < krows; ++r) {
+            w5[r].d = float_to_half(0.01f);
+            w5[r].dmin = float_to_half(0.005f);
+            for (auto& s : w5[r].scales) s = static_cast<u8>(rng.next() & 0xFF);
+            for (auto& b : w5[r].qh) b = static_cast<u8>(rng.next() & 0xFF);
+            for (auto& b : w5[r].qs) b = static_cast<u8>(rng.next() & 0xFF);
+        }
+        parity("q5_k", TensorType::Q5_K, w5.data(), kx, krows, kcols);
     }
     {
         // Q8_0 quantize/dequantize round-trip error bound.

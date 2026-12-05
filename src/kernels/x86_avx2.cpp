@@ -37,6 +37,45 @@ MOKSHA_AVX2 inline __m256 load8_i8_as_f32(const i8* p) {
     return _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(bytes));
 }
 
+// Dequantize 8 Q4_K nibbles (lo or hi) from 8 packed bytes into f32 = d*nib - m.
+// `hi` selects the high nibble. `d`/`m` are the per-sub-block scale/min terms.
+MOKSHA_AVX2 inline __m256 q4k_nib8(const u8* q, __m128i mask, bool hi, __m256 d, __m256 m) {
+    __m128i raw = _mm_loadl_epi64(reinterpret_cast<const __m128i*>(q));
+    __m128i nib = hi ? _mm_and_si128(_mm_srli_epi16(raw, 4), mask) : _mm_and_si128(raw, mask);
+    __m256 vf = _mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(nib));
+    return _mm256_sub_ps(_mm256_mul_ps(vf, d), m);
+}
+
+// Dequantize 8 Q6_K 6-bit values (per-byte ql_shift/qh_shift) into f32 = (v-32)*scale.
+// 16-bit right shifts are safe here because the per-byte masks (0x0f / 0x03) drop
+// any bits that cross a byte boundary from the neighbouring lane.
+MOKSHA_AVX2 inline __m256 q6_8(const u8* ql, const u8* qh, int ql_shift, int qh_shift,
+                               __m256 scale) {
+    __m128i a = _mm_loadl_epi64(reinterpret_cast<const __m128i*>(ql));
+    __m128i b = _mm_loadl_epi64(reinterpret_cast<const __m128i*>(qh));
+    __m128i lo = _mm_and_si128(_mm_srli_epi16(a, ql_shift), _mm_set1_epi8(0x0F));
+    __m128i hi = _mm_and_si128(_mm_srli_epi16(b, qh_shift), _mm_set1_epi8(0x03));
+    hi = _mm_slli_epi16(hi, 4);
+    __m128i v = _mm_or_si128(lo, hi);
+    __m256 vf = _mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(v));
+    vf = _mm256_sub_ps(vf, _mm256_set1_ps(32.0f));
+    return _mm256_mul_ps(vf, scale);
+}
+
+// Dequantize 8 Q5_K values: 4-bit nibble (lo or hi) + 16 if qh bit `sk` is set,
+// then f = v*d - m. `sk` is the per-block high-bit position (2*blk lo, 2*blk+1 hi).
+MOKSHA_AVX2 inline __m256 q5_8(const u8* ql, const u8* qh, int sk, bool hi, __m256 d, __m256 m) {
+    __m128i a = _mm_loadl_epi64(reinterpret_cast<const __m128i*>(ql));
+    __m128i nib = hi ? _mm_and_si128(_mm_srli_epi16(a, 4), _mm_set1_epi8(0x0F))
+                     : _mm_and_si128(a, _mm_set1_epi8(0x0F));
+    __m128i bh = _mm_loadl_epi64(reinterpret_cast<const __m128i*>(qh));
+    __m128i bits = _mm_and_si128(_mm_srli_epi16(bh, sk), _mm_set1_epi8(0x01));
+    bits = _mm_slli_epi16(bits, 4);
+    __m128i v = _mm_or_si128(nib, bits);
+    __m256 vf = _mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(v));
+    return _mm256_sub_ps(_mm256_mul_ps(vf, d), m);
+}
+
 }  // namespace
 
 MOKSHA_AVX2 void gemv_f32(const void* w, const f32* x, f32* y, u32 rows, u32 cols) {
@@ -146,6 +185,138 @@ MOKSHA_AVX2 void gemv_q4_0(const void* w, const f32* x, f32* y, u32 rows, u32 co
                     _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(hi)), dv), offset);
                 acc = _mm256_fmadd_ps(lof, _mm256_loadu_ps(xb + g * 8), acc);
                 acc = _mm256_fmadd_ps(hif, _mm256_loadu_ps(xb + 16 + g * 8), acc);
+            }
+        }
+        y[r] = hsum256(acc);
+    }
+}
+
+// Q4_K GEMV. Matches ref_scalar's dequant exactly: 4 chunks of 64 elements;
+// per chunk two 32-wide sub-blocks (lo nibbles scaled by d1-dmin*m1, hi nibbles
+// by d2-dmin*m2), scales from the packed 6-bit q4k_scale_min layout.
+MOKSHA_AVX2 void gemv_q4_K(const void* w, const f32* x, f32* y, u32 rows, u32 cols) {
+    const block_q4_K* W = static_cast<const block_q4_K*>(w);
+    const u32 nb = cols / QK_K;
+    const __m128i mask = _mm_set1_epi8(0x0F);
+    for (u32 r = 0; r < rows; ++r) {
+        const block_q4_K* row = W + static_cast<u64>(r) * nb;
+        __m256 acc = _mm256_setzero_ps();
+        for (u32 b = 0; b < nb; ++b) {
+            const f32 d = half_to_float(row[b].d);
+            const f32 dmin = half_to_float(row[b].dmin);
+            const u8* q = row[b].qs;
+            u32 is = 0;
+            for (u32 blk = 0; blk < QK_K; blk += 64) {
+                u8 sc = 0, m = 0;
+                q4k_scale_min(static_cast<int>(is), row[b].scales, &sc, &m);
+                const __m256 d1 = _mm256_set1_ps(d * f32(sc));
+                const __m256 m1 = _mm256_set1_ps(dmin * f32(m));
+                q4k_scale_min(static_cast<int>(is + 1), row[b].scales, &sc, &m);
+                const __m256 d2 = _mm256_set1_ps(d * f32(sc));
+                const __m256 m2 = _mm256_set1_ps(dmin * f32(m));
+                const f32* xb = x + blk;
+                // lo nibbles -> elements [blk, blk+32)
+                acc = _mm256_fmadd_ps(q4k_nib8(q + 0, mask, false, d1, m1), _mm256_loadu_ps(xb + 0), acc);
+                acc = _mm256_fmadd_ps(q4k_nib8(q + 8, mask, false, d1, m1), _mm256_loadu_ps(xb + 8), acc);
+                acc = _mm256_fmadd_ps(q4k_nib8(q + 16, mask, false, d1, m1), _mm256_loadu_ps(xb + 16), acc);
+                acc = _mm256_fmadd_ps(q4k_nib8(q + 24, mask, false, d1, m1), _mm256_loadu_ps(xb + 24), acc);
+                // hi nibbles -> elements [blk+32, blk+64)
+                acc = _mm256_fmadd_ps(q4k_nib8(q + 0, mask, true, d2, m2), _mm256_loadu_ps(xb + 32), acc);
+                acc = _mm256_fmadd_ps(q4k_nib8(q + 8, mask, true, d2, m2), _mm256_loadu_ps(xb + 40), acc);
+                acc = _mm256_fmadd_ps(q4k_nib8(q + 16, mask, true, d2, m2), _mm256_loadu_ps(xb + 48), acc);
+                acc = _mm256_fmadd_ps(q4k_nib8(q + 24, mask, true, d2, m2), _mm256_loadu_ps(xb + 56), acc);
+                q += 32;
+                is += 2;
+            }
+        }
+        y[r] = hsum256(acc);
+    }
+}
+
+// Q6_K GEMV. Matches ref_scalar: 2 halves of 128; per half, 2 is-groups of 16;
+// 4 output groups (q1..q4) each 16 wide with scales sc[is+{0,2,4,6}].
+MOKSHA_AVX2 void gemv_q6_K(const void* w, const f32* x, f32* y, u32 rows, u32 cols) {
+    const block_q6_K* W = static_cast<const block_q6_K*>(w);
+    const u32 nb = cols / QK_K;
+    for (u32 r = 0; r < rows; ++r) {
+        const block_q6_K* row = W + static_cast<u64>(r) * nb;
+        __m256 acc = _mm256_setzero_ps();
+        for (u32 b = 0; b < nb; ++b) {
+            const f32 d = half_to_float(row[b].d);
+            const u8* ql = row[b].ql;
+            const u8* qh = row[b].qh;
+            const i8* sc = row[b].scales;
+            const f32* xb = x + static_cast<u64>(b) * QK_K;
+            for (u32 half = 0; half < 2; ++half) {
+                const u8* qlh = ql + half * 64;
+                const u8* qhh = qh + half * 32;
+                const i8* sch = sc + half * 8;
+                const f32* xh = xb + half * 128;
+                for (u32 is = 0; is < 2; ++is) {
+                    const u32 l0 = is * 16;
+                    {   // q1 -> y[l]
+                        const __m256 s = _mm256_set1_ps(d * f32(sch[is + 0]));
+                        acc = _mm256_fmadd_ps(q6_8(qlh + l0, qhh + l0, 0, 0, s), _mm256_loadu_ps(xh + l0), acc);
+                        acc = _mm256_fmadd_ps(q6_8(qlh + l0 + 8, qhh + l0 + 8, 0, 0, s), _mm256_loadu_ps(xh + l0 + 8), acc);
+                    }
+                    {   // q2 -> y[l+32]
+                        const __m256 s = _mm256_set1_ps(d * f32(sch[is + 2]));
+                        acc = _mm256_fmadd_ps(q6_8(qlh + l0 + 32, qhh + l0, 0, 2, s), _mm256_loadu_ps(xh + 32 + l0), acc);
+                        acc = _mm256_fmadd_ps(q6_8(qlh + l0 + 40, qhh + l0 + 8, 0, 2, s), _mm256_loadu_ps(xh + 32 + l0 + 8), acc);
+                    }
+                    {   // q3 -> y[l+64]
+                        const __m256 s = _mm256_set1_ps(d * f32(sch[is + 4]));
+                        acc = _mm256_fmadd_ps(q6_8(qlh + l0, qhh + l0, 4, 4, s), _mm256_loadu_ps(xh + 64 + l0), acc);
+                        acc = _mm256_fmadd_ps(q6_8(qlh + l0 + 8, qhh + l0 + 8, 4, 4, s), _mm256_loadu_ps(xh + 64 + l0 + 8), acc);
+                    }
+                    {   // q4 -> y[l+96]
+                        const __m256 s = _mm256_set1_ps(d * f32(sch[is + 6]));
+                        acc = _mm256_fmadd_ps(q6_8(qlh + l0 + 32, qhh + l0, 4, 6, s), _mm256_loadu_ps(xh + 96 + l0), acc);
+                        acc = _mm256_fmadd_ps(q6_8(qlh + l0 + 40, qhh + l0 + 8, 4, 6, s), _mm256_loadu_ps(xh + 96 + l0 + 8), acc);
+                    }
+                }
+            }
+        }
+        y[r] = hsum256(acc);
+    }
+}
+
+// Q5_K GEMV. Like Q4_K but each 4-bit nibble gains a high bit from qh (bit 2*blk
+// for the lo half, 2*blk+1 for the hi half); qh is reused across all 4 blocks.
+MOKSHA_AVX2 void gemv_q5_K(const void* w, const f32* x, f32* y, u32 rows, u32 cols) {
+    const block_q5_K* W = static_cast<const block_q5_K*>(w);
+    const u32 nb = cols / QK_K;
+    for (u32 r = 0; r < rows; ++r) {
+        const block_q5_K* row = W + static_cast<u64>(r) * nb;
+        __m256 acc = _mm256_setzero_ps();
+        for (u32 b = 0; b < nb; ++b) {
+            const f32 d = half_to_float(row[b].d);
+            const f32 dmin = half_to_float(row[b].dmin);
+            const u8* ql = row[b].qs;
+            const u8* qh = row[b].qh;
+            u32 is = 0;
+            for (u32 blk = 0; blk < QK_K; blk += 64) {
+                u8 sc = 0, m = 0;
+                q4k_scale_min(static_cast<int>(is), row[b].scales, &sc, &m);
+                const __m256 d1 = _mm256_set1_ps(d * f32(sc));
+                const __m256 m1 = _mm256_set1_ps(dmin * f32(m));
+                q4k_scale_min(static_cast<int>(is + 1), row[b].scales, &sc, &m);
+                const __m256 d2 = _mm256_set1_ps(d * f32(sc));
+                const __m256 m2 = _mm256_set1_ps(dmin * f32(m));
+                const u32 bb = blk / 64;
+                const int sk_lo = static_cast<int>(2 * bb);
+                const int sk_hi = static_cast<int>(2 * bb + 1);
+                const f32* xb = x + blk;
+                acc = _mm256_fmadd_ps(q5_8(ql + 0, qh + 0, sk_lo, false, d1, m1), _mm256_loadu_ps(xb + 0), acc);
+                acc = _mm256_fmadd_ps(q5_8(ql + 8, qh + 8, sk_lo, false, d1, m1), _mm256_loadu_ps(xb + 8), acc);
+                acc = _mm256_fmadd_ps(q5_8(ql + 16, qh + 16, sk_lo, false, d1, m1), _mm256_loadu_ps(xb + 16), acc);
+                acc = _mm256_fmadd_ps(q5_8(ql + 24, qh + 24, sk_lo, false, d1, m1), _mm256_loadu_ps(xb + 24), acc);
+                acc = _mm256_fmadd_ps(q5_8(ql + 0, qh + 0, sk_hi, true, d2, m2), _mm256_loadu_ps(xb + 32), acc);
+                acc = _mm256_fmadd_ps(q5_8(ql + 8, qh + 8, sk_hi, true, d2, m2), _mm256_loadu_ps(xb + 40), acc);
+                acc = _mm256_fmadd_ps(q5_8(ql + 16, qh + 16, sk_hi, true, d2, m2), _mm256_loadu_ps(xb + 48), acc);
+                acc = _mm256_fmadd_ps(q5_8(ql + 24, qh + 24, sk_hi, true, d2, m2), _mm256_loadu_ps(xb + 56), acc);
+                ql += 32;
+                is += 2;
             }
         }
         y[r] = hsum256(acc);

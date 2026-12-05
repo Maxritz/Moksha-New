@@ -20,17 +20,16 @@ HANDLE handle_of(int fd) {
 
 void* vm_reserve(u64 bytes) {
     if (!bytes) return nullptr;
-    return VirtualAlloc(nullptr, static_cast<SIZE_T>(bytes), MEM_RESERVE | MEM_COMMIT,
-                        PAGE_READWRITE);
+    // Reserve address space only; pages are committed lazily by vm_commit()
+    // (called from Arena::alloc as the bump pointer advances). This keeps RSS
+    // proportional to what is actually used, not to the reservation size.
+    return VirtualAlloc(nullptr, static_cast<SIZE_T>(bytes), MEM_RESERVE, PAGE_NOACCESS);
 }
 
 bool vm_commit(void* p, u64 bytes) {
     if (!p || !bytes) return false;
-    // Memory is already committed; touch the first page of every 2 MiB region
-    // through a benign read so large (THP-like) mappings are backed promptly.
-    volatile u8* q = static_cast<volatile u8*>(p);
-    for (u64 off = 0; off < bytes; off += 2ull * 1024 * 1024) (void)q[off];
-    return true;
+    void* q = VirtualAlloc(p, static_cast<SIZE_T>(bytes), MEM_COMMIT, PAGE_READWRITE);
+    return q == p;
 }
 
 void vm_release(void* p, u64 bytes) {
@@ -110,9 +109,11 @@ i64 pread_exact(int fd, void* buf, u64 len, u64 off) {
 }
 
 void advise_willneed(int fd, u64 off, u64 len) {
+    // File-backed willneed has no portable Windows equivalent; the read-only
+    // mapping is demand-paged and warmed via advise_willneed_map on the view.
     (void)fd;
     (void)off;
-    (void)len;  // mapped pages are demand-paged; see advise_willneed_map
+    (void)len;
 }
 
 void advise_willneed_map(void* addr, u64 len) {
@@ -129,8 +130,15 @@ void advise_willneed_map(void* addr, u64 len) {
 }
 
 void advise_dontneed(void* addr, u64 len) {
+    // Read-only file views cannot be discarded portably; for committed arena
+    // pages under memory pressure, use DiscardVirtualMemory (Win8+).
+    if (!addr || !len) return;
+#if defined(_WIN32_WINNT) && _WIN32_WINNT >= 0x0602
+    (void)DiscardVirtualMemory(addr, static_cast<SIZE_T>(len));
+#else
     (void)addr;
-    (void)len;  // read-only file views cannot be discarded portably
+    (void)len;
+#endif
 }
 
 bool advise_supported() { return true; }

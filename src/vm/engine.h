@@ -34,6 +34,9 @@ struct EngineOpts {
     u32 loops = 1;
     u32 loop_begin = 0;       // first layer of the looped span
     u32 loop_end = 0;         // 0 = n_layer (loop the full decoder)
+    // Compressed (Q4_0) KV ring: 7.1x smaller than FP32, dequantized on read.
+    // Deterministic, so paged == resident still holds bit-for-bit.
+    bool kv_compressed = false;
 };
 
 struct EngineStats {
@@ -157,6 +160,8 @@ class Engine {
     f32* moe_out_ = nullptr;
     f32* proj_ = nullptr;
     f32* router_ = nullptr;
+    f32* kbuf_ = nullptr;   // per-worker attention K dequant scratch
+    f32* vbuf_ = nullptr;   // per-worker attention V dequant scratch
     u8* used_ = nullptr;
     f32* logits_ = nullptr;
     f32* scores_ = nullptr;

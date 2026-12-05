@@ -47,6 +47,8 @@ int main(int argc, char** argv) {
     int loop_begin = 0;
     int loop_end = 0;
     moksha::EvictPolicy evict = moksha::EvictPolicy::Lfu;
+    bool kv_compressed = false;
+    int ctx_tokens = 0;
 
     for (int i = 1; i < argc; ++i) {
         const char* k = argv[i];
@@ -63,6 +65,11 @@ int main(int argc, char** argv) {
         } else if (std::strcmp(k, "--slots") == 0) {
             const char* v = val();
             if (v) slots = std::atoi(v);
+        } else if (std::strcmp(k, "--kvq4") == 0) {
+            kv_compressed = true;
+        } else if (std::strcmp(k, "--ctx-tokens") == 0) {
+            const char* v = val();
+            if (v) ctx_tokens = std::atoi(v);
         } else if (std::strcmp(k, "--steps") == 0) {
             const char* v = val();
             if (v) steps = std::atoi(v);
@@ -116,6 +123,7 @@ int main(int argc, char** argv) {
     o.loops = static_cast<u32>(loops > 0 ? loops : 1);
     o.loop_begin = static_cast<u32>(loop_begin > 0 ? loop_begin : 0);
     o.loop_end = static_cast<u32>(loop_end > 0 ? loop_end : 0);
+    o.kv_compressed = kv_compressed;
 
     moksha::Engine e;
     char err[512];
@@ -130,9 +138,24 @@ int main(int argc, char** argv) {
 
     const char* prompt = "The quick brown fox jumps over the lazy dog.";
     std::vector<moksha::u32> ids(std::strlen(prompt) + 16);
-    const moksha::u32 n = e.tokenizer().encode(prompt, ids.data(), static_cast<moksha::u32>(ids.size()));
+    const moksha::u32 n0 = e.tokenizer().encode(prompt, ids.data(), static_cast<moksha::u32>(ids.size()));
+    // Long-context probe: repeat the prompt ids up to --ctx-tokens (bounded by
+    // the fitted context) so prefill throughput and KV bytes at 2K/4K/8K are
+    // measurable. This is how KV-compression (T1) and context claims are checked.
+    std::vector<moksha::u32> prompt_ids(ids.begin(), ids.begin() + n0);
+    if (ctx_tokens > 0 && static_cast<u32>(ctx_tokens) > n0) {
+        const u32 target = std::min<u32>(ctx_tokens, e.n_ctx());
+        prompt_ids.reserve(target);
+        while (prompt_ids.size() < target) {
+            for (moksha::u32 t : std::vector<moksha::u32>(ids.begin(), ids.begin() + n0)) {
+                if (prompt_ids.size() >= target) break;
+                prompt_ids.push_back(t);
+            }
+        }
+    }
+    const u32 n = static_cast<moksha::u32>(prompt_ids.size());
     const f64 t0 = moksha::now_s();
-    if (!e.prefill(ids.data(), n, err, sizeof(err))) {
+    if (!e.prefill(prompt_ids.data(), n, err, sizeof(err))) {
         std::fprintf(stderr, "prefill failed: %s\n", err);
         return 1;
     }

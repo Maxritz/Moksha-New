@@ -88,6 +88,9 @@ class PhysicalStore {
     };
 
     i64 find_slot(u32 layer, u32 expert) const;
+    // Direct-mapped (layer,expert) -> slot+1 index (0 = empty). O(1) lookup,
+    // ~2 bytes/expert; replaces the old O(n_slots) linear scan.
+    u16* slot_table_ = nullptr;   // n_layer * n_expert
     // Frequency score as of the current eviction clock: `lfu` halved once per
     // kLfuHalfLife evictions since `stamp`. Never mutates the slot.
     u32 slot_score(const Slot& s) const;
