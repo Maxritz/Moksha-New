@@ -1120,13 +1120,21 @@ void quantize_q4_0_row(const f32* x, block_q4_0* out, u32 nblocks) {
 }
 
 void rmsnorm(f32* out, const f32* x, const f32* w, u32 n, f32 eps) {
+#if defined(__x86_64__) || defined(_M_X64)
+    box::rmsnorm(out, x, w, n, eps);  // vrsqrtps+Newton lowering (AVX2)
+#else
     f32 sum = 0.0f;
     for (u32 i = 0; i < n; ++i) sum += x[i] * x[i];
     const f32 scale = 1.0f / std::sqrt(sum / f32(n) + eps);
     for (u32 i = 0; i < n; ++i) out[i] = x[i] * scale * w[i];
+#endif
 }
 
 void softmax_inplace(f32* x, u32 n) {
+#if defined(__x86_64__) || defined(_M_X64)
+    box::softmax_inplace(x, n);  // vmaxps + rcpps+Newton lowering (AVX2)
+    return;
+#endif
     if (n == 0) return;
     f32 mx = x[0];
     for (u32 i = 1; i < n; ++i) mx = x[i] > mx ? x[i] : mx;

@@ -57,6 +57,10 @@ void gemv_q4_0(const void* w, const f32* x, f32* y, u32 rows, u32 cols);
 // Batched prefill: Y[n_tokens x rows] = W[rows x cols] * X[n_tokens x cols]^T.
 void matmul_q8_0_batch(const void* w, const f32* x, f32* y, u32 rows, u32 cols,
                        u32 n_tokens);
+// Vectorized math (vrsqrtps/rcpps+Newton, vmaxps). kern::rmsnorm /
+// kern::softmax_inplace forward here when AVX2 is present.
+void rmsnorm(f32* out, const f32* x, const f32* w, u32 n, f32 eps);
+void softmax_inplace(f32* x, u32 n);
 }  // namespace box
 
 // Shared math -----------------------------------------------------------------

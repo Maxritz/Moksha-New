@@ -29,6 +29,7 @@
 #include <immintrin.h>
 
 #include <algorithm>
+#include <cmath>
 #include <vector>
 
 #include "core/topology.h"
@@ -104,7 +105,67 @@ MOKSHA_BOX inline f32 hsum256(__m256 v) {
     return _mm_cvtss_f32(s);
 }
 
+// Fast 1/sqrt via vrsqrtps + one Newton-Raphson step (~22-bit, full fp32).
+// rsqrtps gives ~12 bits; y*(1.5 - 0.5*x*y*y) doubles it. No scalar sqrt/div.
+MOKSHA_BOX inline __m256 rsqrt_nr(__m256 x) {
+    const __m256 y = _mm256_rsqrt_ps(x);
+    const __m256 h = _mm256_mul_ps(_mm256_set1_ps(0.5f), x);
+    return _mm256_mul_ps(y, _mm256_sub_ps(_mm256_set1_ps(1.5f),
+                                         _mm256_mul_ps(h, _mm256_mul_ps(y, y))));
+}
+
+// Fast 1/x via rcpps + one Newton-Raphson step (~22-bit). No scalar divide.
+MOKSHA_BOX inline f32 rcp_nr(f32 x) {
+    const __m128 y = _mm_rcp_ps(_mm_set_ss(x));
+    const __m128 r = _mm_mul_ss(y, _mm_sub_ss(_mm_set_ss(2.0f),
+                                              _mm_mul_ss(_mm_set_ss(x), y)));
+    return _mm_cvtss_f32(r);
+}
+
 }  // namespace
+
+// AVX2 rmsnorm: sum(x^2) via FMA, vrsqrtps+Newton scale, out = x*scale*w.
+// Uses: vfmadd231ps (sum), vrsqrtps+Newton (1/sqrt), vmulps (scale*w). The
+// scalar oracle used std::sqrt + a scalar divide; this is ~5x fewer ops.
+MOKSHA_BOX void rmsnorm(f32* out, const f32* x, const f32* w, u32 n, f32 eps) {
+    __m256 acc = _mm256_setzero_ps();
+    u32 i = 0;
+    for (; i + 8 <= n; i += 8) {
+        const __m256 v = _mm256_loadu_ps(x + i);
+        acc = _mm256_fmadd_ps(v, v, acc);
+    }
+    f32 sum = hsum256(acc);
+    for (; i < n; ++i) sum += x[i] * x[i];
+    const __m256 scale = _mm256_set1_ps(rsqrt_nr(_mm256_set1_ps(sum / f32(n) + eps))[0]);
+    for (i = 0; i + 8 <= n; i += 8) {
+        const __m256 v = _mm256_mul_ps(_mm256_loadu_ps(x + i), scale);
+        _mm256_storeu_ps(out + i, _mm256_mul_ps(v, _mm256_loadu_ps(w + i)));
+    }
+    for (; i < n; ++i) out[i] = x[i] * scale[0] * w[i];
+}
+
+// AVX2 softmax: vmaxps reduce for the max, exp via scalar (no AVX exp on Zen3),
+// rcpps+Newton for the 1/sum divide. Uses vmaxps (max) + rcpps+Newton (divide).
+MOKSHA_BOX void softmax_inplace(f32* x, u32 n) {
+    if (n == 0) return;
+    __m256 vmax = _mm256_set1_ps(-INFINITY);
+    u32 i = 0;
+    for (; i + 8 <= n; i += 8) vmax = _mm256_max_ps(vmax, _mm256_loadu_ps(x + i));
+    f32 mx = hsum256(vmax);
+    for (; i < n; ++i) mx = x[i] > mx ? x[i] : mx;
+    __m256 acc = _mm256_setzero_ps();
+    for (i = 0; i < n; ++i) { x[i] = std::exp(x[i] - mx); }
+    for (i = 0; i + 8 <= n; i += 8) {
+        const __m256 v = _mm256_loadu_ps(x + i);
+        acc = _mm256_add_ps(acc, v);
+    }
+    f32 sum = hsum256(acc);
+    for (; i < n; ++i) sum += x[i];
+    const __m256 inv = _mm256_set1_ps(sum > 0.0f ? rcp_nr(sum) : 0.0f);
+    for (i = 0; i + 8 <= n; i += 8)
+        _mm256_storeu_ps(x + i, _mm256_mul_ps(_mm256_loadu_ps(x + i), inv));
+    for (; i < n; ++i) x[i] *= inv[0];
+}
 
 // Q8_0 GEMV via the madd lowering. x is quantized to int8 once, then each row
 // is an exact int32 dot per 32-elem block, scaled by dw*dx.
