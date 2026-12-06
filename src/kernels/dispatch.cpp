@@ -38,7 +38,7 @@ const KernelTable& table() {
         // cvt+FMA path already has ILP and needs no per-call activation quant.
         t.gemv[static_cast<u32>(TensorType::Q4_0)] = box::gemv_q4_0;
                 t.gemv[static_cast<u32>(TensorType::Q4_1)] = avx2::gemv_q4_1;
-        t.gemv[static_cast<u32>(TensorType::Q4_K)] = avx2::gemv_q4_K;
+        t.gemv[static_cast<u32>(TensorType::Q4_K)] = box::gemv_q4_K;
         t.gemv[static_cast<u32>(TensorType::Q6_K)] = avx2::gemv_q6_K;
         t.gemv[static_cast<u32>(TensorType::Q5_K)] = avx2::gemv_q5_K;
         t.gemv[static_cast<u32>(TensorType::IQ4_NL)] = avx2::gemv_iq4_nl;

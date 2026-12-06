@@ -61,6 +61,7 @@ enum class Lowering : u8 {
     MADD_Q4_0,   // nibble-expand -> madd — Q4_0 GEMV
     FMA_Q8_0_BATCH,  // dequant weight once, FMA across token tile — prefill
     FMA_F32,     // plain float FMA
+    DEQ_Q4_K,    // vector nibble dequant (pshufb) + FMA — Q4_K GEMV
 };
 
 struct TileOp {
@@ -299,6 +300,61 @@ MOKSHA_BOX void emit_fma_q8_0_batch(const TileOp& op, u32 t0, u32 tn) {
     }
 }
 
+// Vectorized Q4_K: 8 sub-blocks of 32; lo nibbles = elements 0-15, hi = 16-31,
+// both scaled by the sub-block's 6-bit (sc, m). Nibbles widened with
+// cvtepu8_epi32 + FMA (no scalar temp buffer). Same math as the scalar oracle.
+MOKSHA_BOX void emit_deq_q4_K(const TileOp& op, u32, u32) {
+    const block_q4_K* W = static_cast<const block_q4_K*>(op.w);
+    const u32 nb = op.cols / QK_K;
+    const __m128i m0f = _mm_set1_epi8(0x0F);
+    for (u32 r = 0; r < op.rows; ++r) {
+        const block_q4_K* row = W + static_cast<u64>(r) * nb;
+        __m256 acc = _mm256_setzero_ps();
+        for (u32 b = 0; b < nb; ++b) {
+            const f32 d = half_to_float(row[b].d);
+            const f32 dmin = half_to_float(row[b].dmin);
+            const u8* q0 = row[b].qs;
+            const f32* xb = op.x + static_cast<u64>(b) * QK_K;
+            for (u32 chunk = 0; chunk < 4; ++chunk) {
+                u8 scl = 0, ml = 0, sch = 0, mh = 0;
+                q4k_scale_min(static_cast<int>(chunk * 2), row[b].scales, &scl, &ml);      // lo
+                q4k_scale_min(static_cast<int>(chunk * 2 + 1), row[b].scales, &sch, &mh);  // hi
+                const __m256 d1 = _mm256_set1_ps(d * f32(scl));
+                const __m256 m1 = _mm256_set1_ps(dmin * f32(ml));
+                const __m256 d2 = _mm256_set1_ps(d * f32(sch));
+                const __m256 m2 = _mm256_set1_ps(dmin * f32(mh));
+                const __m256i raw = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(q0 + chunk * 32));
+                const __m256i lo = _mm256_and_si256(raw, _mm256_set1_epi8(0x0F));
+                const __m256i hi = _mm256_and_si256(_mm256_srli_epi16(raw, 4), _mm256_set1_epi8(0x0F));
+                const __m128i lo0 = _mm256_castsi256_si128(lo);
+                const __m128i lo1 = _mm256_extracti128_si256(lo, 1);
+                const __m128i hi0 = _mm256_castsi256_si128(hi);
+                const __m128i hi1 = _mm256_extracti128_si256(hi, 1);
+                const f32* xs = xb + chunk * 64;
+                // lo nibbles -> elements 0..31
+                __m256 vlo = _mm256_sub_ps(_mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(_mm_cvtsi64_si128(_mm_cvtsi128_si64(lo0)))), d1), m1);
+                acc = _mm256_fmadd_ps(vlo, _mm256_loadu_ps(xs + 0), acc);
+                vlo = _mm256_sub_ps(_mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(_mm_cvtsi64_si128(_mm_cvtsi128_si64(_mm_srli_si128(lo0, 8))))), d1), m1);
+                acc = _mm256_fmadd_ps(vlo, _mm256_loadu_ps(xs + 8), acc);
+                vlo = _mm256_sub_ps(_mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(_mm_cvtsi64_si128(_mm_cvtsi128_si64(lo1)))), d1), m1);
+                acc = _mm256_fmadd_ps(vlo, _mm256_loadu_ps(xs + 16), acc);
+                vlo = _mm256_sub_ps(_mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(_mm_cvtsi64_si128(_mm_cvtsi128_si64(_mm_srli_si128(lo1, 8))))), d1), m1);
+                acc = _mm256_fmadd_ps(vlo, _mm256_loadu_ps(xs + 24), acc);
+                // hi nibbles -> elements 32..63
+                __m256 vhi = _mm256_sub_ps(_mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(_mm_cvtsi64_si128(_mm_cvtsi128_si64(hi0)))), d2), m2);
+                acc = _mm256_fmadd_ps(vhi, _mm256_loadu_ps(xs + 32), acc);
+                vhi = _mm256_sub_ps(_mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(_mm_cvtsi64_si128(_mm_cvtsi128_si64(_mm_srli_si128(hi0, 8))))), d2), m2);
+                acc = _mm256_fmadd_ps(vhi, _mm256_loadu_ps(xs + 40), acc);
+                vhi = _mm256_sub_ps(_mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(_mm_cvtsi64_si128(_mm_cvtsi128_si64(hi1)))), d2), m2);
+                acc = _mm256_fmadd_ps(vhi, _mm256_loadu_ps(xs + 48), acc);
+                vhi = _mm256_sub_ps(_mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(_mm_cvtsi64_si128(_mm_cvtsi128_si64(_mm_srli_si128(hi1, 8))))), d2), m2);
+                acc = _mm256_fmadd_ps(vhi, _mm256_loadu_ps(xs + 56), acc);
+            }
+        }
+        op.y[r] = hsum256(acc);
+    }
+}
+
 struct Rule { TensorType wt; Lowering low; EmitFn fn; };
 const Rule* find_rule(TensorType wt, Lowering low) {
     static const Rule rules[] = {
@@ -306,6 +362,7 @@ const Rule* find_rule(TensorType wt, Lowering low) {
         {TensorType::Q8_0, Lowering::MADD_Q8_0,      emit_madd_q8_0},
         {TensorType::Q4_0, Lowering::MADD_Q4_0,      emit_madd_q4_0},
         {TensorType::Q8_0, Lowering::FMA_Q8_0_BATCH, emit_fma_q8_0_batch},
+        {TensorType::Q4_K, Lowering::DEQ_Q4_K,       emit_deq_q4_K},
     };
     for (const Rule& r : rules) if (r.wt == wt && r.low == low) return &r;
     return nullptr;
@@ -362,6 +419,14 @@ MOKSHA_BOX void gemv_q4_0(const void* w, const f32* x, f32* y, u32 rows, u32 col
     op.wt = TensorType::Q4_0; op.low = Lowering::MADD_Q4_0;
     const CostModel& c = cost(); op.tile = 1; op.pf = c.pf;
     if (!c.madd) { matvec_scalar(TensorType::Q4_0, w, x, y, rows, cols); return; }
+    schedule(op);
+}
+
+MOKSHA_BOX void gemv_q4_K(const void* w, const f32* x, f32* y, u32 rows, u32 cols) {
+    TileOp op; op.w = w; op.x = x; op.y = y; op.rows = rows; op.cols = cols; op.nt = 1;
+    op.wt = TensorType::Q4_K; op.low = Lowering::DEQ_Q4_K;
+    const CostModel& c = cost(); op.tile = 1; op.pf = c.pf;
+    if (cols / QK_K == 0) { matvec_scalar(TensorType::Q4_K, w, x, y, rows, cols); return; }
     schedule(op);
 }
 
