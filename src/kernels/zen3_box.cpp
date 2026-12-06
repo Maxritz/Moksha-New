@@ -481,17 +481,17 @@ MOKSHA_BOX void emit_deq_q4_K_batch(const TileOp& op, u32 t0, u32 tn) {
                     const u32 ti = t0 + k;
                     const f32* xrow = op.x + static_cast<u64>(ti) * op.cols +
                                       static_cast<u64>(b) * QK_K + chunk * 64;
-                    __m256 acc = _mm256_setzero_ps();
-                    acc = _mm256_fmadd_ps(w0, _mm256_loadu_ps(xrow + 0), acc);
-                    acc = _mm256_fmadd_ps(w1, _mm256_loadu_ps(xrow + 8), acc);
-                    acc = _mm256_fmadd_ps(w2, _mm256_loadu_ps(xrow + 16), acc);
-                    acc = _mm256_fmadd_ps(w3, _mm256_loadu_ps(xrow + 24), acc);
-                    acc = _mm256_fmadd_ps(w4, _mm256_loadu_ps(xrow + 32), acc);
-                    acc = _mm256_fmadd_ps(w5, _mm256_loadu_ps(xrow + 40), acc);
-                    acc = _mm256_fmadd_ps(w6, _mm256_loadu_ps(xrow + 48), acc);
-                    acc = _mm256_fmadd_ps(w7, _mm256_loadu_ps(xrow + 56), acc);
-                    const u32 orow = op.row0 + r;
-                    accv[k] = _mm256_add_ps(accv[k], acc);
+                    // FMA straight into the accumulator (no temp + add).
+                    __m256 av = accv[k];
+                    av = _mm256_fmadd_ps(w0, _mm256_loadu_ps(xrow + 0), av);
+                    av = _mm256_fmadd_ps(w1, _mm256_loadu_ps(xrow + 8), av);
+                    av = _mm256_fmadd_ps(w2, _mm256_loadu_ps(xrow + 16), av);
+                    av = _mm256_fmadd_ps(w3, _mm256_loadu_ps(xrow + 24), av);
+                    av = _mm256_fmadd_ps(w4, _mm256_loadu_ps(xrow + 32), av);
+                    av = _mm256_fmadd_ps(w5, _mm256_loadu_ps(xrow + 40), av);
+                    av = _mm256_fmadd_ps(w6, _mm256_loadu_ps(xrow + 48), av);
+                    av = _mm256_fmadd_ps(w7, _mm256_loadu_ps(xrow + 56), av);
+                    accv[k] = av;
                 }
             }
         }
