@@ -55,6 +55,10 @@ namespace box {
 void gemv_q8_0(const void* w, const f32* x, f32* y, u32 rows, u32 cols);
 void gemv_q4_0(const void* w, const f32* x, f32* y, u32 rows, u32 cols);
 void gemv_q4_K(const void* w, const f32* x, f32* y, u32 rows, u32 cols);
+void matmul_q4_K_batch(const void* w, const f32* x, f32* y, u32 rows, u32 cols,
+                       u32 n_tokens);
+void matmul_q4_K_batch_rows(const void* w, const f32* x, f32* y, u32 row0, u32 rown,
+                            u32 cols, u32 n_tokens, u32 ystride);
 // Batched prefill: Y[n_tokens x rows] = W[rows x cols] * X[n_tokens x cols]^T.
 void matmul_q8_0_batch(const void* w, const f32* x, f32* y, u32 rows, u32 cols,
                        u32 n_tokens);

@@ -62,6 +62,7 @@ enum class Lowering : u8 {
     FMA_Q8_0_BATCH,  // dequant weight once, FMA across token tile — prefill
     FMA_F32,     // plain float FMA
     DEQ_Q4_K,    // vector nibble dequant (pshufb) + FMA — Q4_K GEMV
+    DEQ_Q4_K_BATCH,  // Q4_K dequant once per block, FMA across token tile
 };
 
 struct TileOp {
@@ -309,7 +310,12 @@ MOKSHA_BOX void emit_deq_q4_K(const TileOp& op, u32, u32) {
     const __m128i m0f = _mm_set1_epi8(0x0F);
     for (u32 r = 0; r < op.rows; ++r) {
         const block_q4_K* row = W + static_cast<u64>(r) * nb;
-        __m256 acc = _mm256_setzero_ps();
+        // Four independent accumulators: a single chain serialises on FMA
+        // latency 4 and caps throughput at ~1/4 of peak (same fix as q8_0).
+        __m256 a0 = _mm256_setzero_ps();
+        __m256 a1 = _mm256_setzero_ps();
+        __m256 a2 = _mm256_setzero_ps();
+        __m256 a3 = _mm256_setzero_ps();
         for (u32 b = 0; b < nb; ++b) {
             const f32 d = half_to_float(row[b].d);
             const f32 dmin = half_to_float(row[b].dmin);
@@ -333,25 +339,93 @@ MOKSHA_BOX void emit_deq_q4_K(const TileOp& op, u32, u32) {
                 const f32* xs = xb + chunk * 64;
                 // lo nibbles -> elements 0..31
                 __m256 vlo = _mm256_sub_ps(_mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(_mm_cvtsi64_si128(_mm_cvtsi128_si64(lo0)))), d1), m1);
-                acc = _mm256_fmadd_ps(vlo, _mm256_loadu_ps(xs + 0), acc);
+                a0 = _mm256_fmadd_ps(vlo, _mm256_loadu_ps(xs + 0), a0);
                 vlo = _mm256_sub_ps(_mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(_mm_cvtsi64_si128(_mm_cvtsi128_si64(_mm_srli_si128(lo0, 8))))), d1), m1);
-                acc = _mm256_fmadd_ps(vlo, _mm256_loadu_ps(xs + 8), acc);
+                a1 = _mm256_fmadd_ps(vlo, _mm256_loadu_ps(xs + 8), a1);
                 vlo = _mm256_sub_ps(_mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(_mm_cvtsi64_si128(_mm_cvtsi128_si64(lo1)))), d1), m1);
-                acc = _mm256_fmadd_ps(vlo, _mm256_loadu_ps(xs + 16), acc);
+                a0 = _mm256_fmadd_ps(vlo, _mm256_loadu_ps(xs + 16), a0);
                 vlo = _mm256_sub_ps(_mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(_mm_cvtsi64_si128(_mm_cvtsi128_si64(_mm_srli_si128(lo1, 8))))), d1), m1);
-                acc = _mm256_fmadd_ps(vlo, _mm256_loadu_ps(xs + 24), acc);
+                a1 = _mm256_fmadd_ps(vlo, _mm256_loadu_ps(xs + 24), a1);
                 // hi nibbles -> elements 32..63
                 __m256 vhi = _mm256_sub_ps(_mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(_mm_cvtsi64_si128(_mm_cvtsi128_si64(hi0)))), d2), m2);
-                acc = _mm256_fmadd_ps(vhi, _mm256_loadu_ps(xs + 32), acc);
+                a2 = _mm256_fmadd_ps(vhi, _mm256_loadu_ps(xs + 32), a2);
                 vhi = _mm256_sub_ps(_mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(_mm_cvtsi64_si128(_mm_cvtsi128_si64(_mm_srli_si128(hi0, 8))))), d2), m2);
-                acc = _mm256_fmadd_ps(vhi, _mm256_loadu_ps(xs + 40), acc);
+                a3 = _mm256_fmadd_ps(vhi, _mm256_loadu_ps(xs + 40), a3);
                 vhi = _mm256_sub_ps(_mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(_mm_cvtsi64_si128(_mm_cvtsi128_si64(hi1)))), d2), m2);
-                acc = _mm256_fmadd_ps(vhi, _mm256_loadu_ps(xs + 48), acc);
+                a2 = _mm256_fmadd_ps(vhi, _mm256_loadu_ps(xs + 48), a2);
                 vhi = _mm256_sub_ps(_mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(_mm_cvtsi64_si128(_mm_cvtsi128_si64(_mm_srli_si128(hi1, 8))))), d2), m2);
-                acc = _mm256_fmadd_ps(vhi, _mm256_loadu_ps(xs + 56), acc);
+                a3 = _mm256_fmadd_ps(vhi, _mm256_loadu_ps(xs + 56), a3);
             }
         }
+        __m256 acc = _mm256_add_ps(_mm256_add_ps(a0, a1), _mm256_add_ps(a2, a3));
         op.y[r] = hsum256(acc);
+    }
+}
+
+// Q4_K batched GEMM: dequantize each 256-elem block ONCE into 8 float vectors,
+// then FMA across the nt-row token tile. Output token-major [t*rows + r] so the
+// threaded scheduler can split rows. Same math as emit_deq_q4_K.
+MOKSHA_BOX void emit_deq_q4_K_batch(const TileOp& op, u32 t0, u32 tn) {
+    const block_q4_K* W = static_cast<const block_q4_K*>(op.w);
+    const u32 nb = op.cols / QK_K;
+    const u32 ys = op.ystride ? op.ystride : op.rows;
+    alignas(32) f32 dq[8][8];
+    __m256 accv[4];
+    for (u32 r = 0; r < op.rows; ++r) {
+        const block_q4_K* row = W + static_cast<u64>(r) * nb;
+        for (u32 k = 0; k < 4; ++k) accv[k] = _mm256_setzero_ps();
+        for (u32 b = 0; b < nb; ++b) {
+            const f32 d = half_to_float(row[b].d);
+            const f32 dmin = half_to_float(row[b].dmin);
+            const u8* q0 = row[b].qs;
+            const bool first = (b == 0);
+            for (u32 chunk = 0; chunk < 4; ++chunk) {
+                u8 scl = 0, ml = 0, sch = 0, mh = 0;
+                q4k_scale_min(static_cast<int>(chunk * 2), row[b].scales, &scl, &ml);
+                q4k_scale_min(static_cast<int>(chunk * 2 + 1), row[b].scales, &sch, &mh);
+                const __m256 d1 = _mm256_set1_ps(d * f32(scl));
+                const __m256 m1 = _mm256_set1_ps(dmin * f32(ml));
+                const __m256 d2 = _mm256_set1_ps(d * f32(sch));
+                const __m256 m2 = _mm256_set1_ps(dmin * f32(mh));
+                const __m256i raw = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(q0 + chunk * 32));
+                const __m256i lo = _mm256_and_si256(raw, _mm256_set1_epi8(0x0F));
+                const __m256i hi = _mm256_and_si256(_mm256_srli_epi16(raw, 4), _mm256_set1_epi8(0x0F));
+                const __m128i lo0 = _mm256_castsi256_si128(lo);
+                const __m128i lo1 = _mm256_extracti128_si256(lo, 1);
+                const __m128i hi0 = _mm256_castsi256_si128(hi);
+                const __m128i hi1 = _mm256_extracti128_si256(hi, 1);
+                _mm256_store_ps(dq[0], _mm256_sub_ps(_mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(_mm_cvtsi64_si128(_mm_cvtsi128_si64(lo0)))), d1), m1));
+                _mm256_store_ps(dq[1], _mm256_sub_ps(_mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(_mm_cvtsi64_si128(_mm_cvtsi128_si64(_mm_srli_si128(lo0, 8))))), d1), m1));
+                _mm256_store_ps(dq[2], _mm256_sub_ps(_mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(_mm_cvtsi64_si128(_mm_cvtsi128_si64(lo1)))), d1), m1));
+                _mm256_store_ps(dq[3], _mm256_sub_ps(_mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(_mm_cvtsi64_si128(_mm_cvtsi128_si64(_mm_srli_si128(lo1, 8))))), d1), m1));
+                _mm256_store_ps(dq[4], _mm256_sub_ps(_mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(_mm_cvtsi64_si128(_mm_cvtsi128_si64(hi0)))), d2), m2));
+                _mm256_store_ps(dq[5], _mm256_sub_ps(_mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(_mm_cvtsi64_si128(_mm_cvtsi128_si64(_mm_srli_si128(hi0, 8))))), d2), m2));
+                _mm256_store_ps(dq[6], _mm256_sub_ps(_mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(_mm_cvtsi64_si128(_mm_cvtsi128_si64(hi1)))), d2), m2));
+                _mm256_store_ps(dq[7], _mm256_sub_ps(_mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(_mm_cvtsi64_si128(_mm_cvtsi128_si64(_mm_srli_si128(hi1, 8))))), d2), m2));
+                __m256 wv[8];
+                for (int v = 0; v < 8; ++v) wv[v] = _mm256_load_ps(dq[v]);
+                for (u32 k = 0; k < tn; ++k) {
+                    const u32 ti = t0 + k;
+                    const f32* xrow = op.x + static_cast<u64>(ti) * op.cols +
+                                      static_cast<u64>(b) * QK_K + chunk * 64;
+                    __m256 acc = _mm256_setzero_ps();
+                    acc = _mm256_fmadd_ps(wv[0], _mm256_loadu_ps(xrow + 0), acc);
+                    acc = _mm256_fmadd_ps(wv[1], _mm256_loadu_ps(xrow + 8), acc);
+                    acc = _mm256_fmadd_ps(wv[2], _mm256_loadu_ps(xrow + 16), acc);
+                    acc = _mm256_fmadd_ps(wv[3], _mm256_loadu_ps(xrow + 24), acc);
+                    acc = _mm256_fmadd_ps(wv[4], _mm256_loadu_ps(xrow + 32), acc);
+                    acc = _mm256_fmadd_ps(wv[5], _mm256_loadu_ps(xrow + 40), acc);
+                    acc = _mm256_fmadd_ps(wv[6], _mm256_loadu_ps(xrow + 48), acc);
+                    acc = _mm256_fmadd_ps(wv[7], _mm256_loadu_ps(xrow + 56), acc);
+                    const u32 orow = op.row0 + r;
+                    accv[k] = _mm256_add_ps(accv[k], acc);
+                }
+            }
+        }
+        for (u32 k = 0; k < tn; ++k) {
+            const u32 orow = op.row0 + r;
+            op.y[static_cast<u64>(t0 + k) * ys + orow] = hsum256(accv[k]);
+        }
     }
 }
 
@@ -363,6 +437,7 @@ const Rule* find_rule(TensorType wt, Lowering low) {
         {TensorType::Q4_0, Lowering::MADD_Q4_0,      emit_madd_q4_0},
         {TensorType::Q8_0, Lowering::FMA_Q8_0_BATCH, emit_fma_q8_0_batch},
         {TensorType::Q4_K, Lowering::DEQ_Q4_K,       emit_deq_q4_K},
+        {TensorType::Q4_K, Lowering::DEQ_Q4_K_BATCH, emit_deq_q4_K_batch},
     };
     for (const Rule& r : rules) if (r.wt == wt && r.low == low) return &r;
     return nullptr;
@@ -433,6 +508,21 @@ MOKSHA_BOX void gemv_q4_K(const void* w, const f32* x, f32* y, u32 rows, u32 col
 MOKSHA_BOX void matmul_q8_0_batch(const void* w, const f32* x, f32* y, u32 rows, u32 cols,
                                   u32 n_tokens) {
     matmul_q8_0_batch_rows(w, x, y, 0, rows, cols, n_tokens, rows);
+}
+
+MOKSHA_BOX void matmul_q4_K_batch_rows(const void* w, const f32* x, f32* y, u32 row0, u32 rown,
+                                       u32 cols, u32 n_tokens, u32 ystride) {
+    TileOp op; op.w = w; op.x = x; op.y = y; op.rows = rown; op.cols = cols; op.nt = n_tokens;
+    op.wt = TensorType::Q4_K; op.low = Lowering::DEQ_Q4_K_BATCH;
+    op.row0 = row0; op.ystride = ystride;
+    const CostModel& c = cost(); op.tile = c.tile; op.pf = c.pf;
+    if (cols / QK_K == 0 || n_tokens == 0 || rown == 0) return;
+    schedule(op);
+}
+
+MOKSHA_BOX void matmul_q4_K_batch(const void* w, const f32* x, f32* y, u32 rows, u32 cols,
+                                  u32 n_tokens) {
+    matmul_q4_K_batch_rows(w, x, y, 0, rows, cols, n_tokens, rows);
 }
 
 // ===========================================================================
