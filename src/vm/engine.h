@@ -83,6 +83,7 @@ class Engine {
     u32 loop_begin() const { return loop_begin_; }
     u32 loop_end() const { return loop_end_; }
     u32 kv_slots() const { return kv_slots_; }
+    bool want_logits() const { return want_logits_; }
     u32 position() const { return pos_; }
     void reset();
 
@@ -210,6 +211,7 @@ class Engine {
     f32* g_tmp_ = nullptr;       // [n_embd] gemma4 router scratch
     u32* sidecar_hot_ = nullptr; // [n_layer * sidecar_n_] hot expert ids
     u32 sidecar_n_ = 0;
+    bool want_logits_ = true;    // false while prefilling non-final tokens
     u32 n_rot_swa_ = 0;
     f32 rope_theta_swa_ = 0.0f;
     LogicalCache logical_;

@@ -1388,10 +1388,13 @@ bool Engine::moe(u32 layer, const f32* xin) {
     }
     // Kraken sidecar: the file's per-layer popularity order is a ready-made
     // residency/prefetch hint (advisory only, never changes the result).
+    // Prefetch the NEXT layer so its expert reads overlap this layer's compute.
     if (sidecar_n_) {
         const u32* hot = sidecar_hot_ + static_cast<u64>(layer) * sidecar_n_;
         store_.hint(layer, hot, sidecar_n_);
-        store_.prefetch(layer, hot, sidecar_n_, &pool_);
+        if (layer + 1 < cfg_.n_layer)
+            store_.prefetch(layer + 1, sidecar_hot_ + static_cast<u64>(layer + 1) * sidecar_n_,
+                            sidecar_n_, &pool_);
     }
 
     std::memset(moe_out_, 0, static_cast<u64>(cfg_.n_embd) * sizeof(f32));
@@ -1546,7 +1549,7 @@ bool Engine::forward_mla(u32 token, u32 pos) {
         if (!run_layer(l, loop_begin_ + span * loops_ + (l - loop_end_))) return false;
 
     kern::rmsnorm(xb_, x_, out_norm_, cfg_.n_embd, cfg_.rms_eps);
-    gemv(out_w_.t, out_w_.p, xb_, logits_, cfg_.n_vocab, cfg_.n_embd);
+    if (want_logits_) gemv(out_w_.t, out_w_.p, xb_, logits_, cfg_.n_vocab, cfg_.n_embd);
     ++stats_.tokens;
     ++pos_;
     return true;
@@ -1839,7 +1842,7 @@ bool Engine::forward_qwen35(u32 token, u32 pos) {
 
     kern::rmsnorm(xb_, x_, out_norm_, cfg_.n_embd, cfg_.rms_eps);
     if (has_hadamard_ && out_tied_) fwht_transform(xb_, cfg_.n_embd);  // tied output head: rotate
-    gemv(out_w_.t, out_w_.p, xb_, logits_, cfg_.n_vocab, cfg_.n_embd);
+    if (want_logits_) gemv(out_w_.t, out_w_.p, xb_, logits_, cfg_.n_vocab, cfg_.n_embd);
     ++stats_.tokens;
     ++pos_;
     return true;
@@ -1938,7 +1941,7 @@ bool Engine::forward_nemotron_h(u32 token, u32 pos) {
         }
     }
     kern::rmsnorm(xb_, x_, out_norm_, cfg_.n_embd, cfg_.rms_eps);
-    gemv(out_w_.t, out_w_.p, xb_, logits_, cfg_.n_vocab, cfg_.n_embd);
+    if (want_logits_) gemv(out_w_.t, out_w_.p, xb_, logits_, cfg_.n_vocab, cfg_.n_embd);
     ++stats_.tokens;
     ++pos_;
     return true;
@@ -2101,8 +2104,8 @@ bool Engine::forward_gemma4(u32 token, u32 pos) {
     }
 
     kern::rmsnorm(xb_, x_, out_norm_, n_embd, cfg_.rms_eps);
-    gemv(out_w_.t, out_w_.p, xb_, logits_, cfg_.n_vocab, n_embd);
-    if (cfg_.final_logit_softcapping > 0.0f) {
+    if (want_logits_) gemv(out_w_.t, out_w_.p, xb_, logits_, cfg_.n_vocab, n_embd);
+    if (cfg_.final_logit_softcapping > 0.0f && want_logits_) {
         const f32 cap = cfg_.final_logit_softcapping;
         for (u32 i = 0; i < cfg_.n_vocab; ++i)
             logits_[i] = cap * std::tanh(logits_[i] / cap);
@@ -2275,7 +2278,7 @@ bool Engine::forward(u32 token, u32 pos) {
     }
 
     kern::rmsnorm(xb_, x_, out_norm_, cfg_.n_embd, cfg_.rms_eps);
-    gemv(out_w_.t, out_w_.p, xb_, logits_, cfg_.n_vocab, cfg_.n_embd);
+    if (want_logits_) gemv(out_w_.t, out_w_.p, xb_, logits_, cfg_.n_vocab, cfg_.n_embd);
     ++stats_.tokens;
     ++pos_;
     return true;
@@ -2312,11 +2315,13 @@ bool Engine::prefill(const u32* ids, u32 n, char* err, u64 err_len) {
     }
     const f64 t0 = now_s();
     for (u32 i = 0; i < n; ++i) {
+        want_logits_ = (i + 1 == n);  // only the last prefill token needs logits
         if (!forward(ids[i], pos_)) {
             if (err && err_len) std::snprintf(err, err_len, "engine: eval failed");
             return false;
         }
     }
+    want_logits_ = true;  // generation reads logits again
     stats_.prefill_s += now_s() - t0;
     telemetry().event("prefill", "tokens", static_cast<f64>(n));
     return true;
