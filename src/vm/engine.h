@@ -177,6 +177,9 @@ class Engine {
     bool resolve_tensors(char* err, u64 err_len);
     bool resolve_gemma4_tensors(char* err, u64 err_len);
     bool forward(u32 token, u32 pos);
+    // Batched prefill for the standard dense decoder (llama/mistral). Returns
+    // false if the arch has no batch path (caller falls back to per-token).
+    bool forward_batch(const u32* ids, u32 nt, u32 pos0);
     bool forward_gemma4(u32 token, u32 pos);
     bool gemma4_moe(u32 layer, const f32* attn_out, f32* out);
     bool forward_mla(u32 token, u32 pos);
@@ -193,6 +196,9 @@ class Engine {
     void fwht_inverse(f32* x, u32 n);    // inverse (FWHT then signs)
     u32 hadamard_sign_offset(u32 width) const;
     void gemv(TensorType t, const void* w, const f32* x, f32* y, u32 rows, u32 cols);
+    // Batched GEMM: Y[nt x rows] = W[rows x cols] * X[nt x cols]^T. Uses the
+    // token-tiled box kernel for Q8_0; falls back to per-token gemv otherwise.
+    void gemm(TensorType t, const void* w, const f32* x, f32* y, u32 rows, u32 cols, u32 nt);
     // Fused multi-expert GEMV: k experts share the input (gate_up) or have their
     // own (down). One parallel job over all experts, expert-interleaved tasks.
     void gemv_gate_up(TensorType tg, TensorType tu, const u8* const* wg, const u8* const* wu,
@@ -200,6 +206,8 @@ class Engine {
     void gemv_down(TensorType td, const u8* const* wd, const f32* const* x, f32* const* y, u32 k,
                    u32 rows, u32 cols);
     void attention(u32 kv_slot, u32 pos, const f32* sinks);
+    void attention_batch(u32 kv_slot, u32 pos0, u32 nt, const f32* sinks);
+    bool forward_batch_dense_ffn(const Layer& L, u32 nt);
     void attention_gemma4(u32 kv_slot, u32 pos, u32 hd, u32 nkv, u32 swa);
     void rope_gemma4(f32* v, u32 n_head, u32 hd, u32 pos, u32 l);
     bool moe(u32 layer, const f32* x);
@@ -275,6 +283,20 @@ class Engine {
     f32* down2_ = nullptr;  // [kMaxRoute * n_embd]
     f32* moe_out_ = nullptr;
     f32* proj_ = nullptr;
+    // Batched-prefill panels [prefill_batch_max * dim]; used only by
+    // forward_batch() (dense standard decoders). NULL for archs without a batch path.
+    f32* bx_ = nullptr;      // [nt * n_embd] token embeddings
+    f32* bxb_ = nullptr;     // [nt * n_embd] normed
+    f32* bq_ = nullptr;      // [nt * q_dim]
+    f32* bk_ = nullptr;      // [nt * kv_dim]
+    f32* bv_ = nullptr;      // [nt * kv_dim]
+    f32* battn_ = nullptr;   // [nt * q_dim]
+    f32* bproj_ = nullptr;   // [nt * n_embd]
+    f32* bgu_ = nullptr;     // [nt * n_max_ff]
+    f32* buu_ = nullptr;     // [nt * n_max_ff]
+    f32* bact_ = nullptr;    // [nt * n_max_ff]
+    f32* bdown_ = nullptr;   // [nt * n_embd]
+    u32 prefill_batch_max_ = 64;
     f32* router_ = nullptr;
     f32* kbuf_ = nullptr;   // per-worker attention K dequant scratch
     f32* vbuf_ = nullptr;   // per-worker attention V dequant scratch
