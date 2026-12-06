@@ -1,12 +1,13 @@
 // MOKSHA — persistent asymmetric worker pool.
 //
-// Workers spin briefly on a sequence counter, then block in a futex wait. The
-// caller participates in every parallel_for, so a 2-thread machine still gets
-// two workers without a dedicated scheduler thread.
+// Workers block on a condition variable; the caller participates in every
+// parallel_for, so a 2-thread machine still gets two workers without a
+// dedicated scheduler thread.
 #ifndef MOKSHA_CORE_THREADPOOL_H
 #define MOKSHA_CORE_THREADPOOL_H
 
-#include <atomic>
+#include <condition_variable>
+#include <mutex>
 #include <thread>
 
 #include "core/types.h"
@@ -36,10 +37,15 @@ class ThreadPool {
     std::thread threads_[kMaxThreads];
     u32 n_ = 1;
     u32 n_workers_ = 0;
-    std::atomic<u32> seq_{0};
-    std::atomic<u32> next_{0};
-    std::atomic<u32> remaining_{0};
-    std::atomic<bool> stop_{false};
+
+    std::mutex m_;
+    std::condition_variable cv_;       // workers: a new generation is ready
+    std::condition_variable done_cv_;  // caller: remaining_ reached 0
+    u32 gen_ = 0;
+    u32 next_ = 0;
+    u32 remaining_ = 0;
+    bool stop_ = false;
+
     TaskFn fn_ = nullptr;
     void* ctx_ = nullptr;
     u32 count_ = 0;

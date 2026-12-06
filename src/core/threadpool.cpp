@@ -1,7 +1,5 @@
-// MOKSHA — worker pool implementation (C++20 atomic wait = futex/event based).
+// MOKSHA — worker pool implementation (mutex + condition variable).
 #include "core/threadpool.h"
-
-#include "pal/pal.h"
 
 namespace moksha {
 namespace {
@@ -19,8 +17,13 @@ bool ThreadPool::init(u32 total_threads) {
     if (total_threads > kMaxThreads) total_threads = kMaxThreads;
     n_ = total_threads;
     n_workers_ = total_threads - 1;
-    stop_.store(false);
-    seq_.store(0);
+    {
+        std::lock_guard<std::mutex> lk(m_);
+        stop_ = false;
+        gen_ = 0;
+        next_ = 0;
+        remaining_ = 0;
+    }
     for (u32 i = 0; i < n_workers_; ++i) {
         threads_[i] = std::thread([this, i] { loop(i + 1); });
     }
@@ -32,42 +35,45 @@ void ThreadPool::shutdown() {
         n_ = 1;
         return;
     }
-    stop_.store(true);
-    seq_.fetch_add(1);
-    seq_.notify_all();
+    {
+        std::lock_guard<std::mutex> lk(m_);
+        stop_ = true;
+    }
+    cv_.notify_all();
     for (u32 i = 0; i < n_workers_; ++i) {
         if (threads_[i].joinable()) threads_[i].join();
     }
     n_workers_ = 0;
     n_ = 1;
-    stop_.store(false);
+    {
+        std::lock_guard<std::mutex> lk(m_);
+        stop_ = false;
+    }
 }
 
 void ThreadPool::loop(u32 id) {
-    u32 seen = seq_.load(std::memory_order_acquire);
-    while (!stop_.load(std::memory_order_relaxed)) {
-        if (seq_.load(std::memory_order_acquire) == seen) {
-            for (u32 spin = 0; spin < 2000; ++spin) {
-                if (seq_.load(std::memory_order_relaxed) != seen) break;
-                pal::cpu_relax();
-            }
-            while (seq_.load(std::memory_order_acquire) == seen &&
-                   !stop_.load(std::memory_order_relaxed)) {
-                seq_.wait(seen, std::memory_order_acquire);
-            }
-            continue;
+    u32 seen = 0;
+    for (;;) {
+        TaskFn fn = nullptr;
+        void* ctx = nullptr;
+        u32 i = 0;
+        {
+            std::unique_lock<std::mutex> lk(m_);
+            cv_.wait(lk, [&] { return stop_ || gen_ != seen; });
+            if (stop_) return;
+            seen = gen_;
+            if (next_ >= count_) continue;
+            fn = fn_;
+            ctx = ctx_;
+            i = next_++;
         }
-        seen = seq_.load(std::memory_order_acquire);
-        for (;;) {
-            const u32 i = next_.fetch_add(1, std::memory_order_relaxed);
-            if (i >= count_) break;
-            {
-                TaskScope scope;
-                fn_(ctx_, i, id);
-            }
-            if (remaining_.fetch_sub(1, std::memory_order_acq_rel) == 1) {
-                remaining_.notify_all();
-            }
+        {
+            TaskScope scope;
+            fn(ctx, i, id);
+        }
+        {
+            std::lock_guard<std::mutex> lk(m_);
+            if (--remaining_ == 0) done_cv_.notify_all();
         }
     }
 }
@@ -80,34 +86,38 @@ void ThreadPool::run(TaskFn fn, void* ctx, u32 count) {
         for (u32 i = 0; i < count; ++i) fn(ctx, i, 0);
         return;
     }
-    fn_ = fn;
-    ctx_ = ctx;
-    count_ = count;
-    next_.store(0, std::memory_order_relaxed);
-    remaining_.store(count, std::memory_order_relaxed);
-    seq_.fetch_add(1, std::memory_order_release);
-    seq_.notify_all();
+
+    {
+        std::lock_guard<std::mutex> lk(m_);
+        fn_ = fn;
+        ctx_ = ctx;
+        count_ = count;
+        next_ = 0;
+        remaining_ = count;
+        ++gen_;
+    }
+    cv_.notify_all();
 
     {
         TaskScope scope;
         for (;;) {
-            const u32 i = next_.fetch_add(1, std::memory_order_relaxed);
-            if (i >= count_) break;
+            u32 i;
+            {
+                std::lock_guard<std::mutex> lk(m_);
+                if (next_ >= count_) break;
+                i = next_++;
+            }
             fn(ctx, i, 0);
-            if (remaining_.fetch_sub(1, std::memory_order_acq_rel) == 1) {
-                remaining_.notify_all();
+            std::lock_guard<std::mutex> lk(m_);
+            if (--remaining_ == 0) {
+                done_cv_.notify_all();
+                break;
             }
         }
     }
-    for (u32 spin = 0; spin < 4000; ++spin) {
-        if (remaining_.load(std::memory_order_acquire) == 0) return;
-        pal::cpu_relax();
-    }
-    u32 v = remaining_.load(std::memory_order_acquire);
-    while (v != 0) {
-        remaining_.wait(v, std::memory_order_acquire);
-        v = remaining_.load(std::memory_order_acquire);
-    }
+
+    std::unique_lock<std::mutex> lk(m_);
+    done_cv_.wait(lk, [&] { return remaining_ == 0; });
 }
 
 }  // namespace moksha
