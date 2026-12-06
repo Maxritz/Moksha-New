@@ -28,6 +28,7 @@
 
 #include <immintrin.h>
 
+#include <algorithm>
 #include <vector>
 
 #include "core/topology.h"
@@ -74,6 +75,11 @@ XPanel& panel() {
 
 MOKSHA_BOX inline __m256i load32_i8(const i8* p) {
     return _mm256_loadu_si256(reinterpret_cast<const __m256i*>(p));
+}
+
+MOKSHA_BOX inline __m256 load8_i8_as_f32(const i8* p) {
+    __m128i bytes = _mm_loadl_epi64(reinterpret_cast<const __m128i*>(p));
+    return _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(bytes));
 }
 
 // madd core: acc += (dw*dx) * intdot(wsigned, xq)  for one 32-elem block.
@@ -171,6 +177,75 @@ MOKSHA_BOX void gemv_q4_0(const void* w, const f32* x, f32* y, u32 rows, u32 col
             acc = madd_block(acc, vq, vx, scale);
         }
         y[r] = hsum256(acc);
+    }
+}
+
+// Batched prefill GEMM (the 9->400 lever). Computes Y[n_tokens x rows] =
+// W[rows x cols] * X[n_tokens x cols]^T. Each weight block is DEQUANTIZED ONCE
+// (4 float vectors) and FMA'd against all n_tokens — weight reuse is the win.
+// The math is identical to the per-token avx2 gemv_q8_0 (float x, float weight),
+// so batch == per-token exactly; only the accumulation order differs.
+MOKSHA_BOX void matmul_q8_0_batch(const void* w, const f32* x, f32* y, u32 rows, u32 cols,
+                                  u32 n_tokens) {
+    const block_q8_0* W = static_cast<const block_q8_0*>(w);
+    const u32 nb = cols / QK;
+    if (nb == 0 || n_tokens == 0) {
+        for (u32 t = 0; t < n_tokens; ++t)
+            matvec_scalar(TensorType::Q8_0, w, x + static_cast<u64>(t) * cols,
+                          y + static_cast<u64>(t) * rows, rows, cols);
+        return;
+    }
+    // Token-tiled: process 4 tokens at a time so 4 float accumulators stay in
+    // registers and each dequantized weight vector is reused 4x. This is where
+    // the weight-reuse win actually lands (a naive all-tokens panel thrashes).
+    for (u32 t0 = 0; t0 < n_tokens; t0 += 4) {
+        const u32 tn = std::min<u32>(4, n_tokens - t0);
+        for (u32 r = 0; r < rows; ++r) {
+            const block_q8_0* row = W + static_cast<u64>(r) * nb;
+            __m256 a0 = _mm256_setzero_ps(), a1 = _mm256_setzero_ps();
+            __m256 a2 = _mm256_setzero_ps(), a3 = _mm256_setzero_ps();
+            for (u32 b = 0; b < nb; ++b) {
+                const f32 d = half_to_float(row[b].d);
+                const __m256 dv = _mm256_set1_ps(d);
+                const __m256 w0 = _mm256_mul_ps(load8_i8_as_f32(row[b].qs + 0), dv);
+                const __m256 w1 = _mm256_mul_ps(load8_i8_as_f32(row[b].qs + 8), dv);
+                const __m256 w2 = _mm256_mul_ps(load8_i8_as_f32(row[b].qs + 16), dv);
+                const __m256 w3 = _mm256_mul_ps(load8_i8_as_f32(row[b].qs + 24), dv);
+                _mm_prefetch(reinterpret_cast<const char*>(row + b + 4), _MM_HINT_T0);
+                const f32* xb = x + static_cast<u64>(b) * QK;
+                // token t0+0
+                const f32* xt = xb + static_cast<u64>(t0 + 0) * cols;
+                a0 = _mm256_fmadd_ps(w0, _mm256_loadu_ps(xt + 0), a0);
+                a0 = _mm256_fmadd_ps(w1, _mm256_loadu_ps(xt + 8), a0);
+                a0 = _mm256_fmadd_ps(w2, _mm256_loadu_ps(xt + 16), a0);
+                a0 = _mm256_fmadd_ps(w3, _mm256_loadu_ps(xt + 24), a0);
+                if (tn > 1) {
+                    xt = xb + static_cast<u64>(t0 + 1) * cols;
+                    a1 = _mm256_fmadd_ps(w0, _mm256_loadu_ps(xt + 0), a1);
+                    a1 = _mm256_fmadd_ps(w1, _mm256_loadu_ps(xt + 8), a1);
+                    a1 = _mm256_fmadd_ps(w2, _mm256_loadu_ps(xt + 16), a1);
+                    a1 = _mm256_fmadd_ps(w3, _mm256_loadu_ps(xt + 24), a1);
+                }
+                if (tn > 2) {
+                    xt = xb + static_cast<u64>(t0 + 2) * cols;
+                    a2 = _mm256_fmadd_ps(w0, _mm256_loadu_ps(xt + 0), a2);
+                    a2 = _mm256_fmadd_ps(w1, _mm256_loadu_ps(xt + 8), a2);
+                    a2 = _mm256_fmadd_ps(w2, _mm256_loadu_ps(xt + 16), a2);
+                    a2 = _mm256_fmadd_ps(w3, _mm256_loadu_ps(xt + 24), a2);
+                }
+                if (tn > 3) {
+                    xt = xb + static_cast<u64>(t0 + 3) * cols;
+                    a3 = _mm256_fmadd_ps(w0, _mm256_loadu_ps(xt + 0), a3);
+                    a3 = _mm256_fmadd_ps(w1, _mm256_loadu_ps(xt + 8), a3);
+                    a3 = _mm256_fmadd_ps(w2, _mm256_loadu_ps(xt + 16), a3);
+                    a3 = _mm256_fmadd_ps(w3, _mm256_loadu_ps(xt + 24), a3);
+                }
+            }
+            y[static_cast<u64>(t0 + 0) * rows + r] = hsum256(a0);
+            if (tn > 1) y[static_cast<u64>(t0 + 1) * rows + r] = hsum256(a1);
+            if (tn > 2) y[static_cast<u64>(t0 + 2) * rows + r] = hsum256(a2);
+            if (tn > 3) y[static_cast<u64>(t0 + 3) * rows + r] = hsum256(a3);
+        }
     }
 }
 
