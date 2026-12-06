@@ -62,3 +62,27 @@
 - 8 accumulators / 2-row unroll in gemv_mxfp4 (target gemv < 3s/token)
 - gemv_q8_0 accumulator split (attention path)
 - MTP assistant draft heads (2x, architectural)
+
+## [RUN-004] 2026-12-07 MODE: HIGH TARGET: MOKSHA prefill
+### BASELINE (16 threads, 200-token prompt)
+- Llama-3.2-1B Q8_0: prefill 183 tok/s, decode 22.8
+- Qwen3-8B Q4_K_M: prefill 8.3, decode 4.15
+- Thread scaling (Llama prefill): 1t 25.6 / 4t 87.5 / 8t 141 / 16t 174 / 24t 191
+
+### FINDINGS (MOKSHA_PROFILE batch split)
+| Rank | Component | Cost | Evidence | Status |
+|------|-----------|------|----------|--------|
+| 1 | batch GEMM | 0.822s (76%) | gemm=0.822s of 1.09s | CONFIRMED |
+| 2 | attention_batch | 0.181s (17%) | attn=0.181s | CONFIRMED |
+| 3 | rope/store | 0.051s (5%) | tok=0.051s | CONFIRMED |
+
+### HYPOTHESES
+| ID | Claim | Test | Result |
+|----|-------|------|--------|
+| H1 | int8-madd batch 8x over cvt+FMA | bench_madd | FALSIFIED (1.08x, mem-bound) |
+| H2 | 16-row tile amortises dequant | tile=16 | FALSIFIED (spills, 183->84) |
+| H3 | Q4_K needs wider tile than Q8_0 | tile=8 Q4_K | CONFIRMED (+12%) |
+
+### ACTIONS
+- [x] Q4_K tile=8 -> prefill 8.3->9.3 (commit 75bb4b5)
+- [ ] 2-row blocking Q8_0 batch (8 FMA chains, halve x loads)

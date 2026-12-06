@@ -269,9 +269,79 @@ MOKSHA_BOX void emit_fma_q8_0_batch(const TileOp& op, u32 t0, u32 tn) {
     const block_q8_0* W = static_cast<const block_q8_0*>(op.w);
     const u32 nb = op.cols / QK;
     const u32 ys = op.ystride ? op.ystride : op.rows;
-    // Scalar accumulators (registers, not an array): the array form spilled and
-    // cost 20% on Q8_0. Q8_0 tiles stay at 4 tokens.
-    for (u32 r = 0; r < op.rows; ++r) {
+    // 2-row blocking: 8 independent FMA chains (saturates Zen3's 2 FMA ports at
+    // latency 4) and each x vector is loaded once for BOTH rows.
+    for (u32 r = 0; r + 2 <= op.rows; r += 2) {
+        const block_q8_0* rowA = W + static_cast<u64>(r) * nb;
+        const block_q8_0* rowB = rowA + nb;
+        __m256 a0 = _mm256_setzero_ps(), a1 = _mm256_setzero_ps();
+        __m256 a2 = _mm256_setzero_ps(), a3 = _mm256_setzero_ps();
+        __m256 c0 = _mm256_setzero_ps(), c1 = _mm256_setzero_ps();
+        __m256 c2 = _mm256_setzero_ps(), c3 = _mm256_setzero_ps();
+        for (u32 b = 0; b < nb; ++b) {
+            const f32 dA = half_to_float(rowA[b].d), dB = half_to_float(rowB[b].d);
+            const __m256 dvA = _mm256_set1_ps(dA), dvB = _mm256_set1_ps(dB);
+            const __m256 aW0 = _mm256_mul_ps(load8_i8_as_f32(rowA[b].qs + 0), dvA);
+            const __m256 aW1 = _mm256_mul_ps(load8_i8_as_f32(rowA[b].qs + 8), dvA);
+            const __m256 aW2 = _mm256_mul_ps(load8_i8_as_f32(rowA[b].qs + 16), dvA);
+            const __m256 aW3 = _mm256_mul_ps(load8_i8_as_f32(rowA[b].qs + 24), dvA);
+            const __m256 bW0 = _mm256_mul_ps(load8_i8_as_f32(rowB[b].qs + 0), dvB);
+            const __m256 bW1 = _mm256_mul_ps(load8_i8_as_f32(rowB[b].qs + 8), dvB);
+            const __m256 bW2 = _mm256_mul_ps(load8_i8_as_f32(rowB[b].qs + 16), dvB);
+            const __m256 bW3 = _mm256_mul_ps(load8_i8_as_f32(rowB[b].qs + 24), dvB);
+            const u32 pf_b = (b + op.pf < nb) ? (b + op.pf) : (nb - 1);
+            _mm_prefetch(reinterpret_cast<const char*>(rowA + pf_b), _MM_HINT_T0);
+            const f32* xb = op.x + static_cast<u64>(b) * QK;
+            {   // token 0
+                const f32* xt = xb + static_cast<u64>(t0 + 0) * op.cols;
+                const __m256 x0 = _mm256_loadu_ps(xt + 0), x1 = _mm256_loadu_ps(xt + 8);
+                const __m256 x2 = _mm256_loadu_ps(xt + 16), x3 = _mm256_loadu_ps(xt + 24);
+                a0 = _mm256_fmadd_ps(aW0, x0, a0); a0 = _mm256_fmadd_ps(aW1, x1, a0);
+                a0 = _mm256_fmadd_ps(aW2, x2, a0); a0 = _mm256_fmadd_ps(aW3, x3, a0);
+                c0 = _mm256_fmadd_ps(bW0, x0, c0); c0 = _mm256_fmadd_ps(bW1, x1, c0);
+                c0 = _mm256_fmadd_ps(bW2, x2, c0); c0 = _mm256_fmadd_ps(bW3, x3, c0);
+            }
+            if (tn > 1) {
+                const f32* xt = xb + static_cast<u64>(t0 + 1) * op.cols;
+                const __m256 x0 = _mm256_loadu_ps(xt + 0), x1 = _mm256_loadu_ps(xt + 8);
+                const __m256 x2 = _mm256_loadu_ps(xt + 16), x3 = _mm256_loadu_ps(xt + 24);
+                a1 = _mm256_fmadd_ps(aW0, x0, a1); a1 = _mm256_fmadd_ps(aW1, x1, a1);
+                a1 = _mm256_fmadd_ps(aW2, x2, a1); a1 = _mm256_fmadd_ps(aW3, x3, a1);
+                c1 = _mm256_fmadd_ps(bW0, x0, c1); c1 = _mm256_fmadd_ps(bW1, x1, c1);
+                c1 = _mm256_fmadd_ps(bW2, x2, c1); c1 = _mm256_fmadd_ps(bW3, x3, c1);
+            }
+            if (tn > 2) {
+                const f32* xt = xb + static_cast<u64>(t0 + 2) * op.cols;
+                const __m256 x0 = _mm256_loadu_ps(xt + 0), x1 = _mm256_loadu_ps(xt + 8);
+                const __m256 x2 = _mm256_loadu_ps(xt + 16), x3 = _mm256_loadu_ps(xt + 24);
+                a2 = _mm256_fmadd_ps(aW0, x0, a2); a2 = _mm256_fmadd_ps(aW1, x1, a2);
+                a2 = _mm256_fmadd_ps(aW2, x2, a2); a2 = _mm256_fmadd_ps(aW3, x3, a2);
+                c2 = _mm256_fmadd_ps(bW0, x0, c2); c2 = _mm256_fmadd_ps(bW1, x1, c2);
+                c2 = _mm256_fmadd_ps(bW2, x2, c2); c2 = _mm256_fmadd_ps(bW3, x3, c2);
+            }
+            if (tn > 3) {
+                const f32* xt = xb + static_cast<u64>(t0 + 3) * op.cols;
+                const __m256 x0 = _mm256_loadu_ps(xt + 0), x1 = _mm256_loadu_ps(xt + 8);
+                const __m256 x2 = _mm256_loadu_ps(xt + 16), x3 = _mm256_loadu_ps(xt + 24);
+                a3 = _mm256_fmadd_ps(aW0, x0, a3); a3 = _mm256_fmadd_ps(aW1, x1, a3);
+                a3 = _mm256_fmadd_ps(aW2, x2, a3); a3 = _mm256_fmadd_ps(aW3, x3, a3);
+                c3 = _mm256_fmadd_ps(bW0, x0, c3); c3 = _mm256_fmadd_ps(bW1, x1, c3);
+                c3 = _mm256_fmadd_ps(bW2, x2, c3); c3 = _mm256_fmadd_ps(bW3, x3, c3);
+            }
+        }
+        const u32 oA = op.row0 + r, oB = oA + 1;
+        op.y[static_cast<u64>(t0 + 0) * ys + oA] = hsum256(a0);
+        op.y[static_cast<u64>(t0 + 0) * ys + oB] = hsum256(c0);
+        if (tn > 1) { op.y[static_cast<u64>(t0 + 1) * ys + oA] = hsum256(a1);
+                      op.y[static_cast<u64>(t0 + 1) * ys + oB] = hsum256(c1); }
+        if (tn > 2) { op.y[static_cast<u64>(t0 + 2) * ys + oA] = hsum256(a2);
+                      op.y[static_cast<u64>(t0 + 2) * ys + oB] = hsum256(c2); }
+        if (tn > 3) { op.y[static_cast<u64>(t0 + 3) * ys + oA] = hsum256(a3);
+                      op.y[static_cast<u64>(t0 + 3) * ys + oB] = hsum256(c3); }
+    }
+    // Odd tail row.
+    if (op.rows & 1u) {
+        const u32 r = op.rows - 1;
         const block_q8_0* row = W + static_cast<u64>(r) * nb;
         __m256 a0 = _mm256_setzero_ps(), a1 = _mm256_setzero_ps();
         __m256 a2 = _mm256_setzero_ps(), a3 = _mm256_setzero_ps();
@@ -282,8 +352,6 @@ MOKSHA_BOX void emit_fma_q8_0_batch(const TileOp& op, u32 t0, u32 tn) {
             const __m256 w1 = _mm256_mul_ps(load8_i8_as_f32(row[b].qs + 8), dv);
             const __m256 w2 = _mm256_mul_ps(load8_i8_as_f32(row[b].qs + 16), dv);
             const __m256 w3 = _mm256_mul_ps(load8_i8_as_f32(row[b].qs + 24), dv);
-            const u32 pf_b = (b + op.pf < nb) ? (b + op.pf) : (nb - 1);
-            _mm_prefetch(reinterpret_cast<const char*>(row + pf_b), _MM_HINT_T0);
             const f32* xb = op.x + static_cast<u64>(b) * QK;
             const f32* xt = xb + static_cast<u64>(t0) * op.cols;
             a0 = _mm256_fmadd_ps(w0, _mm256_loadu_ps(xt + 0), a0);
