@@ -32,7 +32,11 @@ const KernelTable& table() {
         t.gemv[static_cast<u32>(TensorType::F16)] = avx2::gemv_f16;
         t.gemv[static_cast<u32>(TensorType::BF16)] = avx2::gemv_bf16;
         t.gemv[static_cast<u32>(TensorType::Q8_0)] = avx2::gemv_q8_0;
-        t.gemv[static_cast<u32>(TensorType::Q4_0)] = avx2::gemv_q4_0;
+        // zen3_box madd lowering for Q4_0 (passes Gate A; the old avx2 Q4_0 was
+        // a single-acc cvt+FMA path). Q8_0 stays on avx2: the madd lowering was
+        // MEASURED slower here (6.97 vs 10.6 tok/s on Llama-3.2-1B) — the 4-acc
+        // cvt+FMA path already has ILP and needs no per-call activation quant.
+        t.gemv[static_cast<u32>(TensorType::Q4_0)] = box::gemv_q4_0;
                 t.gemv[static_cast<u32>(TensorType::Q4_1)] = avx2::gemv_q4_1;
         t.gemv[static_cast<u32>(TensorType::Q4_K)] = avx2::gemv_q4_K;
         t.gemv[static_cast<u32>(TensorType::Q6_K)] = avx2::gemv_q6_K;

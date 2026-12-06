@@ -49,6 +49,13 @@ void gemv_nvfp4(const void* w, const f32* x, f32* y, u32 rows, u32 cols);
 void gemv_q1_0(const void* w, const f32* x, f32* y, u32 rows, u32 cols);
 }  // namespace avx2
 
+// zen3_box — the CPU "translation box": madd lowering for Q8_0/Q4_0 on AVX2
+// (no VNNI). Same signature as the avx2 kernels; dispatch prefers these.
+namespace box {
+void gemv_q8_0(const void* w, const f32* x, f32* y, u32 rows, u32 cols);
+void gemv_q4_0(const void* w, const f32* x, f32* y, u32 rows, u32 cols);
+}  // namespace box
+
 // Shared math -----------------------------------------------------------------
 f32 dot_f32(const f32* a, const f32* b, u32 n);
 void rmsnorm(f32* out, const f32* x, const f32* w, u32 n, f32 eps);
