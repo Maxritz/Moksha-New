@@ -414,6 +414,13 @@ bool Engine::load(const char* path, const EngineOpts& opts, char* err, u64 err_l
             }
         }
     }
+    // Small dense models are pool-overhead-bound, not compute/bandwidth-bound:
+    // every token fires ~n_layer*5 small GEMVs, and each pool_.run() pays a
+    // notify_all (wakes all workers) + yield. Measured Qwen3.5-0.8B (n_embd
+    // 1024): decode 4t 25.7 / 8t 24.1 / 16t 22.4, prefill 4t 31.4 / 16t 26.6.
+    // Past ~8 threads the per-GEMV wakeup cost dominates the tiny GEMVs, so cap
+    // the pool for small dense models regardless of the requested --threads.
+    if (dense && cfg_.n_embd <= 1024u) nt = std::min<u32>(nt, 8u);
     pool_.init(nt);
     // Build the kernel table (topology probe, ISA dispatch) now rather than on
     // the first matvec, so the decode path performs no one-time allocation.
@@ -1480,7 +1487,13 @@ void Engine::gemv(TensorType t, const void* w, const f32* x, f32* y, u32 rows, u
     job.rows = rows;
     job.cols = cols;
     job.row_bytes = row_bytes;
-    const u32 want = pool_.size() * 4;
+    // Fan-out scales with work, not just pool width: a small dense GEMV
+    // (e.g. 1024x1024) fanned out to pool*4=64 tasks pays 64 mutex grabs +
+    // a notify_all/yield per GEMV, ~120 GEMVs/token -> the pool overhead
+    // dominates and small models regress past ~4 threads. Give each task a
+    // minimum slice of work so tiny GEMVs stay low-fan-out.
+    const u32 want = std::min<u32>(pool_.size() * 4,
+                                   std::max<u32>(1, static_cast<u32>(work >> 15)));
     job.chunk = std::max<u32>(1, (rows + want - 1) / want);
     const u32 tasks = (rows + job.chunk - 1) / job.chunk;
     pool_.run(gemv_task, &job, tasks);
