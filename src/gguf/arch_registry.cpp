@@ -14,7 +14,7 @@ namespace {
 // listed below and rejected with its missing subsystem named.
 const char* kSupported[] = {"llama", "mistral",  "mistral3", "qwen2",   "qwen3",   "qwen2moe",
                            "qwen3moe", "mixtral", "olmoe", "gpt-oss", "deepseek2", "qwen35",
-                           "qwen35moe", "nemotron_h", "gptoss_moe"};
+                           "qwen35moe", "nemotron_h", "bitnet", "gptoss_moe"};
 
 struct ArchRequirement {
     const char* arch;
@@ -38,7 +38,6 @@ const ArchRequirement kNeeds[] = {
     {"gemma3", "the Gemma 3 block layout"},
     {"phi3", "the Phi-3 block layout"},
     {"granite", "the Granite block layout"},
-    {"bitnet", "the BitNet block layout (ternary weights + per-tensor scales)"},
     {"starcoder2", "the StarCoder2 block layout"},
     {"laguna", "the Laguna block layout"},
     {"spark2_5", "the Spark 2.5 block layout"},

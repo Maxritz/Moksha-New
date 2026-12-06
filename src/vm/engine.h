@@ -110,6 +110,8 @@ class Engine {
     struct Layer {
         f32* attn_norm = nullptr;
         f32* ffn_norm = nullptr;
+        f32* attn_sub_norm = nullptr;  // bitnet: RMSNorm on the attention output
+        f32* ffn_sub_norm = nullptr;   // bitnet: RMSNorm on the SwiGLU output
         f32* q_norm = nullptr;
         f32* k_norm = nullptr;
         Mat wq, wk, wv, wo, gate_inp;

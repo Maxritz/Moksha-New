@@ -539,6 +539,11 @@ bool Engine::resolve_tensors(char* err, u64 err_len) {
                 return fail("missing layer norms");
             }
         }
+        // bitnet: optional sub-norms on the attention and SwiGLU outputs.
+        std::snprintf(name, sizeof(name), "blk.%u.attn_sub_norm.weight", l);
+        vector_from_tensor(gguf_.tensor(name), L.attn_sub_norm, cfg_.n_embd);
+        std::snprintf(name, sizeof(name), "blk.%u.ffn_sub_norm.weight", l);
+        vector_from_tensor(gguf_.tensor(name), L.ffn_sub_norm, cfg_.n_ff);
 
         // gpt-oss per-head attention sinks.
         if (cfg_.has_attn_sinks) {
@@ -836,6 +841,8 @@ bool Engine::moe(u32 layer, const f32* xin) {
             // nemotron_h: relu² activation (no gate)
             for (u32 i = 0; i < ff; ++i) { const f32 v = uu_[i]; act_[i] = v > 0.0f ? v * v : 0.0f; }
         }
+        if (L.ffn_sub_norm)
+            kern::rmsnorm(act_, act_, L.ffn_sub_norm, ff, cfg_.rms_eps);
         if (has_hadamard_) fwht_transform(act_, ff);  // folded ffn_down input
         gemv(L.ffn_down.t, L.ffn_down.p, act_, down_, cfg_.n_embd, ff);
         kern::vec_add(x_, down_, cfg_.n_embd);
@@ -1516,6 +1523,8 @@ bool Engine::forward(u32 token, u32 pos) {
         kv_.store(kv_slot, pos, k_, v_);
 
         attention(kv_slot, pos, L.attn_sinks);
+        if (L.attn_sub_norm)
+            kern::rmsnorm(attn_, attn_, L.attn_sub_norm, q_dim_, cfg_.rms_eps);
         gemv(L.wo.t, L.wo.p, attn_, proj_, cfg_.n_embd, q_dim_);
         kern::vec_add(x_, proj_, cfg_.n_embd);
 
