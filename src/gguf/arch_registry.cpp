@@ -32,7 +32,7 @@ const ArchRequirement kNeeds[] = {
     {"qwen4exp", "Gated DeltaNet + Qwen Sparse Attention + gated residual + n-gram embedding"},
     {"deepseek4", "the DeepSeek V4 sparse-attention block layout"},
     {"deepseek4-dspark", "the DeepSeek V4 sparse-attention block layout"},
-    {"nemotron_h_moe", "the Nemotron-H MoE block layout (Mamba2 layers with routed experts)"},
+    {"nemotron_h_moe", "the Nemotron-H MoE block layout (gate-less routed experts)"},
     {"mistral3", "the Mistral 3 block layout"},
     {"gemma4", "the Gemma 4 block layout (per-head norms, sliding-window attention)"},
     {"gemma4-assistant", "the Gemma 4 assistant block layout"},

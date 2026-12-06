@@ -495,18 +495,20 @@ bool Engine::resolve_tensors(char* err, u64 err_len) {
     // dense/MoE router binding.
     auto bind_shexp = [&](u32 l, Layer& L) -> bool {
         char nm[160];
-        std::snprintf(nm, sizeof(nm), "blk.%u.ffn_gate_shexp.weight", l);
-        const GgufTensor* sg = gguf_.tensor(nm);
-        if (!sg) return true;
         std::snprintf(nm, sizeof(nm), "blk.%u.ffn_up_shexp.weight", l);
         const GgufTensor* su = gguf_.tensor(nm);
         std::snprintf(nm, sizeof(nm), "blk.%u.ffn_down_shexp.weight", l);
         const GgufTensor* sd = gguf_.tensor(nm);
-        const u32 ff = static_cast<u32>(sg->ne[1]);
-        if (!su || !sd || !bind(sg, L.shexp_gate, cfg_.n_embd, ff, "ffn_gate_shexp") ||
-            !bind(su, L.shexp_up, cfg_.n_embd, ff, "ffn_up_shexp") ||
+        if (!su || !sd) return true;  // no shared expert
+        const u32 ff = static_cast<u32>(su->ne[1]);
+        if (!bind(su, L.shexp_up, cfg_.n_embd, ff, "ffn_up_shexp") ||
             !bind(sd, L.shexp_down, ff, cfg_.n_embd, "ffn_down_shexp")) {
             return fail("shared expert shape mismatch");
+        }
+        // The gate is optional: nemotron_h_moe's shared expert is SiLU(up).
+        std::snprintf(nm, sizeof(nm), "blk.%u.ffn_gate_shexp.weight", l);
+        if (const GgufTensor* sg = gguf_.tensor(nm)) {
+            if (!bind(sg, L.shexp_gate, cfg_.n_embd, ff, "ffn_gate_shexp")) return false;
         }
         std::snprintf(nm, sizeof(nm), "blk.%u.ffn_gate_inp_shexp.weight", l);
         const GgufTensor* sr = gguf_.tensor(nm);
@@ -697,19 +699,29 @@ bool Engine::resolve_tensors(char* err, u64 err_len) {
                 std::snprintf(name, sizeof(name), "blk.%u.attn_output.weight", l);
                 if (!bind(gguf_.tensor(name), L.wo, cfg_.n_head * hd, cfg_.n_embd, "attn_output")) return false;
             } else {
-                std::snprintf(name, sizeof(name), "blk.%u.ffn_up.weight", l);
-                const GgufTensor* fu = gguf_.tensor(name);
-                std::snprintf(name, sizeof(name), "blk.%u.ffn_down.weight", l);
-                const GgufTensor* fd = gguf_.tensor(name);
-                if (!fu || !fd) {
-                    if (err && err_len) std::snprintf(err, err_len, "engine: missing FFN tensors (ffn_up/down) at layer %u", l);
-                    return false;
+                std::snprintf(name, sizeof(name), "blk.%u.ffn_gate_inp.weight", l);
+                const GgufTensor* gi = gguf_.tensor(name);
+                if (gi) {
+                    // nemotron_h_moe: routed experts + optional shared expert.
+                    if (!bind(gi, L.gate_inp, cfg_.n_embd, cfg_.n_expert, "ffn_gate_inp")) return false;
+                    std::snprintf(name, sizeof(name), "blk.%u.ffn_gate_inp.bias", l);
+                    vector_from_tensor(gguf_.tensor(name), L.gate_inp_bias, cfg_.n_expert);
+                    if (!bind_shexp(l, L)) return false;
+                } else {
+                    std::snprintf(name, sizeof(name), "blk.%u.ffn_up.weight", l);
+                    const GgufTensor* fu = gguf_.tensor(name);
+                    std::snprintf(name, sizeof(name), "blk.%u.ffn_down.weight", l);
+                    const GgufTensor* fd = gguf_.tensor(name);
+                    if (!fu || !fd) {
+                        if (err && err_len) std::snprintf(err, err_len, "engine: missing FFN tensors (ffn_up/down) at layer %u", l);
+                        return false;
+                    }
+                    const u32 ff = static_cast<u32>(fu->ne[1]);
+                    if (!bind(fu, L.ffn_up, cfg_.n_embd, ff, "ffn_up") ||
+                        !bind(fd, L.ffn_down, ff, cfg_.n_embd, "ffn_down")) return false;
+                    L.has_dense_ffn = true;  // no gate: relu² FFN
+                    if (ff > n_max_ff_) n_max_ff_ = ff;
                 }
-                const u32 ff = static_cast<u32>(fu->ne[1]);
-                if (!bind(fu, L.ffn_up, cfg_.n_embd, ff, "ffn_up") ||
-                    !bind(fd, L.ffn_down, ff, cfg_.n_embd, "ffn_down")) return false;
-                L.has_dense_ffn = true;  // no gate: relu² FFN
-                if (ff > n_max_ff_) n_max_ff_ = ff;
             }
             continue;
         }
@@ -976,10 +988,17 @@ bool Engine::moe(u32 layer, const f32* xin) {
             gemv(L.shexp_router.t, L.shexp_router.p, xin, &r, 1, cfg_.n_embd);
             sw = 1.0f / (1.0f + std::exp(-r));
         }
-        const u32 ff = L.shexp_gate.rows;
-        gemv(L.shexp_gate.t, L.shexp_gate.p, xin, gu_, ff, cfg_.n_embd);
+        const u32 ff = L.shexp_up.rows;
         gemv(L.shexp_up.t, L.shexp_up.p, xin, uu_, ff, cfg_.n_embd);
-        kern::swiglu(act_, gu_, uu_, ff);
+        if (L.shexp_gate.p) {
+            gemv(L.shexp_gate.t, L.shexp_gate.p, xin, gu_, ff, cfg_.n_embd);
+            kern::swiglu(act_, gu_, uu_, ff);
+        } else {
+            for (u32 i = 0; i < ff; ++i) {
+                const f32 v = uu_[i];
+                act_[i] = v / (1.0f + std::exp(-v));  // SiLU(up), no gate
+            }
+        }
         gemv(L.shexp_down.t, L.shexp_down.p, act_, down_, cfg_.n_embd, ff);
         for (u32 d = 0; d < cfg_.n_embd; ++d) moe_out_[d] += sw * down_[d];
     }
