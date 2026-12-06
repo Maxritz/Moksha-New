@@ -212,3 +212,30 @@ well above 9.4 tok/s (Q4_K runs 3x below Q8_0 per MAC).
 - Llama-3.2-1B Q8_0: prefill 183 -> 210.6 tok/s, decode 22-23
 - Qwen3-8B Q4_K_M: prefill 8.3 -> 9.63 tok/s, decode 4.15
 - gates q8_0 1.91e-6 / q4_k 5.72e-6, suite 9/9, greedy exact
+
+## [RUN-010] 2026-12-07 MODE: HIGH TARGET: decode GEMV (2-row + prefetch)
+### HYPOTHESIS
+H10: 2-row blocking + prefetcht0 on gemv_q8_0 / gemv_q4_K lifts decode (untouched,
+no accuracy trade): Llama 23.6, Qwen Q4_K 4.17.
+
+### RESULTS
+- Q8_0 2-row GEMV (x shared across 2 rows, 8 accumulators): Llama decode
+  23.1-23.4 vs 23.6 baseline. NEUTRAL/slightly worse (8 weight vectors live
+  spilled; scoping them recovered to ~23.4, still not better). Reverted dispatch
+  to avx2::gemv_q8_0.
+- Q4_K 2-row GEMV (lo/hi halves, 8 acc, 12 live YMM): Qwen decode 4.19-4.25 vs
+  4.17-4.32 baseline. NEUTRAL. Reverted (complexity for zero gain).
+
+### WHY
+Decode reads every weight byte once per token; it is RAM/L3-bandwidth bound, not
+FMA-latency bound. 2-row blocking reduces x loads (x is already L1-resident) and
+adds ILP, but neither changes weight bytes read. Measured ceilings:
+- Qwen3-8B Q4_K = 4.7 GB weights, 25 GB/s -> 5.3 tok/s; we run 4.2 = 79%.
+- Llama-1B Q8_0 = 1.3 GB -> naive 19 tok/s but L3 reuse lets us reach 23.5.
+No GEMV re-tiling can exceed these; only fewer bytes (lower quant) or more
+bandwidth would.
+
+### STATE (unchanged, reverted)
+- Llama Q8_0: prefill 210-218, decode 23-24
+- Qwen Q4_K_M: prefill 9.4-9.6, decode 4.2
+- gates q8_0 1.91e-6 / q4_k 5.72e-6, suite 9/9, greedy exact
