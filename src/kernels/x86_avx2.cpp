@@ -374,7 +374,16 @@ MOKSHA_AVX2 void gemv_q2_K(const void* w, const f32* x, f32* y, u32 rows, u32 co
 }
 
 // MXFP4 GEMV: E8M0 scale (2^(e-127)) + E2M1 LUT.
+// Four independent accumulators break the FMA dependency chain (latency 4);
+// a single accumulator caps throughput at ~1 FMA / 4 cycles.
 MOKSHA_AVX2 void gemv_mxfp4(const void* w, const f32* x, f32* y, u32 rows, u32 cols) {
+    static f32 scale_lut[256];
+    static const bool lut_init = [] {
+        // kFp4Values is the E2M1 table scaled 2x, so the E8M0 scale is halved.
+        for (int e = 0; e < 256; ++e) scale_lut[e] = std::ldexp(1.0f, e - 128);
+        return true;
+    }();
+    (void)lut_init;
     const block_mxfp4* W = static_cast<const block_mxfp4*>(w);
     const u32 nb = cols / QK;
     const __m128i lut = _mm_setr_epi8(
@@ -385,26 +394,47 @@ MOKSHA_AVX2 void gemv_mxfp4(const void* w, const f32* x, f32* y, u32 rows, u32 c
     const __m128i mask = _mm_set1_epi8(0x0F);
     for (u32 r = 0; r < rows; ++r) {
         const block_mxfp4* row = W + static_cast<u64>(r) * nb;
-        __m256 acc = _mm256_setzero_ps();
-        for (u32 b = 0; b < nb; ++b) {
-            // kFp4Values is the E2M1 table scaled 2x, so the E8M0 scale is
-            // halved (2^(e-128)) to keep the product at the true value.
-            const __m256 dv = _mm256_set1_ps(std::ldexp(1.0f, i32(row[b].e) - 128));
-            __m128i raw = _mm_loadu_si128(reinterpret_cast<const __m128i*>(row[b].qs));
-            __m128i lo = _mm_and_si128(raw, mask);
-            __m128i hi = _mm_and_si128(_mm_srli_epi16(raw, 4), mask);
-            __m128i lv = _mm_shuffle_epi8(lut, lo);
-            __m128i hv = _mm_shuffle_epi8(lut, hi);
-            const f32* xb = x + static_cast<u64>(b) * QK;
-            __m256 f0 = _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(lv)), dv);
-            __m256 f1 = _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128(lv, 8))), dv);
-            acc = _mm256_fmadd_ps(f0, _mm256_loadu_ps(xb + 0), acc);
-            acc = _mm256_fmadd_ps(f1, _mm256_loadu_ps(xb + 8), acc);
-            __m256 g0 = _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(hv)), dv);
-            __m256 g1 = _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128(hv, 8))), dv);
-            acc = _mm256_fmadd_ps(g0, _mm256_loadu_ps(xb + 16), acc);
-            acc = _mm256_fmadd_ps(g1, _mm256_loadu_ps(xb + 24), acc);
+        __m256 a0 = _mm256_setzero_ps();
+        __m256 a1 = _mm256_setzero_ps();
+        __m256 a2 = _mm256_setzero_ps();
+        __m256 a3 = _mm256_setzero_ps();
+#define MXF4_ONE(B, ACC)                                                       \
+    do {                                                                       \
+        const __m256 dv = _mm256_set1_ps(scale_lut[row[B].e]);                 \
+        const __m128i raw =                                                    \
+            _mm_loadu_si128(reinterpret_cast<const __m128i*>(row[B].qs));      \
+        const __m128i lo = _mm_and_si128(raw, mask);                           \
+        const __m128i hi = _mm_and_si128(_mm_srli_epi16(raw, 4), mask);        \
+        const __m128i lv = _mm_shuffle_epi8(lut, lo);                          \
+        const __m128i hv = _mm_shuffle_epi8(lut, hi);                          \
+        const f32* xb = x + static_cast<u64>(B) * QK;                          \
+        const __m256 f0 =                                                      \
+            _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(lv)), dv);  \
+        const __m256 f1 =                                                      \
+            _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(              \
+                                      _mm_srli_si128(lv, 8))),                 \
+                          dv);                                                 \
+        (ACC) = _mm256_fmadd_ps(f0, _mm256_loadu_ps(xb + 0), (ACC));          \
+        (ACC) = _mm256_fmadd_ps(f1, _mm256_loadu_ps(xb + 8), (ACC));          \
+        const __m256 g0 =                                                      \
+            _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(hv)), dv);   \
+        const __m256 g1 =                                                      \
+            _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(              \
+                                      _mm_srli_si128(hv, 8))),                 \
+                          dv);                                                 \
+        (ACC) = _mm256_fmadd_ps(g0, _mm256_loadu_ps(xb + 16), (ACC));         \
+        (ACC) = _mm256_fmadd_ps(g1, _mm256_loadu_ps(xb + 24), (ACC));         \
+    } while (0)
+        u32 b = 0;
+        for (; b + 3 < nb; b += 4) {
+            MXF4_ONE(b + 0, a0);
+            MXF4_ONE(b + 1, a1);
+            MXF4_ONE(b + 2, a2);
+            MXF4_ONE(b + 3, a3);
         }
+        for (; b < nb; ++b) MXF4_ONE(b, a0);
+#undef MXF4_ONE
+        __m256 acc = _mm256_add_ps(_mm256_add_ps(a0, a1), _mm256_add_ps(a2, a3));
         y[r] = hsum256(acc);
     }
 }

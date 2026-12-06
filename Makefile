@@ -1,6 +1,6 @@
 # MOKSHA — direct single-command build (g++/clang++ on Linux, MinGW on Windows).
 CXX ?= g++
-CXXFLAGS ?= -O2 -std=c++20 -Wall -Wextra -Wno-unused-parameter
+CXXFLAGS ?= -O2 -std=c++20 -Wall -Wextra -Wno-unused-parameter -D_WIN32_WINNT=0x0A00
 # Header dependency tracking is mandatory: struct layout changes must rebuild
 # every translation unit that embeds the type (a stale mix corrupts the heap).
 DEPFLAGS := -MMD -MP

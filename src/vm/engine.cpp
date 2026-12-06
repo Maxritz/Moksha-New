@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <string>
 #include <vector>
@@ -15,6 +16,26 @@ namespace moksha {
 namespace {
 
 u64 align64(u64 v) { return (v + 63) / 64 * 64; }
+
+// Env-gated expert-path profiler (MOKSHA_PROFILE=1). The destructor prints at
+// exit; the timers are only armed when the env var is set.
+struct Prof {
+    f64 router = 0, acquire = 0, gemv = 0, act = 0, acc = 0;
+    u64 calls = 0;
+    ~Prof() {
+        if (std::getenv("MOKSHA_PROFILE"))
+            std::fprintf(stderr,
+                         "PROFILE experts=%llu router=%.3fs acquire=%.3fs gemv=%.3fs "
+                         "act=%.3fs acc=%.3fs\n",
+                         static_cast<unsigned long long>(calls), router, acquire, gemv, act,
+                         acc);
+    }
+};
+static Prof g_prof;
+static inline bool prof_on() {
+    static const bool v = std::getenv("MOKSHA_PROFILE") != nullptr;
+    return v;
+}
 
 // Minimal reader for the Kraken expert-popularity sidecar
 // (`<model>.krakenexperts.json`): per layer, the experts in descending mass.
@@ -1252,6 +1273,7 @@ bool Engine::moe(u32 layer, const f32* xin) {
         return true;
     }
 
+    const f64 t_r0 = prof_on() ? now_s() : 0.0;
     gemv(L.gate_inp.t, L.gate_inp.p, xin, router_, cfg_.n_expert, cfg_.n_embd);
     if (L.gate_inp_bias) kern::vec_add(router_, L.gate_inp_bias, cfg_.n_expert);
     for (u32 d = 0; d < cfg_.n_expert; ++d) {
@@ -1314,6 +1336,7 @@ bool Engine::moe(u32 layer, const f32* xin) {
         for (u32 i = 0; i < k; ++i) w[i] *= cfg_.expert_weights_scale;
     }
     LogicalCache::order_ascending(sel, w, k);
+    if (prof_on()) g_prof.router += now_s() - t_r0;
 
     // Hint diagnostics (cache-only accounting, no effect on the result). The
     // previous pass over this layer is still in route_lists_[layer].
@@ -1378,9 +1401,11 @@ bool Engine::moe(u32 layer, const f32* xin) {
 
     for (u32 i = 0; i < k; ++i) {
         const u32 e = sel[i];
+        const f64 t_a0 = prof_on() ? now_s() : 0.0;
         const u8* wg = store_.acquire(layer, e, 0);
         const u8* wu = store_.acquire(layer, e, 1);
         const u8* wd = store_.acquire(layer, e, 2);
+        if (prof_on()) g_prof.acquire += now_s() - t_a0;
         if (!wg || !wu || !wd) {
             // A rejected part means the expert index is inconsistent. Abort the
             // token instead of summing a partial set and returning plausible
@@ -1390,8 +1415,10 @@ bool Engine::moe(u32 layer, const f32* xin) {
         // Read exactly this layer's width: layers may differ, and using the
         // model-wide maximum here would read past the expert slab.
         const u32 ff = experts_.n_ff_layer(layer);
+        const f64 t_g0 = prof_on() ? now_s() : 0.0;
         gemv(tg, wg, xin, gu_, ff, cfg_.n_embd);
         gemv(tu, wu, xin, uu_, ff, cfg_.n_embd);
+        if (prof_on()) g_prof.gemv += now_s() - t_g0;
         // gpt-oss: add this expert's gate/up bias vectors.
         if (L.gate_exps_bias.p)
             add_expert_bias(L.gate_exps_bias, e, gu_, ff);
@@ -1401,11 +1428,19 @@ bool Engine::moe(u32 layer, const f32* xin) {
             kern::swiglu_oai(act_, gu_, uu_, ff);
         else
             kern::swiglu(act_, gu_, uu_, ff);
+        if (prof_on()) g_prof.act += now_s() - t_g0;
+        const f64 t_d0 = prof_on() ? now_s() : 0.0;
         gemv(td, wd, act_, down_, cfg_.n_embd, ff);
+        if (prof_on()) g_prof.gemv += now_s() - t_d0;
         if (L.down_exps_bias.p)
             add_expert_bias(L.down_exps_bias, e, down_, cfg_.n_embd);
         const f32 weight = w[i];
+        const f64 t_c0 = prof_on() ? now_s() : 0.0;
         for (u32 d = 0; d < cfg_.n_embd; ++d) moe_out_[d] += weight * down_[d];
+        if (prof_on()) {
+            g_prof.acc += now_s() - t_c0;
+            ++g_prof.calls;
+        }
     }
 
     if (L.has_shexp) {

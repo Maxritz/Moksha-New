@@ -118,6 +118,7 @@ void advise_willneed(int fd, u64 off, u64 len) {
 
 void advise_willneed_map(void* addr, u64 len) {
     if (!addr || !len) return;
+    if (std::getenv("MOKSHA_NO_ADVISE")) return;
 #if defined(_WIN32_WINNT) && _WIN32_WINNT >= 0x0602
     WIN32_MEMORY_RANGE_ENTRY entry;
     entry.VirtualAddress = addr;
