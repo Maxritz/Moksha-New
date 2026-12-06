@@ -196,6 +196,9 @@ class Engine {
     void fwht_inverse(f32* x, u32 n);    // inverse (FWHT then signs)
     u32 hadamard_sign_offset(u32 width) const;
     void gemv(TensorType t, const void* w, const f32* x, f32* y, u32 rows, u32 cols);
+    // Prefetch the first cache line of every weight tensor in layer l (dense
+    // next-layer streaming: touch layer l+1's pages while computing layer l).
+    void prefetch_layer(u32 l);
     // Batched GEMM: Y[nt x rows] = W[rows x cols] * X[nt x cols]^T. Uses the
     // token-tiled box kernel for Q8_0; falls back to per-token gemv otherwise.
     void gemm(TensorType t, const void* w, const f32* x, f32* y, u32 rows, u32 cols, u32 nt);

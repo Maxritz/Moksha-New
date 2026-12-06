@@ -13,6 +13,9 @@
 #include "core/telemetry.h"
 #include "core/topology.h"
 #include "pal/pal.h"
+#if defined(__x86_64__) || defined(_M_X64)
+#include <immintrin.h>
+#endif
 
 namespace moksha {
 namespace {
@@ -1444,6 +1447,21 @@ bool Engine::resolve_tensors(char* err, u64 err_len) {
     return true;
 }
 
+void Engine::prefetch_layer(u32 l) {
+#if defined(__x86_64__) || defined(_M_X64)
+    if (l >= cfg_.n_layer) return;
+    const Layer& L = layers_[l];
+    auto pf = [](const Mat& m) {
+        if (m.p) _mm_prefetch(static_cast<const char*>(m.p), _MM_HINT_T0);
+    };
+    pf(L.wq); pf(L.wk); pf(L.wv); pf(L.wo);
+    pf(L.ffn_gate); pf(L.ffn_up); pf(L.ffn_down);
+    if (L.gate_inp.p) pf(L.gate_inp);
+#else
+    (void)l;
+#endif
+}
+
 void Engine::gemv(TensorType t, const void* w, const f32* x, f32* y, u32 rows, u32 cols) {
     if (rows == 0 || cols == 0) return;
     const f64 _tg = prof_on() ? now_s() : 0.0;
@@ -2683,6 +2701,7 @@ bool Engine::forward_batch(const u32* ids, u32 nt, u32 pos0) {
 
     auto run_layer = [&](u32 l, u32 kv_slot) -> bool {
         Layer& L = layers_[l];
+        if (l + 1 < cfg_.n_layer) prefetch_layer(l + 1);  // stream next layer's weights
         // Norm + batched QKV (one GEMM over all nt tokens per projection).
         parallel_tokens_impl([&](u32 t) {
             const f32* xt = x_ + static_cast<u64>(t) * cfg_.n_embd;
