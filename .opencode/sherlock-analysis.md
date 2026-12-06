@@ -186,3 +186,29 @@ a missing optimisation.
 - Llama-3.2-1B Q8_0: prefill 211-218, decode 22-23
 - Qwen3-8B Q4_K_M: prefill 9.3-9.9, decode 4.15
 - gates: q8_0 1.91e-6, q4_k 5.72e-6, suite 9/9, greedy exact
+
+## [RUN-009] 2026-12-07 MODE: HIGH TARGET: apply Q8_0 wins to Q4_K batch
+### HYPOTHESIS
+H9: 2-row blocking + explicit scalar accumulators will lift Q4_K batch prefill
+well above 9.4 tok/s (Q4_K runs 3x below Q8_0 per MAC).
+
+### RESULTS
+- 2-row x 4-token scalar for Q4_K: 9.3 tok/s -- NO gain, slightly worse than the
+  committed tile=8 (9.9). REGRESSION cause: 2-row forces a 4-token tile, losing
+  the 8-token dequant reuse that tile=8 provides. Dequant reuse beats ILP here
+  because Q4_K dequant (nibble widen + 6-bit scale/min) is ~3x Q8_0's cost.
+  Reverted.
+- H9 partially FALSIFIED. But the sub-finding held: FMA straight into accv[k]
+  (removing a temp + vaddps per chunk/token) gave a small real gain.
+  Qwen3-8B Q4_K prefill median 9.36 -> 9.63 (6 runs, 9.44-9.81). Commit d648bd5.
+
+### WHY Q4_K STAYS ~3x BEHIND Q8_0 PER MAC
+- 8 sub-blocks/block each need a q4k_scale_min (branchy scalar) + nibble
+  widening (~24 vector ops/64 elems) vs Q8_0's 8 cvt/32 elems.
+- 8-token accumulators + 8 weight vectors cannot both live in 16 YMM, so the
+  accv[] array spills -- unavoidable at tile=8. tile=4 fits but loses reuse.
+
+### CUMULATIVE STATE (16 threads, 200-token prompt)
+- Llama-3.2-1B Q8_0: prefill 183 -> 210.6 tok/s, decode 22-23
+- Qwen3-8B Q4_K_M: prefill 8.3 -> 9.63 tok/s, decode 4.15
+- gates q8_0 1.91e-6 / q4_k 5.72e-6, suite 9/9, greedy exact
