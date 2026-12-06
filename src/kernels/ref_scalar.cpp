@@ -471,7 +471,7 @@ void dequant_row(TensorType t, const void* src, f32* dst, u32 n) {
                     }
                 }
                 for (u32 h = 0; h < 2; ++h) {
-                    const u8 byte = static_cast<u8>(qh[h] * 3);
+                    const u8 byte = qh[h];
                     for (u32 t = 0; t < 4; ++t) {
                         const u8 digit = static_cast<u8>((static_cast<u8>(byte * pow3[t]) * 3) >> 8);
                         y[120 + h + 2 * t] = (f32(digit) - 1.0f) * d;
