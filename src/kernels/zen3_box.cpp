@@ -338,22 +338,22 @@ MOKSHA_BOX void emit_deq_q4_K(const TileOp& op, u32, u32) {
                 const __m128i hi1 = _mm256_extracti128_si256(hi, 1);
                 const f32* xs = xb + chunk * 64;
                 // lo nibbles -> elements 0..31
-                __m256 vlo = _mm256_sub_ps(_mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(_mm_cvtsi64_si128(_mm_cvtsi128_si64(lo0)))), d1), m1);
+                __m256 vlo = _mm256_sub_ps(_mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(lo0)), d1), m1);
                 a0 = _mm256_fmadd_ps(vlo, _mm256_loadu_ps(xs + 0), a0);
-                vlo = _mm256_sub_ps(_mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(_mm_cvtsi64_si128(_mm_cvtsi128_si64(_mm_srli_si128(lo0, 8))))), d1), m1);
+                vlo = _mm256_sub_ps(_mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(_mm_srli_si128(lo0, 8))), d1), m1);
                 a1 = _mm256_fmadd_ps(vlo, _mm256_loadu_ps(xs + 8), a1);
-                vlo = _mm256_sub_ps(_mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(_mm_cvtsi64_si128(_mm_cvtsi128_si64(lo1)))), d1), m1);
+                vlo = _mm256_sub_ps(_mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(lo1)), d1), m1);
                 a0 = _mm256_fmadd_ps(vlo, _mm256_loadu_ps(xs + 16), a0);
-                vlo = _mm256_sub_ps(_mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(_mm_cvtsi64_si128(_mm_cvtsi128_si64(_mm_srli_si128(lo1, 8))))), d1), m1);
+                vlo = _mm256_sub_ps(_mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(_mm_srli_si128(lo1, 8))), d1), m1);
                 a1 = _mm256_fmadd_ps(vlo, _mm256_loadu_ps(xs + 24), a1);
                 // hi nibbles -> elements 32..63
-                __m256 vhi = _mm256_sub_ps(_mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(_mm_cvtsi64_si128(_mm_cvtsi128_si64(hi0)))), d2), m2);
+                __m256 vhi = _mm256_sub_ps(_mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(hi0)), d2), m2);
                 a2 = _mm256_fmadd_ps(vhi, _mm256_loadu_ps(xs + 32), a2);
-                vhi = _mm256_sub_ps(_mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(_mm_cvtsi64_si128(_mm_cvtsi128_si64(_mm_srli_si128(hi0, 8))))), d2), m2);
+                vhi = _mm256_sub_ps(_mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(_mm_srli_si128(hi0, 8))), d2), m2);
                 a3 = _mm256_fmadd_ps(vhi, _mm256_loadu_ps(xs + 40), a3);
-                vhi = _mm256_sub_ps(_mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(_mm_cvtsi64_si128(_mm_cvtsi128_si64(hi1)))), d2), m2);
+                vhi = _mm256_sub_ps(_mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(hi1)), d2), m2);
                 a2 = _mm256_fmadd_ps(vhi, _mm256_loadu_ps(xs + 48), a2);
-                vhi = _mm256_sub_ps(_mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(_mm_cvtsi64_si128(_mm_cvtsi128_si64(_mm_srli_si128(hi1, 8))))), d2), m2);
+                vhi = _mm256_sub_ps(_mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(_mm_srli_si128(hi1, 8))), d2), m2);
                 a3 = _mm256_fmadd_ps(vhi, _mm256_loadu_ps(xs + 56), a3);
             }
         }
@@ -394,14 +394,14 @@ MOKSHA_BOX void emit_deq_q4_K_batch(const TileOp& op, u32 t0, u32 tn) {
                 const __m128i lo1 = _mm256_extracti128_si256(lo, 1);
                 const __m128i hi0 = _mm256_castsi256_si128(hi);
                 const __m128i hi1 = _mm256_extracti128_si256(hi, 1);
-                _mm256_store_ps(dq[0], _mm256_sub_ps(_mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(_mm_cvtsi64_si128(_mm_cvtsi128_si64(lo0)))), d1), m1));
-                _mm256_store_ps(dq[1], _mm256_sub_ps(_mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(_mm_cvtsi64_si128(_mm_cvtsi128_si64(_mm_srli_si128(lo0, 8))))), d1), m1));
-                _mm256_store_ps(dq[2], _mm256_sub_ps(_mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(_mm_cvtsi64_si128(_mm_cvtsi128_si64(lo1)))), d1), m1));
-                _mm256_store_ps(dq[3], _mm256_sub_ps(_mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(_mm_cvtsi64_si128(_mm_cvtsi128_si64(_mm_srli_si128(lo1, 8))))), d1), m1));
-                _mm256_store_ps(dq[4], _mm256_sub_ps(_mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(_mm_cvtsi64_si128(_mm_cvtsi128_si64(hi0)))), d2), m2));
-                _mm256_store_ps(dq[5], _mm256_sub_ps(_mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(_mm_cvtsi64_si128(_mm_cvtsi128_si64(_mm_srli_si128(hi0, 8))))), d2), m2));
-                _mm256_store_ps(dq[6], _mm256_sub_ps(_mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(_mm_cvtsi64_si128(_mm_cvtsi128_si64(hi1)))), d2), m2));
-                _mm256_store_ps(dq[7], _mm256_sub_ps(_mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(_mm_cvtsi64_si128(_mm_cvtsi128_si64(_mm_srli_si128(hi1, 8))))), d2), m2));
+                _mm256_store_ps(dq[0], _mm256_sub_ps(_mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(lo0)), d1), m1));
+                _mm256_store_ps(dq[1], _mm256_sub_ps(_mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(_mm_srli_si128(lo0, 8))), d1), m1));
+                _mm256_store_ps(dq[2], _mm256_sub_ps(_mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(lo1)), d1), m1));
+                _mm256_store_ps(dq[3], _mm256_sub_ps(_mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(_mm_srli_si128(lo1, 8))), d1), m1));
+                _mm256_store_ps(dq[4], _mm256_sub_ps(_mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(hi0)), d2), m2));
+                _mm256_store_ps(dq[5], _mm256_sub_ps(_mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(_mm_srli_si128(hi0, 8))), d2), m2));
+                _mm256_store_ps(dq[6], _mm256_sub_ps(_mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(hi1)), d2), m2));
+                _mm256_store_ps(dq[7], _mm256_sub_ps(_mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(_mm_srli_si128(hi1, 8))), d2), m2));
                 __m256 wv[8];
                 for (int v = 0; v < 8; ++v) wv[v] = _mm256_load_ps(dq[v]);
                 for (u32 k = 0; k < tn; ++k) {
