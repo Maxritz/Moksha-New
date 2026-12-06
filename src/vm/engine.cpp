@@ -629,19 +629,30 @@ bool Engine::resolve_tensors(char* err, u64 err_len) {
                 std::snprintf(name, sizeof(name), "blk.%u.attn_k_norm.weight", l);
                 vector_from_tensor(gguf_.tensor(name), L.k_norm, hd);
             }
-            std::snprintf(name, sizeof(name), "blk.%u.ffn_gate.weight", l);
-            const GgufTensor* fg = gguf_.tensor(name);
-            std::snprintf(name, sizeof(name), "blk.%u.ffn_up.weight", l);
-            const GgufTensor* fu = gguf_.tensor(name);
-            std::snprintf(name, sizeof(name), "blk.%u.ffn_down.weight", l);
-            const GgufTensor* fd = gguf_.tensor(name);
-            if (!fg || !fu || !fd) return fail("missing dense FFN tensors (ffn_gate/up/down)");
-            const u32 ff = static_cast<u32>(fg->ne[1]);
-            if (!bind(fg, L.ffn_gate, cfg_.n_embd, ff, "ffn_gate") ||
-                !bind(fu, L.ffn_up, cfg_.n_embd, ff, "ffn_up") ||
-                !bind(fd, L.ffn_down, ff, cfg_.n_embd, "ffn_down")) return false;
-            L.has_dense_ffn = true;
-            if (ff > n_max_ff_) n_max_ff_ = ff;
+            if (cfg_.n_expert && l >= cfg_.leading_dense) {
+                // qwen35moe: routed experts (ExpertIndex) + optional shared expert.
+                std::snprintf(name, sizeof(name), "blk.%u.ffn_gate_inp.weight", l);
+                const GgufTensor* gi = gguf_.tensor(name);
+                if (!gi) return fail("missing ffn_gate_inp.weight (metadata says MoE)");
+                if (!bind(gi, L.gate_inp, cfg_.n_embd, cfg_.n_expert, "ffn_gate_inp")) return false;
+                std::snprintf(name, sizeof(name), "blk.%u.ffn_gate_inp.bias", l);
+                vector_from_tensor(gguf_.tensor(name), L.gate_inp_bias, cfg_.n_expert);
+                if (!bind_shexp(l, L)) return false;
+            } else {
+                std::snprintf(name, sizeof(name), "blk.%u.ffn_gate.weight", l);
+                const GgufTensor* fg = gguf_.tensor(name);
+                std::snprintf(name, sizeof(name), "blk.%u.ffn_up.weight", l);
+                const GgufTensor* fu = gguf_.tensor(name);
+                std::snprintf(name, sizeof(name), "blk.%u.ffn_down.weight", l);
+                const GgufTensor* fd = gguf_.tensor(name);
+                if (!fg || !fu || !fd) return fail("missing dense FFN tensors (ffn_gate/up/down)");
+                const u32 ff = static_cast<u32>(fg->ne[1]);
+                if (!bind(fg, L.ffn_gate, cfg_.n_embd, ff, "ffn_gate") ||
+                    !bind(fu, L.ffn_up, cfg_.n_embd, ff, "ffn_up") ||
+                    !bind(fd, L.ffn_down, cfg_.n_embd, ff, "ffn_down")) return false;
+                L.has_dense_ffn = true;
+                if (ff > n_max_ff_) n_max_ff_ = ff;
+            }
             continue;
         }
 

@@ -14,7 +14,7 @@ namespace {
 // listed below and rejected with its missing subsystem named.
 const char* kSupported[] = {"llama", "mistral",  "qwen2",    "qwen3",   "qwen2moe",
                            "qwen3moe", "mixtral", "olmoe", "gpt-oss", "deepseek2", "qwen35",
-                           "nemotron_h", "gptoss_moe"};
+                           "qwen35moe", "nemotron_h", "gptoss_moe"};
 
 struct ArchRequirement {
     const char* arch;
@@ -127,7 +127,11 @@ bool arch_resolve(const GgufFile& g, ModelConfig* cfg, char* err, u64 err_len) {
     if (!arch_u32(g, a, "embedding_length", &cfg->n_embd)) return fail("missing embedding_length", nullptr);
     if (!arch_u32(g, a, "attention.head_count", &cfg->n_head)) return fail("missing head_count", nullptr);
     if (!arch_u32(g, a, "attention.head_count_kv", &cfg->n_head_kv)) cfg->n_head_kv = cfg->n_head;
-    if (!arch_u32(g, a, "feed_forward_length", &cfg->n_ff)) return fail("missing feed_forward_length", nullptr);
+    if (!arch_u32(g, a, "feed_forward_length", &cfg->n_ff)) {
+        // qwen35moe names the routed width expert_feed_forward_length.
+        if (!arch_u32(g, a, "expert_feed_forward_length", &cfg->n_ff))
+            return fail("missing feed_forward_length", nullptr);
+    }
     if (!arch_u32(g, a, "expert_count", &cfg->n_expert)) cfg->n_expert = 0;
     if (!arch_u32(g, a, "expert_used_count", &cfg->n_expert_used)) cfg->n_expert_used = cfg->n_expert ? 1 : 0;
     if (!arch_u32(g, a, "expert_shared_count", &cfg->n_expert_shared)) cfg->n_expert_shared = 0;
@@ -162,6 +166,7 @@ bool arch_resolve(const GgufFile& g, ModelConfig* cfg, char* err, u64 err_len) {
     // qwen35/gpt-oss have an attention head_dim independent of n_embd/n_head, so
     // skip the divisibility check and derive head_dim from the tensors instead.
     const bool indep_head = std::strcmp(a, "qwen35") == 0 || std::strcmp(a, "qwen3_5") == 0 ||
+                            std::strcmp(a, "qwen35moe") == 0 ||
                             std::strcmp(a, "gpt-oss") == 0 || std::strcmp(a, "gptoss_moe") == 0 ||
                             std::strcmp(a, "nemotron_h") == 0;
     if (cfg->n_head == 0 || (!indep_head && cfg->n_embd % cfg->n_head != 0)) {
@@ -288,7 +293,8 @@ bool arch_resolve(const GgufFile& g, ModelConfig* cfg, char* err, u64 err_len) {
     }
     // qwen35 Gated DeltaNet hybrid. Prefer metadata, fall back to tensor shapes
     // (the shapes are always present for the recurrent layers).
-    if (std::strcmp(a, "qwen35") == 0 || std::strcmp(a, "qwen3_5") == 0) {
+    if (std::strcmp(a, "qwen35") == 0 || std::strcmp(a, "qwen3_5") == 0 ||
+        std::strcmp(a, "qwen35moe") == 0) {
         cfg->is_qwen35 = true;
         if (!arch_u32(g, a, "full_attention_interval", &cfg->full_attn_interval) ||
             cfg->full_attn_interval == 0)
