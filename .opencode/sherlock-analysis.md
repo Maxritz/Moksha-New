@@ -86,3 +86,26 @@
 ### ACTIONS
 - [x] Q4_K tile=8 -> prefill 8.3->9.3 (commit 75bb4b5)
 - [ ] 2-row blocking Q8_0 batch (8 FMA chains, halve x loads)
+
+## [RUN-005] 2026-12-07 MODE: HIGH TARGET: prefill (2-row blocking + GQA attention)
+### DELTA from RUN-004
+- 2-row blocking Q8_0 batch (8 FMA chains, halved x loads): gemm 0.822->0.682s
+- GQA batch attention (1 task per token,kv_head; 4x fewer KV loads): attn 0.181->0.108s
+- Llama-3.2-1B Q8_0 prefill: 183-188 -> 190-195 tok/s (+4-6%, stable 3x)
+- Qwen3-8B Q4_K prefill: 8.3 -> 8.9-9.3 (+8-12%)
+- greedy exact, full suite 9/9 PASSED
+
+### HYPOTHESES SETTLED
+| ID | Claim | Test | Result |
+|----|-------|------|--------|
+| H4 | int8-madd batch wins with 8-chain ILP | bench_madd 2row | FALSIFIED (0.75x, slower) |
+| H5 | 16-wide tile amortises dequant | tile=16 | FALSIFIED (spills 183->84) |
+| H6 | 2-row blocking fixes FMA latency | shipped | CONFIRMED (+9% gemm) |
+| H7 | GQA KV reuse cuts attention | shipped | CONFIRMED (-40% attn) |
+
+### NEXT (highest impact)
+- GEMM still 70% of prefill; cvt cost (24 int8->f32/block) dominates. Only a
+  fundamentally different weight layout (pre-converted f16 panel cached) or
+  the int8-madd with activation-quant (accuracy trade) remains.
+- Decode: Llama 22-23 tok/s vs 19 RAM ceiling (already above naive bound);
+  Qwen 8B Q4_K 4.1 vs 5.3 RAM ceiling (77%).
