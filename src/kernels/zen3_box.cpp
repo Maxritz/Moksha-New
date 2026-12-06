@@ -444,7 +444,6 @@ MOKSHA_BOX void emit_deq_q4_K_batch(const TileOp& op, u32 t0, u32 tn) {
     const block_q4_K* W = static_cast<const block_q4_K*>(op.w);
     const u32 nb = op.cols / QK_K;
     const u32 ys = op.ystride ? op.ystride : op.rows;
-    alignas(32) f32 dq[8][8];
     __m256 accv[kTileT];
     for (u32 r = 0; r < op.rows; ++r) {
         const block_q4_K* row = W + static_cast<u64>(r) * nb;
@@ -469,29 +468,28 @@ MOKSHA_BOX void emit_deq_q4_K_batch(const TileOp& op, u32 t0, u32 tn) {
                 const __m128i lo1 = _mm256_extracti128_si256(lo, 1);
                 const __m128i hi0 = _mm256_castsi256_si128(hi);
                 const __m128i hi1 = _mm256_extracti128_si256(hi, 1);
-                _mm256_store_ps(dq[0], _mm256_sub_ps(_mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(lo0)), d1), m1));
-                _mm256_store_ps(dq[1], _mm256_sub_ps(_mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(_mm_srli_si128(lo0, 8))), d1), m1));
-                _mm256_store_ps(dq[2], _mm256_sub_ps(_mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(lo1)), d1), m1));
-                _mm256_store_ps(dq[3], _mm256_sub_ps(_mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(_mm_srli_si128(lo1, 8))), d1), m1));
-                _mm256_store_ps(dq[4], _mm256_sub_ps(_mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(hi0)), d2), m2));
-                _mm256_store_ps(dq[5], _mm256_sub_ps(_mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(_mm_srli_si128(hi0, 8))), d2), m2));
-                _mm256_store_ps(dq[6], _mm256_sub_ps(_mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(hi1)), d2), m2));
-                _mm256_store_ps(dq[7], _mm256_sub_ps(_mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(_mm_srli_si128(hi1, 8))), d2), m2));
-                __m256 wv[8];
-                for (int v = 0; v < 8; ++v) wv[v] = _mm256_load_ps(dq[v]);
+                // Weights stay in registers (no dq[] store/reload round-trip).
+                const __m256 w0 = _mm256_sub_ps(_mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(lo0)), d1), m1);
+                const __m256 w1 = _mm256_sub_ps(_mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(_mm_srli_si128(lo0, 8))), d1), m1);
+                const __m256 w2 = _mm256_sub_ps(_mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(lo1)), d1), m1);
+                const __m256 w3 = _mm256_sub_ps(_mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(_mm_srli_si128(lo1, 8))), d1), m1);
+                const __m256 w4 = _mm256_sub_ps(_mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(hi0)), d2), m2);
+                const __m256 w5 = _mm256_sub_ps(_mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(_mm_srli_si128(hi0, 8))), d2), m2);
+                const __m256 w6 = _mm256_sub_ps(_mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(hi1)), d2), m2);
+                const __m256 w7 = _mm256_sub_ps(_mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(_mm_srli_si128(hi1, 8))), d2), m2);
                 for (u32 k = 0; k < tn; ++k) {
                     const u32 ti = t0 + k;
                     const f32* xrow = op.x + static_cast<u64>(ti) * op.cols +
                                       static_cast<u64>(b) * QK_K + chunk * 64;
                     __m256 acc = _mm256_setzero_ps();
-                    acc = _mm256_fmadd_ps(wv[0], _mm256_loadu_ps(xrow + 0), acc);
-                    acc = _mm256_fmadd_ps(wv[1], _mm256_loadu_ps(xrow + 8), acc);
-                    acc = _mm256_fmadd_ps(wv[2], _mm256_loadu_ps(xrow + 16), acc);
-                    acc = _mm256_fmadd_ps(wv[3], _mm256_loadu_ps(xrow + 24), acc);
-                    acc = _mm256_fmadd_ps(wv[4], _mm256_loadu_ps(xrow + 32), acc);
-                    acc = _mm256_fmadd_ps(wv[5], _mm256_loadu_ps(xrow + 40), acc);
-                    acc = _mm256_fmadd_ps(wv[6], _mm256_loadu_ps(xrow + 48), acc);
-                    acc = _mm256_fmadd_ps(wv[7], _mm256_loadu_ps(xrow + 56), acc);
+                    acc = _mm256_fmadd_ps(w0, _mm256_loadu_ps(xrow + 0), acc);
+                    acc = _mm256_fmadd_ps(w1, _mm256_loadu_ps(xrow + 8), acc);
+                    acc = _mm256_fmadd_ps(w2, _mm256_loadu_ps(xrow + 16), acc);
+                    acc = _mm256_fmadd_ps(w3, _mm256_loadu_ps(xrow + 24), acc);
+                    acc = _mm256_fmadd_ps(w4, _mm256_loadu_ps(xrow + 32), acc);
+                    acc = _mm256_fmadd_ps(w5, _mm256_loadu_ps(xrow + 40), acc);
+                    acc = _mm256_fmadd_ps(w6, _mm256_loadu_ps(xrow + 48), acc);
+                    acc = _mm256_fmadd_ps(w7, _mm256_loadu_ps(xrow + 56), acc);
                     const u32 orow = op.row0 + r;
                     accv[k] = _mm256_add_ps(accv[k], acc);
                 }
