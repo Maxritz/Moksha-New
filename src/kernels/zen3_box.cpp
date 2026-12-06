@@ -396,14 +396,23 @@ MOKSHA_BOX void emit_deq_q4_K(const TileOp& op, u32, u32) {
             const f32 dmin = half_to_float(row[b].dmin);
             const u8* q0 = row[b].qs;
             const f32* xb = op.x + static_cast<u64>(b) * QK_K;
+            // Branch-free extraction of all 8 (scale, min) pairs for this block
+            // (the scalar q4k_scale_min branch was a measurable hotspot).
+            const u8* sc8 = row[b].scales;
+            f32 dd1[8], mm1[8];
+            for (u32 j = 0; j < 4; ++j) {
+                dd1[j] = d * f32(sc8[j] & 63u);
+                mm1[j] = dmin * f32(sc8[j + 4] & 63u);
+            }
+            for (u32 j = 4; j < 8; ++j) {
+                dd1[j] = d * f32((sc8[j + 4] & 0x0Fu) | ((sc8[j - 4] >> 6) << 4));
+                mm1[j] = dmin * f32((sc8[j + 4] >> 4) | ((sc8[j] >> 6) << 4));
+            }
             for (u32 chunk = 0; chunk < 4; ++chunk) {
-                u8 scl = 0, ml = 0, sch = 0, mh = 0;
-                q4k_scale_min(static_cast<int>(chunk * 2), row[b].scales, &scl, &ml);      // lo
-                q4k_scale_min(static_cast<int>(chunk * 2 + 1), row[b].scales, &sch, &mh);  // hi
-                const __m256 d1 = _mm256_set1_ps(d * f32(scl));
-                const __m256 m1 = _mm256_set1_ps(dmin * f32(ml));
-                const __m256 d2 = _mm256_set1_ps(d * f32(sch));
-                const __m256 m2 = _mm256_set1_ps(dmin * f32(mh));
+                const __m256 d1 = _mm256_set1_ps(dd1[chunk * 2]);
+                const __m256 m1 = _mm256_set1_ps(mm1[chunk * 2]);
+                const __m256 d2 = _mm256_set1_ps(dd1[chunk * 2 + 1]);
+                const __m256 m2 = _mm256_set1_ps(mm1[chunk * 2 + 1]);
                 const __m256i raw = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(q0 + chunk * 32));
                 const __m256i lo = _mm256_and_si256(raw, _mm256_set1_epi8(0x0F));
                 const __m256i hi = _mm256_and_si256(_mm256_srli_epi16(raw, 4), _mm256_set1_epi8(0x0F));

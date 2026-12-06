@@ -28,7 +28,7 @@ struct Args {
     int top_k = 40;
     f32 top_p = 0.95f;
     u64 seed = 0x9E3779B97F4A7C15ull;
-    int threads = 1;
+    int threads = 0;   // 0 = auto (physical cores; 2x for K-quant models)
     bool paged = false;
     bool zero_copy = true;
     int slots = 0;
@@ -57,7 +57,7 @@ void usage() {
         "  --top-k N          top-k (default 40)\n"
         "  --top-p F          top-p (default 0.95)\n"
         "  --seed N           sampler seed\n"
-        "  --threads N        worker threads incl. caller (default 1)\n"
+        "  --threads N        worker threads incl. caller (default: auto)\n"
         "  --paged            stream experts through slot arena\n"
         "  --slots N          expert slots when paged\n"
         "  --copy             Regime B (copy experts into slots; implies --paged)\n"
@@ -343,7 +343,7 @@ int main(int argc, char** argv) {
     if (!parse(argc, argv, a)) return 2;
 
     moksha::EngineOpts o;
-    o.n_threads = static_cast<u32>(a.threads > 0 ? a.threads : 1);
+    o.n_threads = static_cast<u32>(a.threads > 0 ? a.threads : 0);
     o.paged = a.paged;
     o.zero_copy = a.zero_copy;
     o.slots = static_cast<u32>(a.slots > 0 ? a.slots : 0);

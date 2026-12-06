@@ -11,6 +11,7 @@
 #include <vector>
 
 #include "core/telemetry.h"
+#include "core/topology.h"
 #include "pal/pal.h"
 
 namespace moksha {
@@ -23,14 +24,16 @@ u64 align64(u64 v) { return (v + 63) / 64 * 64; }
 struct Prof {
     f64 router = 0, acquire = 0, gemv = 0, act = 0, acc = 0;
     f64 b_gemm = 0, b_attn = 0, b_tok = 0;  // batch-path split (forward_batch)
+    f64 dec_gemv = 0;                        // decode-path gemv total
     u64 calls = 0;
     ~Prof() {
         if (std::getenv("MOKSHA_PROFILE"))
             std::fprintf(stderr,
                          "PROFILE experts=%llu router=%.3fs acquire=%.3fs gemv=%.3fs "
-                         "act=%.3fs acc=%.3fs | batch gemm=%.3fs attn=%.3fs tok=%.3fs\n",
+                         "act=%.3fs acc=%.3fs | batch gemm=%.3fs attn=%.3fs tok=%.3fs | "
+                         "decode gemv=%.3fs\n",
                          static_cast<unsigned long long>(calls), router, acquire, gemv, act,
-                         acc, b_gemm, b_attn, b_tok);
+                         acc, b_gemm, b_attn, b_tok, dec_gemv);
     }
 };
 static Prof g_prof;
@@ -379,7 +382,35 @@ bool Engine::load(const char* path, const EngineOpts& opts, char* err, u64 err_l
     n_max_ff_ = dense ? cfg_.n_ff : experts_.n_ff();
     if (n_max_ff_ == 0) return fail(dense ? "invalid feed-forward width" : "invalid expert feed-forward width");
 
-    const u32 nt = std::max<u32>(1, std::min<u32>(opts.n_threads, 64));
+    // Auto thread count (opts.n_threads == 0): K-quant dense weights are
+    // dequant-compute-bound so their decode scales with SMT (measured Qwen3-8B
+    // Q4_K: 16t 3.20 -> 32t 4.06 tok/s), while Q8_0 decode is cache-bound and
+    // regresses on SMT (Llama 16t 21.9 -> 32t 18.5). Resolve HERE, before the
+    // per-worker buffers are sized, so they always match the pool width.
+    u32 nt;
+    if (opts.n_threads > 0) {
+        nt = std::min<u32>(opts.n_threads, 64u);
+    } else {
+        const Topology& topo = topology_detect();
+        const u32 logical = std::max<u32>(1, topo.n_cores);
+        const u32 phys = std::max<u32>(1, logical / 2);  // assume SMT (2 threads/core)
+        nt = phys;
+        // Peek the first layer's ffn_down quant type from the open GGUF.
+        if (cfg_.n_layer > 0) {
+            char nm[64];
+            std::snprintf(nm, sizeof(nm), "blk.0.ffn_down.weight");
+            const GgufTensor* t = gguf_.tensor(nm);
+            if (t) {
+                switch (static_cast<TensorType>(t->type)) {
+                    case TensorType::Q2_K: case TensorType::Q3_K: case TensorType::Q4_K:
+                    case TensorType::Q5_K: case TensorType::Q6_K: case TensorType::IQ4_XS:
+                        nt = std::min<u32>(logical, 32u);
+                        break;
+                    default: break;
+                }
+            }
+        }
+    }
     pool_.init(nt);
     // Build the kernel table (topology probe, ISA dispatch) now rather than on
     // the first matvec, so the decode path performs no one-time allocation.
@@ -1415,10 +1446,12 @@ bool Engine::resolve_tensors(char* err, u64 err_len) {
 
 void Engine::gemv(TensorType t, const void* w, const f32* x, f32* y, u32 rows, u32 cols) {
     if (rows == 0 || cols == 0) return;
+    const f64 _tg = prof_on() ? now_s() : 0.0;
     const u64 row_bytes = type_row_bytes(t, cols);
     const u64 work = static_cast<u64>(rows) * cols;
     if (pool_.size() <= 1 || work < 1ull << 17 || row_bytes == 0) {
         kern::matvec(t, w, x, y, rows, cols);
+        if (prof_on()) g_prof.dec_gemv += now_s() - _tg;
         return;
     }
     GemvJob job;
@@ -1433,6 +1466,7 @@ void Engine::gemv(TensorType t, const void* w, const f32* x, f32* y, u32 rows, u
     job.chunk = std::max<u32>(1, (rows + want - 1) / want);
     const u32 tasks = (rows + job.chunk - 1) / job.chunk;
     pool_.run(gemv_task, &job, tasks);
+    if (prof_on()) g_prof.dec_gemv += now_s() - _tg;
 }
 
 void Engine::gemm(TensorType t, const void* w, const f32* x, f32* y, u32 rows, u32 cols,
