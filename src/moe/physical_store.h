@@ -59,6 +59,10 @@ class PhysicalStore {
 
     // Returns a pointer to this expert's part payload, loading it if needed.
     const u8* acquire(u32 layer, u32 expert, u32 part);
+    // Pin/unpin a resident expert's slot so it is never chosen as an eviction
+    // victim. Used by the fused expert GEMV, which holds all k experts at once.
+    void pin(u32 layer, u32 expert);
+    void unpin(u32 layer, u32 expert);
     // Warms the given experts for a layer, reading across `pool` workers.
     void prefetch(u32 layer, const u32* experts, u32 n, ThreadPool* pool);
     // Declares the experts layer `layer` is about to need. Calls for the same
@@ -84,6 +88,7 @@ class PhysicalStore {
         u32 lfu = 0;      // hits, as of `stamp`; decayed lazily by slot_score()
         u64 stamp = 0;    // eviction clock value when `lfu` was last materialised
         bool valid = false;
+        bool pinned = false;  // held by the fused GEMV; never an eviction victim
         u8* mem = nullptr;
     };
 

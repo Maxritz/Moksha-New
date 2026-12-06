@@ -37,6 +37,14 @@ struct EngineOpts {
     // Compressed (Q4_0) KV ring: 7.1x smaller than FP32, dequantized on read.
     // Deterministic, so paged == resident still holds bit-for-bit.
     bool kv_compressed = false;
+    // Post-prefill expert warm-up: after the prompt is read, settle the experts
+    // it actually used into the slot ring once (may take seconds). Decode then
+    // runs on the resident hot set; only the cold tail touches disk. Cache-only:
+    // it changes which slots are populated, never what a forward pass computes.
+    bool warm = false;
+    // Ceiling (GiB) for the warm ring. Stingy: the ring is sized to the predicted
+    // hot set (sidecar popularity), capped by this. 0 = no cap beyond free RAM.
+    u32 warm_gb = 12;
 };
 
 struct EngineStats {
@@ -84,6 +92,8 @@ class Engine {
     u32 loop_end() const { return loop_end_; }
     u32 kv_slots() const { return kv_slots_; }
     bool want_logits() const { return want_logits_; }
+    u32 decode_expert_count() const { return dec_count_; }
+    f64 warm_seconds() const { return warm_s_; }
     u32 position() const { return pos_; }
     void reset();
 
@@ -177,10 +187,18 @@ class Engine {
     bool forward_nemotron_h(u32 token, u32 pos);
     void mamba2_layer(u32 l);
     bool forward_qwen4exp(u32 token, u32 pos);
+    // Settle the experts the prompt used into the slot ring (post-prefill).
+    void warm_experts();
     void fwht_transform(f32* x, u32 n);  // prism.hadamard activation rotation for input width n
     void fwht_inverse(f32* x, u32 n);    // inverse (FWHT then signs)
     u32 hadamard_sign_offset(u32 width) const;
     void gemv(TensorType t, const void* w, const f32* x, f32* y, u32 rows, u32 cols);
+    // Fused multi-expert GEMV: k experts share the input (gate_up) or have their
+    // own (down). One parallel job over all experts, expert-interleaved tasks.
+    void gemv_gate_up(TensorType tg, TensorType tu, const u8* const* wg, const u8* const* wu,
+                      const f32* x, f32* const* gu, f32* const* uu, u32 k, u32 rows, u32 cols);
+    void gemv_down(TensorType td, const u8* const* wd, const f32* const* x, f32* const* y, u32 k,
+                   u32 rows, u32 cols);
     void attention(u32 kv_slot, u32 pos, const f32* sinks);
     void attention_gemma4(u32 kv_slot, u32 pos, u32 hd, u32 nkv, u32 swa);
     void rope_gemma4(f32* v, u32 n_head, u32 hd, u32 pos, u32 l);
@@ -212,6 +230,19 @@ class Engine {
     u32* sidecar_hot_ = nullptr; // [n_layer * sidecar_n_] hot expert ids
     u32 sidecar_n_ = 0;
     bool want_logits_ = true;    // false while prefilling non-final tokens
+    // Post-prefill warm-up: experts the prompt selected, per layer. warm_map_ is
+    // a [n_layer * n_expert] bitmap marked during prefill; warm_experts() settles
+    // them into the ring once. The router is coherent across tokens, so decode
+    // reuses this set and only the cold tail reaches disk.
+    u8* warm_map_ = nullptr;
+    u32 warm_count_ = 0;
+    bool prefilling_ = false;
+    f64 warm_s_ = 0;
+    // Decode-phase distinct-expert census (diagnostic): proves whether the router
+    // is coherent across generated tokens (small set) or drifts (large set).
+    u8* dec_map_ = nullptr;
+    u32 dec_count_ = 0;
+    bool decoding_ = false;
     u32 n_rot_swa_ = 0;
     f32 rope_theta_swa_ = 0.0f;
     LogicalCache logical_;
@@ -236,6 +267,12 @@ class Engine {
     f32* uu_ = nullptr;
     f32* act_ = nullptr;
     f32* down_ = nullptr;
+    // Fused-expert GEMV buffers (per-expert slices): all k routed experts run as
+    // one parallel job so their page faults / cache misses overlap.
+    f32* gu2_ = nullptr;    // [kMaxRoute * n_max_ff_]
+    f32* uu2_ = nullptr;    // [kMaxRoute * n_max_ff_]
+    f32* act2_ = nullptr;   // [kMaxRoute * n_max_ff_]
+    f32* down2_ = nullptr;  // [kMaxRoute * n_embd]
     f32* moe_out_ = nullptr;
     f32* proj_ = nullptr;
     f32* router_ = nullptr;

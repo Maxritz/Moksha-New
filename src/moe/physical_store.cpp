@@ -140,6 +140,17 @@ void PhysicalStore::release_slot(u32 slot) {
         if (resident_ > 0) --resident_;
     }
     slots_[slot].valid = false;
+    slots_[slot].pinned = false;
+}
+
+void PhysicalStore::pin(u32 layer, u32 expert) {
+    const i64 s = find_slot(layer, expert);
+    if (s >= 0) slots_[s].pinned = true;
+}
+
+void PhysicalStore::unpin(u32 layer, u32 expert) {
+    const i64 s = find_slot(layer, expert);
+    if (s >= 0) slots_[s].pinned = false;
 }
 
 void PhysicalStore::hint(u32 layer, const u32* experts, u32 n) {
@@ -185,6 +196,7 @@ u32 PhysicalStore::pick_victim() {
     if (cfg_.evict == EvictPolicy::NextUse && hint_ && hint_set_) {
         for (u32 i = 0; i < cfg_.n_slots; ++i) {
             if (!slots_[i].valid) continue;
+            if (slots_[i].pinned) continue;
             if (slots_[i].layer == hint_layer_ && hint_[slots_[i].expert]) continue;
             consider(i);
         }
@@ -198,6 +210,7 @@ u32 PhysicalStore::pick_victim() {
     }
     for (u32 i = 0; i < cfg_.n_slots; ++i) {
         if (!slots_[i].valid) continue;
+        if (slots_[i].pinned) continue;
         consider(i);
     }
     return victim < cfg_.n_slots ? victim : 0;

@@ -95,6 +95,56 @@ void gemv_task(void* raw, u32 idx, u32) {
                  j->cols);
 }
 
+// Fused expert GEMV: task idx maps to expert e = idx % k, chunk c = idx / k, so
+// consecutive tasks are different experts (all k experts' misses overlap) while
+// each task is still one contiguous matvec over its expert's rows.
+struct GateUpJob {
+    TensorType tg = TensorType::Unknown;
+    TensorType tu = TensorType::Unknown;
+    const u8* const* wg = nullptr;
+    const u8* const* wu = nullptr;
+    const f32* x = nullptr;
+    f32* const* gu = nullptr;
+    f32* const* uu = nullptr;
+    u32 k = 0;
+    u32 rows = 0;
+    u32 cols = 0;
+    u32 chunk = 1;
+    u64 rb = 0;
+};
+
+void gate_up_task(void* raw, u32 idx, u32) {
+    GateUpJob* j = static_cast<GateUpJob*>(raw);
+    const u32 e = idx % j->k;
+    const u32 r0 = (idx / j->k) * j->chunk;
+    if (r0 >= j->rows) return;
+    const u32 nr = std::min(j->chunk, j->rows - r0);
+    kern::matvec(j->tg, j->wg[e] + static_cast<u64>(r0) * j->rb, j->x, j->gu[e] + r0, nr, j->cols);
+    kern::matvec(j->tu, j->wu[e] + static_cast<u64>(r0) * j->rb, j->x, j->uu[e] + r0, nr, j->cols);
+}
+
+struct DownJob {
+    TensorType td = TensorType::Unknown;
+    const u8* const* wd = nullptr;
+    const f32* const* x = nullptr;
+    f32* const* y = nullptr;
+    u32 k = 0;
+    u32 rows = 0;
+    u32 cols = 0;
+    u32 chunk = 1;
+    u64 rb = 0;
+};
+
+void down_task(void* raw, u32 idx, u32) {
+    DownJob* j = static_cast<DownJob*>(raw);
+    const u32 e = idx % j->k;
+    const u32 r0 = (idx / j->k) * j->chunk;
+    if (r0 >= j->rows) return;
+    const u32 nr = std::min(j->chunk, j->rows - r0);
+    kern::matvec(j->td, j->wd[e] + static_cast<u64>(r0) * j->rb, j->x[e], j->y[e] + r0, nr,
+                 j->cols);
+}
+
 struct AttnCtx {
     const f32* q = nullptr;
     const KvCache* kv = nullptr;
@@ -250,8 +300,24 @@ bool Engine::load(const char* path, const EngineOpts& opts, char* err, u64 err_l
     u32 slots = opts.slots;
     if (opts.paged && !opts.zero_copy) {
         if (slots == 0) {
-            const u64 budget = pal::mem_available_bytes() / 10;
-            const u64 s = slot_bytes ? budget / slot_bytes : 0;
+            // Expert-based sizing: the ring is sized to the expert working set,
+            // not an arbitrary fraction of RAM. Warm mode targets the prompt's
+            // hot set (n_layer * experts-used, with 2x headroom for drift); the
+            // cold tail streams from disk. Non-warm falls back to a RAM budget.
+            u64 s;
+            if (opts.warm && cfg_.n_expert_used) {
+                // Stingy: the switch is the budget; size the ring to it, never
+                // past the model. Provision up to the knee, not beyond.
+                u64 cap = opts.warm_gb ? (static_cast<u64>(opts.warm_gb) << 30) : ~0ull;
+                const u64 avail_cap = pal::mem_available_bytes() / 4;
+                if (avail_cap < cap) cap = avail_cap;
+                s = slot_bytes ? cap / slot_bytes : 0;
+                const u64 model = static_cast<u64>(cfg_.n_layer) * cfg_.n_expert;
+                if (s > model) s = model;
+            } else {
+                const u64 budget = pal::mem_available_bytes() / 10;
+                s = slot_bytes ? budget / slot_bytes : 0;
+            }
             slots = static_cast<u32>(std::min<u64>(s > 4096 ? 4096 : (s < 4 ? 4 : s), 4096));
         }
     }
@@ -485,6 +551,13 @@ bool Engine::load(const char* path, const EngineOpts& opts, char* err, u64 err_l
     gu_ = arena_.alloc_array<f32>(n_max_ff_);
     uu_ = arena_.alloc_array<f32>(n_max_ff_);
     act_ = arena_.alloc_array<f32>(n_max_ff_);
+    if (!dense) {
+        gu2_ = arena_.alloc_array<f32>(static_cast<u64>(kMaxRoute) * n_max_ff_);
+        uu2_ = arena_.alloc_array<f32>(static_cast<u64>(kMaxRoute) * n_max_ff_);
+        act2_ = arena_.alloc_array<f32>(static_cast<u64>(kMaxRoute) * n_max_ff_);
+        down2_ = arena_.alloc_array<f32>(static_cast<u64>(kMaxRoute) * cfg_.n_embd);
+        if (!gu2_ || !uu2_ || !act2_ || !down2_) return fail("out of arena for fused expert scratch");
+    }
     // Dense models have no experts; allocate one slot so the pointers stay valid
     // (arena allocations of size 0 return null).
     router_ = arena_.alloc_array<f32>(std::max<u32>(1, cfg_.n_expert));
@@ -505,6 +578,15 @@ bool Engine::load(const char* path, const EngineOpts& opts, char* err, u64 err_l
     for (u32 l = 0; l < cfg_.n_layer; ++l) {
         route_lists_[l] = arena_.alloc_array<u32>(kMaxRoute);
         if (!route_lists_[l]) return fail("out of arena for route tables");
+    }
+    // Post-prefill warm-up bitmap (one byte per (layer,expert)).
+    if (opts_.warm && !dense) {
+        warm_map_ = static_cast<u8*>(arena_.alloc0(
+            static_cast<u64>(cfg_.n_layer) * cfg_.n_expert, 64));
+        if (!warm_map_) return fail("out of arena for warm map");
+        dec_map_ = static_cast<u8*>(arena_.alloc0(
+            static_cast<u64>(cfg_.n_layer) * cfg_.n_expert, 64));
+        if (!dec_map_) return fail("out of arena for decode census");
     }
     std::memset(logits_, 0, static_cast<u64>(cfg_.n_vocab) * sizeof(f32));
 
@@ -1223,6 +1305,59 @@ void Engine::gemv(TensorType t, const void* w, const f32* x, f32* y, u32 rows, u
     pool_.run(gemv_task, &job, tasks);
 }
 
+void Engine::gemv_gate_up(TensorType tg, TensorType tu, const u8* const* wg,
+                          const u8* const* wu, const f32* x, f32* const* gu, f32* const* uu,
+                          u32 k, u32 rows, u32 cols) {
+    if (k == 0 || rows == 0 || cols == 0) return;
+    const u64 rb = type_row_bytes(tg, cols);
+    const u32 chunk = std::max<u32>(1, rows / (pool_.size() ? pool_.size() : 1));
+    const u32 tasks = k * ((rows + chunk - 1) / chunk);
+    if (pool_.size() <= 1 || static_cast<u64>(k) * rows * cols < (1ull << 17)) {
+        for (u32 e = 0; e < k; ++e) {
+            kern::matvec(tg, wg[e], x, gu[e], rows, cols);
+            kern::matvec(tu, wu[e], x, uu[e], rows, cols);
+        }
+        return;
+    }
+    GateUpJob job;
+    job.tg = tg;
+    job.tu = tu;
+    job.wg = wg;
+    job.wu = wu;
+    job.x = x;
+    job.gu = gu;
+    job.uu = uu;
+    job.k = k;
+    job.rows = rows;
+    job.cols = cols;
+    job.chunk = chunk;
+    job.rb = rb;
+    pool_.run(gate_up_task, &job, tasks);
+}
+
+void Engine::gemv_down(TensorType td, const u8* const* wd, const f32* const* x, f32* const* y,
+                       u32 k, u32 rows, u32 cols) {
+    if (k == 0 || rows == 0 || cols == 0) return;
+    const u64 rb = type_row_bytes(td, cols);
+    const u32 chunk = std::max<u32>(1, rows / (pool_.size() ? pool_.size() : 1));
+    const u32 tasks = k * ((rows + chunk - 1) / chunk);
+    if (pool_.size() <= 1 || static_cast<u64>(k) * rows * cols < (1ull << 17)) {
+        for (u32 e = 0; e < k; ++e) kern::matvec(td, wd[e], x[e], y[e], rows, cols);
+        return;
+    }
+    DownJob job;
+    job.td = td;
+    job.wd = wd;
+    job.x = x;
+    job.y = y;
+    job.k = k;
+    job.rows = rows;
+    job.cols = cols;
+    job.chunk = chunk;
+    job.rb = rb;
+    pool_.run(down_task, &job, tasks);
+}
+
 void Engine::attention(u32 kv_slot, u32 pos, const f32* sinks) {
     AttnCtx c;
     c.q = q_;
@@ -1402,48 +1537,104 @@ bool Engine::moe(u32 layer, const f32* xin) {
     const TensorType tu = experts_.tensor(layer, 1)->type;
     const TensorType td = experts_.tensor(layer, 2)->type;
 
+    // Read exactly this layer's width: layers may differ, and using the
+    // model-wide maximum here would read past the expert slab.
+    const u32 ff = experts_.n_ff_layer(layer);
+    // Fused acquire-all-then-compute needs k slots resident at once; a ring
+    // smaller than k would evict a just-acquired expert mid-use, so fall back
+    // to the serial per-expert path there (tiny test rings only).
+    const bool fuse = !store_.paged() || store_.zero_copy() || store_.slot_count() >= k;
+    if (!fuse) {
+        for (u32 i = 0; i < k; ++i) {
+            const u32 e = sel[i];
+            const f64 t_a0 = prof_on() ? now_s() : 0.0;
+            const u8* wg = store_.acquire(layer, e, 0);
+            const u8* wu = store_.acquire(layer, e, 1);
+            const u8* wd = store_.acquire(layer, e, 2);
+            if (prof_on()) g_prof.acquire += now_s() - t_a0;
+            if (!wg || !wu || !wd) return false;
+            const f64 t_g0 = prof_on() ? now_s() : 0.0;
+            gemv(tg, wg, xin, gu_, ff, cfg_.n_embd);
+            gemv(tu, wu, xin, uu_, ff, cfg_.n_embd);
+            if (prof_on()) g_prof.gemv += now_s() - t_g0;
+            if (L.gate_exps_bias.p) add_expert_bias(L.gate_exps_bias, e, gu_, ff);
+            if (L.up_exps_bias.p) add_expert_bias(L.up_exps_bias, e, uu_, ff);
+            if (gating == 3)
+                kern::swiglu_oai(act_, gu_, uu_, ff);
+            else
+                kern::swiglu(act_, gu_, uu_, ff);
+            if (prof_on()) g_prof.act += now_s() - t_g0;
+            const f64 t_d0 = prof_on() ? now_s() : 0.0;
+            gemv(td, wd, act_, down_, cfg_.n_embd, ff);
+            if (prof_on()) g_prof.gemv += now_s() - t_d0;
+            if (L.down_exps_bias.p) add_expert_bias(L.down_exps_bias, e, down_, cfg_.n_embd);
+            const f32 weight = w[i];
+            const f64 t_c0 = prof_on() ? now_s() : 0.0;
+            for (u32 d = 0; d < cfg_.n_embd; ++d) moe_out_[d] += weight * down_[d];
+            if (prof_on()) { g_prof.acc += now_s() - t_c0; ++g_prof.calls; }
+        }
+    } else {
+    // Acquire every routed expert's parts up front so the fused GEMV has all
+    // weight pointers and the experts' page faults overlap.
+    const u8* wg_[kMaxRoute];
+    const u8* wu_[kMaxRoute];
+    const u8* wd_[kMaxRoute];
+    f32* gu_p_[kMaxRoute];
+    f32* uu_p_[kMaxRoute];
+    f32* act_p_[kMaxRoute];
+    f32* down_p_[kMaxRoute];
+    const f64 t_a0 = prof_on() ? now_s() : 0.0;
     for (u32 i = 0; i < k; ++i) {
         const u32 e = sel[i];
-        const f64 t_a0 = prof_on() ? now_s() : 0.0;
-        const u8* wg = store_.acquire(layer, e, 0);
-        const u8* wu = store_.acquire(layer, e, 1);
-        const u8* wd = store_.acquire(layer, e, 2);
-        if (prof_on()) g_prof.acquire += now_s() - t_a0;
-        if (!wg || !wu || !wd) {
+        wg_[i] = store_.acquire(layer, e, 0);
+        wu_[i] = store_.acquire(layer, e, 1);
+        wd_[i] = store_.acquire(layer, e, 2);
+        if (!wg_[i] || !wu_[i] || !wd_[i]) {
             // A rejected part means the expert index is inconsistent. Abort the
             // token instead of summing a partial set and returning plausible
             // but wrong logits.
             return false;
         }
-        // Read exactly this layer's width: layers may differ, and using the
-        // model-wide maximum here would read past the expert slab.
-        const u32 ff = experts_.n_ff_layer(layer);
-        const f64 t_g0 = prof_on() ? now_s() : 0.0;
-        gemv(tg, wg, xin, gu_, ff, cfg_.n_embd);
-        gemv(tu, wu, xin, uu_, ff, cfg_.n_embd);
-        if (prof_on()) g_prof.gemv += now_s() - t_g0;
-        // gpt-oss: add this expert's gate/up bias vectors.
-        if (L.gate_exps_bias.p)
-            add_expert_bias(L.gate_exps_bias, e, gu_, ff);
-        if (L.up_exps_bias.p)
-            add_expert_bias(L.up_exps_bias, e, uu_, ff);
+        gu_p_[i] = gu2_ + static_cast<u64>(i) * n_max_ff_;
+        uu_p_[i] = uu2_ + static_cast<u64>(i) * n_max_ff_;
+        act_p_[i] = act2_ + static_cast<u64>(i) * n_max_ff_;
+        down_p_[i] = down2_ + static_cast<u64>(i) * cfg_.n_embd;
+        store_.pin(layer, e);  // hold it: the next acquire must not evict it
+    }
+    if (prof_on()) g_prof.acquire += now_s() - t_a0;
+    // Fused gate+up GEMV: all k experts in one parallel job (shared input xin).
+    const f64 t_g0 = prof_on() ? now_s() : 0.0;
+    gemv_gate_up(tg, tu, wg_, wu_, xin, gu_p_, uu_p_, k, ff, cfg_.n_embd);
+    if (prof_on()) g_prof.gemv += now_s() - t_g0;
+    // Per-expert gate/up bias + activation.
+    const f64 t_act0 = prof_on() ? now_s() : 0.0;
+    for (u32 i = 0; i < k; ++i) {
+        const u32 e = sel[i];
+        if (L.gate_exps_bias.p) add_expert_bias(L.gate_exps_bias, e, gu_p_[i], ff);
+        if (L.up_exps_bias.p) add_expert_bias(L.up_exps_bias, e, uu_p_[i], ff);
         if (gating == 3)  // gpt-oss SOFTMAX_WEIGHT -> OAI clamped SwiGLU
-            kern::swiglu_oai(act_, gu_, uu_, ff);
+            kern::swiglu_oai(act_p_[i], gu_p_[i], uu_p_[i], ff);
         else
-            kern::swiglu(act_, gu_, uu_, ff);
-        if (prof_on()) g_prof.act += now_s() - t_g0;
-        const f64 t_d0 = prof_on() ? now_s() : 0.0;
-        gemv(td, wd, act_, down_, cfg_.n_embd, ff);
-        if (prof_on()) g_prof.gemv += now_s() - t_d0;
-        if (L.down_exps_bias.p)
-            add_expert_bias(L.down_exps_bias, e, down_, cfg_.n_embd);
+            kern::swiglu(act_p_[i], gu_p_[i], uu_p_[i], ff);
+    }
+    if (prof_on()) g_prof.act += now_s() - t_act0;
+    // Fused down GEMV: all k experts in one parallel job (per-expert input act).
+    const f64 t_d0 = prof_on() ? now_s() : 0.0;
+    gemv_down(td, wd_, act_p_, down_p_, k, cfg_.n_embd, ff);
+    if (prof_on()) g_prof.gemv += now_s() - t_d0;
+    // Down bias + weighted accumulate.
+    const f64 t_c0 = prof_on() ? now_s() : 0.0;
+    for (u32 i = 0; i < k; ++i) {
+        const u32 e = sel[i];
+        if (L.down_exps_bias.p) add_expert_bias(L.down_exps_bias, e, down_p_[i], cfg_.n_embd);
         const f32 weight = w[i];
-        const f64 t_c0 = prof_on() ? now_s() : 0.0;
-        for (u32 d = 0; d < cfg_.n_embd; ++d) moe_out_[d] += weight * down_[d];
-        if (prof_on()) {
-            g_prof.acc += now_s() - t_c0;
-            ++g_prof.calls;
-        }
+        for (u32 d = 0; d < cfg_.n_embd; ++d) moe_out_[d] += weight * down_p_[i][d];
+    }
+    if (prof_on()) {
+        g_prof.acc += now_s() - t_c0;
+        g_prof.calls += k;
+    }
+    for (u32 i = 0; i < k; ++i) store_.unpin(layer, sel[i]);
     }
 
     if (L.has_shexp) {
@@ -1473,6 +1664,20 @@ bool Engine::moe(u32 layer, const f32* xin) {
     logical_.record(layer, sel, k);
     route_counts_[layer] = k;
     if (route_lists_[layer]) std::memcpy(route_lists_[layer], sel, k * sizeof(u32));
+    // Post-prefill warm-up: record the experts this prompt token selected.
+    if (prefilling_ && warm_map_) {
+        u8* wm = warm_map_ + static_cast<u64>(layer) * cfg_.n_expert;
+        for (u32 i = 0; i < k; ++i) {
+            if (!wm[sel[i]]) { wm[sel[i]] = 1; ++warm_count_; }
+        }
+    }
+    // Decode census: distinct experts per layer across generated tokens.
+    if (decoding_ && dec_map_) {
+        u8* dm = dec_map_ + static_cast<u64>(layer) * cfg_.n_expert;
+        for (u32 i = 0; i < k; ++i) {
+            if (!dm[sel[i]]) { dm[sel[i]] = 1; ++dec_count_; }
+        }
+    }
     pred_n_ = logical_.predict(layer + 1, pred_, kMaxRoute);
     return true;
 }
@@ -2292,6 +2497,7 @@ bool Engine::eval(u32 token, u32 pos) {
         return false;
     }
     const f64 t0 = now_s();
+    decoding_ = true;
     const bool ok = forward(token, pos);
     stats_.decode_s += now_s() - t0;
     return ok;
@@ -2314,6 +2520,7 @@ bool Engine::prefill(const u32* ids, u32 n, char* err, u64 err_len) {
         return false;
     }
     const f64 t0 = now_s();
+    prefilling_ = true;
     for (u32 i = 0; i < n; ++i) {
         want_logits_ = (i + 1 == n);  // only the last prefill token needs logits
         if (!forward(ids[i], pos_)) {
@@ -2321,10 +2528,37 @@ bool Engine::prefill(const u32* ids, u32 n, char* err, u64 err_len) {
             return false;
         }
     }
+    prefilling_ = false;
     want_logits_ = true;  // generation reads logits again
+    // Settle the prompt's experts into the ring once (the "10 second" step):
+    // decode then round-robins resident experts and only the cold tail hits disk.
+    if (opts_.warm) warm_experts();
     stats_.prefill_s += now_s() - t0;
     telemetry().event("prefill", "tokens", static_cast<f64>(n));
     return true;
+}
+
+// Post-prefill expert warm-up. Loads every expert the prompt selected into free
+// slots (parallel, via the store's prefetch), so the hot set is resident before
+// the first decode token. Cache-only: it changes slot population, never results.
+void Engine::warm_experts() {
+    if (!warm_map_ || !store_.paged() || store_.zero_copy()) return;
+    const f64 t0 = now_s();
+    u32* list = arena_.alloc_array<u32>(cfg_.n_expert);
+    if (!list) return;
+    for (u32 l = 0; l < cfg_.n_layer; ++l) {
+        const u8* wm = warm_map_ + static_cast<u64>(l) * cfg_.n_expert;
+        u32 n = 0;
+        for (u32 e = 0; e < cfg_.n_expert; ++e)
+            if (wm[e]) list[n++] = e;
+        if (n) store_.prefetch(l, list, n, &pool_);
+    }
+    warm_s_ = now_s() - t0;
+    const f64 gib = 1024.0 * 1024.0 * 1024.0;
+    std::fprintf(stderr,
+                 "[warm] experts=%u (%.2f GiB) settle=%.2fs | resident=%.2f GiB slots=%u\n",
+                 warm_count_, static_cast<f64>(warm_count_) * store_.slot_bytes() / gib, warm_s_,
+                 static_cast<f64>(store_.resident_bytes()) / gib, store_.slot_count());
 }
 
 void Engine::reset() {
@@ -2332,6 +2566,11 @@ void Engine::reset() {
     pred_n_ = 0;
     kv_.reset();
     logical_.reset();
+    if (warm_map_) {
+        std::memset(warm_map_, 0, static_cast<u64>(cfg_.n_layer) * cfg_.n_expert);
+        warm_count_ = 0;
+        warm_s_ = 0;
+    }
 }
 
 u32 Engine::last_routes(u32 layer, const u32** routes) const {

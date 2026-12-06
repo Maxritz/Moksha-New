@@ -42,6 +42,8 @@ struct Args {
     int loop_end = 0;
     bool evict_lfu = true;
     bool kv_compressed = false;
+    bool warm = false;
+    int warm_gb = 12;
 };
 
 void usage() {
@@ -110,6 +112,13 @@ bool parse(int argc, char** argv, Args& a) {
         } else if (k == "--copy") {
             a.zero_copy = false;
             a.paged = true;  // copy mode only exists while streaming through slots
+        } else if (k == "--warm") {
+            a.warm = true;
+            a.zero_copy = false;  // warm-up settles experts into slots
+            a.paged = true;
+        } else if (k == "--warm-gb") {
+            const char* v = next("--warm-gb");
+            if (v) a.warm_gb = std::atoi(v);
         } else if (k == "--slots") {
             const char* v = next("--slots");
             if (v) a.slots = std::atoi(v);
@@ -194,6 +203,12 @@ void print_info(moksha::Engine& e) {
                     e.store().eviction() == moksha::EvictPolicy::NextUse ? "next-use" : "lfu");
     }
     std::printf("\n");
+    if (e.decode_expert_count())
+        std::printf("  census    decode distinct experts %u (%.2f GiB) | warm settle %.2fs\n",
+                    e.decode_expert_count(),
+                    static_cast<double>(e.decode_expert_count()) * e.store().slot_bytes() /
+                        (1024.0 * 1024.0 * 1024.0),
+                    e.warm_seconds());
     std::printf("  memory    arena %.1f MiB | kv %.1f MiB | payload %.1f MiB\n",
                 static_cast<double>(s.arena_bytes) / (1024.0 * 1024.0),
                 static_cast<double>(s.kv_bytes) / (1024.0 * 1024.0),
@@ -306,6 +321,12 @@ bool generate(moksha::Engine& e, moksha::Sampler& s, const std::string& prompt, 
                     static_cast<double>(emitted) / dt,
                     1000.0 * dt / static_cast<double>(emitted));
     }
+    if (e.decode_expert_count())
+        std::fprintf(stderr, "[census] decode distinct experts %u (%.2f GiB) | warm %.2fs\n",
+                     e.decode_expert_count(),
+                     static_cast<double>(e.decode_expert_count()) * e.store().slot_bytes() /
+                         (1024.0 * 1024.0 * 1024.0),
+                     e.warm_seconds());
     return true;
 }
 
@@ -327,6 +348,8 @@ int main(int argc, char** argv) {
     o.loop_end = static_cast<u32>(a.loop_end > 0 ? a.loop_end : 0);
     o.evict = a.evict_lfu ? moksha::EvictPolicy::Lfu : moksha::EvictPolicy::NextUse;
     o.kv_compressed = a.kv_compressed;
+    o.warm = a.warm;
+    o.warm_gb = static_cast<u32>(a.warm_gb > 0 ? a.warm_gb : 0);
 
     if (a.inspect) return inspect_file(a.model);
 
