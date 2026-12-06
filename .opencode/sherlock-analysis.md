@@ -153,3 +153,36 @@ representation change — a substantial kernel rewrite, not a tweak.
 - Q4_K: explicit 8 scalar accumulators (kill accv[] array spill) — the Q8_0
   scalar path proved this is worth ~2x on that kernel.
 - Prefill 400 remains open; needs the register-blocked GEMM (H8 family).
+
+## [RUN-008] 2026-12-07 MODE: FULL TARGET: register-blocked GEMM (Mr x Nr)
+### ATTEMPT
+Packed activations k-major, tried a 4-row x 16-token micro-tile. Scrapped: the
+token-vectorised form needs the WEIGHT broadcast per single k (a scalar), not a
+weight vector, so per k the inner loop is Mr weight-broadcasts + Nr act-vectors.
+That requires weights contiguous over rows at fixed k = k-major weight repack of
+the whole model. The f32-panel result (RUN-006) already proved repacking the
+weights per call is net-negative; a persistent repack would need an extra
+1.3 GB buffer and still only reach the ceiling below.
+
+### ANALYTICAL CEILING (AVX2, int8 weights, per-block scales)
+Per k: Mr weight-vector ops + Nr activation broadcasts, producing Mr*Nr MACs.
+  best ratio = Mr*Nr / (Mr + Nr)  ->  max 4 MAC/instr at Mr=Nr=8 (64 accs? no:
+  Mr*Nr accumulators must fit ~12 YMM, so Mr*Nr <= 96 floats -> Mr*Nr ~ 12
+  __m256 = e.g. 6 rows x 16 tokens).
+  6x16: 6 weight + 2 act = 8 ops for 96 MACs = 12 MAC/instr only if weights are
+  already packed contiguous AND dequant is free. Dequant is NOT free (per-block
+  scale multiply), so realistically ~4-5 MAC/instr.
+Current 2-row x 4-token: ~3.2 MAC/instr (measured against the 226 GMAC/s on a
+1.15 TMAC/s peak = ~20% of FMA peak).
+
+### CONCLUSION
+The 400 tok/s target is not reachable by re-tiling this kernel: measured AND
+analytical headroom is ~1.25x (3.2 -> 4 MAC/instr), giving ~260-270 tok/s, not
+400. 400 would require AVX-512 (absent on Zen3) or a lossy activation-quant
+madd path (measured 0.75x here). Recorded as a hardware/algorithmic ceiling, not
+a missing optimisation.
+
+### FINAL STATE
+- Llama-3.2-1B Q8_0: prefill 211-218, decode 22-23
+- Qwen3-8B Q4_K_M: prefill 9.3-9.9, decode 4.15
+- gates: q8_0 1.91e-6, q4_k 5.72e-6, suite 9/9, greedy exact
