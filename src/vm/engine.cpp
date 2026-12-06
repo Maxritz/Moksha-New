@@ -225,15 +225,15 @@ void attn_task(void* raw, u32 h, u32 worker) {
     }
 }
 
-// Flattened batch attention: one task per (token, head), so a single pool_.run
-// parallelises across BOTH the nt prompt tokens and the heads (nt separate runs
-// only parallelised heads and left the per-token work serial -> no scaling).
+// Flattened batch attention: one task per (token, KV head). With GQA the `rep`
+// query heads sharing a KV head reuse the same K/V rows -> rep x fewer KV loads
+// (the KV traffic is the dominant attention cost on prefill).
 struct BatchAttnCtx {
     const f32* bq = nullptr;    // [nt * q_dim]
     f32* battn = nullptr;       // [nt * q_dim]
     const KvCache* kv = nullptr;
     u32 kv_slot = 0, pos0 = 0, nt = 0;
-    f32* scores = nullptr;      // per-worker * n_ctx
+    f32* scores = nullptr;      // per-worker * rep * (n_ctx+1)
     f32* kbuf = nullptr;        // per-worker * hd
     f32* vbuf = nullptr;
     const f32* sinks = nullptr;
@@ -244,30 +244,49 @@ struct BatchAttnCtx {
 
 void attn_batch_task(void* raw, u32 idx, u32 worker) {
     BatchAttnCtx* c = static_cast<BatchAttnCtx*>(raw);
-    const u32 h = idx % c->n_head;
-    const u32 t = idx / c->n_head;
-    const u32 rep = c->n_head / (c->n_head_kv ? c->n_head_kv : 1);
-    const u32 kvh = h / (rep ? rep : 1);
-    const f32* qh = c->bq + static_cast<u64>(t) * c->q_dim + static_cast<u64>(h) * c->hd;
-    f32* sc = c->scores + static_cast<u64>(worker) * c->n_ctx;
+    const u32 nkv = c->n_head_kv ? c->n_head_kv : c->n_head;
+    const u32 kvh = idx % nkv;
+    const u32 t = idx / nkv;
+    const u32 rep = c->n_head / nkv;
+    const u32 H = c->n_ctx + 1;
+    // One score row of length n_ctx per query head this task owns.
+    f32* sc = c->scores + static_cast<u64>(worker) * rep * H;
     f32* kb = c->kbuf + static_cast<u64>(worker) * c->hd;
     f32* vb = c->vbuf + static_cast<u64>(worker) * c->hd;
     const u32 pos = c->pos0 + t;
     const u32 n = pos + 1;
     const u32 t0 = (c->swa && n > c->swa) ? (n - c->swa) : 0;
+    const u32 m = (n - t0) + (c->sinks ? 1u : 0u);
+    // First pass: scores for all rep heads, loading each K row once.
     for (u32 tt = t0; tt < n; ++tt) {
         c->kv->load_k(c->kv_slot, tt, kvh, kb);
-        sc[tt] = kern::dot_f32(qh, kb, c->hd) * c->scale;
+        for (u32 r = 0; r < rep; ++r) {
+            const u32 h = kvh * rep + r;
+            const f32* qh = c->bq + static_cast<u64>(t) * c->q_dim + static_cast<u64>(h) * c->hd;
+            sc[static_cast<u64>(r) * H + tt] = kern::dot_f32(qh, kb, c->hd) * c->scale;
+        }
     }
-    u32 m = n - t0;
-    if (c->sinks) { sc[n] = c->sinks[h]; ++m; }
-    kern::softmax_inplace(sc + t0, m);
-    f32* oh = c->battn + static_cast<u64>(t) * c->q_dim + static_cast<u64>(h) * c->hd;
-    for (u32 i = 0; i < c->hd; ++i) oh[i] = 0.0f;
+    for (u32 r = 0; r < rep; ++r) {
+        const u32 h = kvh * rep + r;
+        f32* sr = sc + static_cast<u64>(r) * H;
+        if (c->sinks) sr[n] = c->sinks[h];
+        kern::softmax_inplace(sr + t0, m);
+    }
+    // Second pass: weighted V sum, again loading each V row once for all reps.
+    for (u32 r = 0; r < rep; ++r) {
+        const u32 h = kvh * rep + r;
+        f32* oh = c->battn + static_cast<u64>(t) * c->q_dim + static_cast<u64>(h) * c->hd;
+        for (u32 i = 0; i < c->hd; ++i) oh[i] = 0.0f;
+    }
     for (u32 tt = t0; tt < n; ++tt) {
-        const f32 w = sc[tt];
         c->kv->load_v(c->kv_slot, tt, kvh, vb);
-        for (u32 i = 0; i < c->hd; ++i) oh[i] += w * vb[i];
+        for (u32 r = 0; r < rep; ++r) {
+            const u32 h = kvh * rep + r;
+            const f32 w = sc[static_cast<u64>(r) * H + tt];
+            if (w == 0.0f) continue;
+            f32* oh = c->battn + static_cast<u64>(t) * c->q_dim + static_cast<u64>(h) * c->hd;
+            for (u32 i = 0; i < c->hd; ++i) oh[i] += w * vb[i];
+        }
     }
 }
 
@@ -650,6 +669,11 @@ bool Engine::load(const char* path, const EngineOpts& opts, char* err, u64 err_l
     used_ = arena_.alloc_array<u8>(std::max<u32>(1, cfg_.n_expert));
     logits_ = arena_.alloc_array<f32>(cfg_.n_vocab);
     scores_ = arena_.alloc_array<f32>(static_cast<u64>(n_ctx_ + 1) * nt);  // +1 for sink logit
+    // Batch-attention scores: per worker, `rep` query heads each with n_ctx+1.
+    {
+        const u32 rep = cfg_.n_head / std::max<u32>(1, cfg_.n_head_kv);
+        bscores_ = arena_.alloc_array<f32>(static_cast<u64>(n_ctx_ + 1) * rep * nt);
+    }
     kbuf_ = arena_.alloc_array<f32>(static_cast<u64>(nt) * cfg_.n_head_dim);
     vbuf_ = arena_.alloc_array<f32>(static_cast<u64>(nt) * cfg_.n_head_dim);
     // Batched-prefill panels (dense standard decoders only). Sized to the batch
@@ -726,7 +750,7 @@ void Engine::unload() {
     x_ = xb_ = proj_ = moe_out_ = down_ = q_ = k_ = v_ = attn_ = nullptr;
     gu_ = uu_ = act_ = router_ = nullptr;
     used_ = nullptr;
-    logits_ = scores_ = nullptr;
+    logits_ = scores_ = bscores_ = nullptr;
     kbuf_ = vbuf_ = nullptr;
     bx_ = bxb_ = bq_ = bk_ = bv_ = battn_ = bproj_ = bgu_ = buu_ = bact_ = bdown_ = nullptr;
     pred_ = nullptr;
@@ -2591,7 +2615,7 @@ void Engine::attention_batch(u32 kv_slot, u32 pos0, u32 nt, const f32* sinks) {
     c.kv_slot = kv_slot;
     c.pos0 = pos0;
     c.nt = nt;
-    c.scores = scores_;
+    c.scores = bscores_;
     c.kbuf = kbuf_;
     c.vbuf = vbuf_;
     c.sinks = sinks;
@@ -2602,7 +2626,8 @@ void Engine::attention_batch(u32 kv_slot, u32 pos0, u32 nt, const f32* sinks) {
     c.swa = cfg_.n_swa;
     c.scale = 1.0f / std::sqrt(static_cast<f32>(cfg_.n_head_dim));
     c.q_dim = q_dim_;
-    pool_.run(attn_batch_task, &c, nt * cfg_.n_head);
+    const u32 nkv = cfg_.n_head_kv ? cfg_.n_head_kv : cfg_.n_head;
+    pool_.run(attn_batch_task, &c, nt * nkv);
 }
 
 // Batched prefill for the standard dense decoder. Processes nt tokens together:

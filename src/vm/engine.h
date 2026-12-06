@@ -303,6 +303,7 @@ class Engine {
     u8* used_ = nullptr;
     f32* logits_ = nullptr;
     f32* scores_ = nullptr;
+    f32* bscores_ = nullptr;  // batch attention: per-worker * rep * (n_ctx+1)
     u32* pred_ = nullptr;
     u32 pred_n_ = 0;
     u32 ** route_lists_ = nullptr;
