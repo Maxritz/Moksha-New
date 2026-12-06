@@ -236,20 +236,22 @@ MOKSHA_AVX2 void gemv_q6_K(const void* w, const f32* x, f32* y, u32 rows, u32 co
     const __m128i m0f = _mm_set1_epi8(0x0F);
     const __m128i m3 = _mm_set1_epi8(0x03);
     const __m256i sub32 = _mm256_set1_epi32(32);
-    f32 tmp[QK_K];
+    // Fused dequant+FMA: 4 accumulators, no tmp[] store/reload round-trip.
     for (u32 r = 0; r < rows; ++r) {
         const block_q6_K* row = W + static_cast<u64>(r) * nb;
-        __m256 acc = _mm256_setzero_ps();
+        __m256 a0 = _mm256_setzero_ps(), a1 = _mm256_setzero_ps();
+        __m256 a2 = _mm256_setzero_ps(), a3 = _mm256_setzero_ps();
         for (u32 b = 0; b < nb; ++b) {
             const f32 d = half_to_float(row[b].d);
             const u8* ql0 = row[b].ql;
             const u8* qh0 = row[b].qh;
             const i8* sc0 = row[b].scales;
+            const f32* xb = x + static_cast<u64>(b) * QK_K;
             for (u32 half = 0; half < 2; ++half) {
                 const u8* ql = ql0 + half * 64;
                 const u8* qh = qh0 + half * 32;
                 const i8* sc = sc0 + half * 8;
-                f32* yh = tmp + half * 128;
+                const f32* xh = xb + half * 128;
                 for (u32 l = 0; l < 32; l += 8) {
                     const u32 is = l / 16;
                     const __m128i qlA = _mm_loadl_epi64(reinterpret_cast<const __m128i*>(ql + l));
@@ -267,17 +269,14 @@ MOKSHA_AVX2 void gemv_q6_K(const void* w, const f32* x, f32* y, u32 rows, u32 co
                     const __m256 f2 = _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_sub_epi32(_mm256_cvtepu8_epi32(q2), sub32)), _mm256_set1_ps(d * f32(sc[is + 2])));
                     const __m256 f3 = _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_sub_epi32(_mm256_cvtepu8_epi32(q3), sub32)), _mm256_set1_ps(d * f32(sc[is + 4])));
                     const __m256 f4 = _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_sub_epi32(_mm256_cvtepu8_epi32(q4), sub32)), _mm256_set1_ps(d * f32(sc[is + 6])));
-                    _mm256_storeu_ps(yh + l, f1);
-                    _mm256_storeu_ps(yh + l + 32, f2);
-                    _mm256_storeu_ps(yh + l + 64, f3);
-                    _mm256_storeu_ps(yh + l + 96, f4);
+                    a0 = _mm256_fmadd_ps(f1, _mm256_loadu_ps(xh + l), a0);
+                    a1 = _mm256_fmadd_ps(f2, _mm256_loadu_ps(xh + l + 32), a1);
+                    a2 = _mm256_fmadd_ps(f3, _mm256_loadu_ps(xh + l + 64), a2);
+                    a3 = _mm256_fmadd_ps(f4, _mm256_loadu_ps(xh + l + 96), a3);
                 }
             }
-            const f32* xb = x + static_cast<u64>(b) * QK_K;
-            for (u32 i = 0; i < QK_K; i += 8)
-                acc = _mm256_fmadd_ps(_mm256_loadu_ps(tmp + i), _mm256_loadu_ps(xb + i), acc);
         }
-        y[r] = hsum256(acc);
+        y[r] = hsum256(_mm256_add_ps(_mm256_add_ps(a0, a1), _mm256_add_ps(a2, a3)));
     }
 }
 
