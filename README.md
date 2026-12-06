@@ -155,23 +155,37 @@ Neither rule can change an output: they only decide which bytes occupy a slot.
 ## Architecture support
 
 Executable today (llama-style decoder: full attention + dense FFN + top-k MoE FFN):
-`llama`, `mistral`, `qwen2`, `qwen3`, `qwen2moe`, `qwen3moe`, `mixtral`, `olmoe`,
-plus unlisted families that follow the same `blk.N.*` tensor naming. Only `llama`,
-`qwen2moe` (Qwen2.5-MoE) and `qwen3moe` (Tiny-Moe) have been run on real files
-here: `mistral`, `qwen2`, `qwen3`, `mixtral` and `olmoe` are mapped but
-unexercised, and split (2D) expert tensors are not implemented.
+`llama`, `mistral`, `mistral3`, `qwen2`, `qwen3`, `qwen2moe`, `qwen3moe`, `mixtral`,
+`olmoe`, `gpt-oss`, `deepseek2`, `qwen35`, `qwen35moe`, `nemotron_h`, `bitnet`,
+`qwen4exp`, `gptoss_moe`, plus unlisted families that follow the same `blk.N.*` tensor
+naming. Verified on real files here: `llama`, `qwen2moe`, `qwen3moe`, `qwen35`
+(Qwen3.5-0.8B) and `gpt-oss` (120b, greedy parity with llama.cpp); the rest are
+implemented but not re-run in this session, and split (2D) expert tensors are not
+implemented.
 
 Recognised but **not executable** — the loader fails with a specific message
 rather than miscomputing:
 
 | Family | Missing subsystem |
 |---|---|
-| `qwen3next`, `qwen35`, `qwen3_5`, `qwen4_exp` (Qwen3.8-Flash-Next) | Gated DeltaNet recurrence, Qwen Sparse Attention (micro-block indexer), gated residual, n-gram embedding table |
-| `deepseek2`, `deepseek2lite`, `deepseek3` | MLA absorbed attention (`q_lora`/`kv_lora` + compressed KV) blocks |
+| `qwen3next` | Gated DeltaNet + gated full-attention hybrid layers |
+| `qwen4_exp` | Gated DeltaNet + Qwen Sparse Attention + gated residual + n-gram embedding |
+| `deepseek4`, `deepseek4-dspark` | DeepSeek V4 sparse-attention block layout |
+| `nemotron_h_moe` | Nemotron-H MoE block layout (gate-less routed experts) |
+| `gemma4`, `gemma4-assistant`, `gemma3` | Gemma block layout (per-head norms, sliding-window attention) |
+| `granite` | Granite block layout |
+| `phi3` | Phi-3 block layout (needs the qwen4 pre-tokenizer with ignore_merges) |
+| `starcoder2` | StarCoder2 block layout |
+| `laguna`, `spark2_5` | Laguna / Spark 2.5 block layout |
+| `dflash`, `dflash-draft`, `qwen35-dflash-draft`, `dspark` | DFlash / DSpark block layout |
+| `modern-bert` | ModernBERT encoder layout |
+| `k2-horizon` | K2-Horizon block layout |
+| `lfm2moe`, `llada-moe` | LFM2 / LLaDA MoE block layout |
+| `muse-glimmer`, `limite` | Muse-Glimmer / Limite block layout |
+| `qwen3vl` | Qwen3-VL vision-language layout |
+| `deepseek_moe`, `glm4_moe`, `flint`, `flintmoe` | DeepSeek / GLM-4 / Flint MoE block layout |
 | `mellum` | Mellum block layout (no verified GGUF mapping yet) |
-| `deepseek4` | DeepSeek V4 sparse-attention block layout |
-| `flintmoe` | Flint MoE block layout (no verified GGUF mapping yet) |
-| `gptoss` | sliding-window + attention-sink blocks |
+| `clip` | CLIP vision tower (mmproj, not a text decoder) |
 
 `--inspect` still parses any of them, which is the intended way to map their
 tensor layout before writing the kernels.
