@@ -12,9 +12,9 @@ namespace {
 // (llama/mistral/qwen) or a packed routed-expert FFN plus optional shared expert
 // (qwen2moe/qwen3moe/mixtral/olmoe). Anything with a different block layout is
 // listed below and rejected with its missing subsystem named.
-const char* kSupported[] = {"llama", "mistral",  "qwen2",    "qwen3",   "qwen2moe",
+const char* kSupported[] = {"llama", "mistral",  "mistral3", "qwen2",   "qwen3",   "qwen2moe",
                            "qwen3moe", "mixtral", "olmoe", "gpt-oss", "deepseek2", "qwen35",
-                           "qwen35moe", "nemotron_h", "gptoss_moe"};
+                           "qwen35moe", "nemotron_h", "granite", "gptoss_moe"};
 
 struct ArchRequirement {
     const char* arch;
@@ -33,12 +33,9 @@ const ArchRequirement kNeeds[] = {
     {"deepseek4", "the DeepSeek V4 sparse-attention block layout"},
     {"deepseek4-dspark", "the DeepSeek V4 sparse-attention block layout"},
     {"nemotron_h_moe", "the Nemotron-H MoE block layout (gate-less routed experts)"},
-    {"mistral3", "the Mistral 3 block layout"},
     {"gemma4", "the Gemma 4 block layout (per-head norms, sliding-window attention)"},
     {"gemma4-assistant", "the Gemma 4 assistant block layout"},
     {"gemma3", "the Gemma 3 block layout"},
-    {"phi3", "the Phi-3 block layout"},
-    {"granite", "the Granite block layout"},
     {"bitnet", "the BitNet block layout (ternary weights + per-tensor scales)"},
     {"starcoder2", "the StarCoder2 block layout"},
     {"laguna", "the Laguna block layout"},
@@ -194,7 +191,7 @@ bool arch_resolve(const GgufFile& g, ModelConfig* cfg, char* err, u64 err_len) {
     // qwen35/gpt-oss have an attention head_dim independent of n_embd/n_head, so
     // skip the divisibility check and derive head_dim from the tensors instead.
     const bool indep_head = std::strcmp(a, "qwen35") == 0 || std::strcmp(a, "qwen3_5") == 0 ||
-                            std::strcmp(a, "qwen35moe") == 0 ||
+                            std::strcmp(a, "qwen35moe") == 0 || std::strcmp(a, "mistral3") == 0 ||
                             std::strcmp(a, "gpt-oss") == 0 || std::strcmp(a, "gptoss_moe") == 0 ||
                             std::strcmp(a, "nemotron_h") == 0;
     if (cfg->n_head == 0 || (!indep_head && cfg->n_embd % cfg->n_head != 0)) {
