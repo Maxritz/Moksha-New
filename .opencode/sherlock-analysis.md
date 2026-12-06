@@ -134,3 +134,22 @@ representation change — a substantial kernel rewrite, not a tweak.
 - Llama-3.2-1B Q8_0: prefill 211-215, decode 22-23
 - Qwen3-8B Q4_K_M: prefill ~9, decode ~4.15
 - greedy exact, suite 9/9
+
+## [RUN-007] 2026-12-07 MODE: HIGH TARGET: Q4_K batch register pressure
+### DELTA from RUN-006
+- Q4_K batch kept weights in registers (removed dq[8][8] store/reload):
+  Qwen3-8B Q4_K prefill 9.0 -> 9.9 tok/s (+10%, 3x stable)
+- Gate A q4_k 5.72e-6, greedy exact, suite 9/9. Commit 03b40f9.
+
+### CUMULATIVE THIS SESSION (prefill, 16 threads, 200-token prompt)
+- Llama-3.2-1B Q8_0: 183-188 -> 211-218 tok/s
+- Qwen3-8B Q4_K_M: 8.3 -> 9.9 tok/s
+
+### PER-MAC EFFICIENCY (measured)
+- Llama Q8_0: ~226 GMAC/s | Qwen Q4_K: ~77 GMAC/s (3x gap; Q4_K dequant is
+  heavier per element and its tile=8 accv array still spills).
+
+### NEXT
+- Q4_K: explicit 8 scalar accumulators (kill accv[] array spill) — the Q8_0
+  scalar path proved this is worth ~2x on that kernel.
+- Prefill 400 remains open; needs the register-blocked GEMM (H8 family).
