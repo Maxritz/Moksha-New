@@ -22,14 +22,15 @@ u64 align64(u64 v) { return (v + 63) / 64 * 64; }
 // exit; the timers are only armed when the env var is set.
 struct Prof {
     f64 router = 0, acquire = 0, gemv = 0, act = 0, acc = 0;
+    f64 b_gemm = 0, b_attn = 0, b_tok = 0;  // batch-path split (forward_batch)
     u64 calls = 0;
     ~Prof() {
         if (std::getenv("MOKSHA_PROFILE"))
             std::fprintf(stderr,
                          "PROFILE experts=%llu router=%.3fs acquire=%.3fs gemv=%.3fs "
-                         "act=%.3fs acc=%.3fs\n",
+                         "act=%.3fs acc=%.3fs | batch gemm=%.3fs attn=%.3fs tok=%.3fs\n",
                          static_cast<unsigned long long>(calls), router, acquire, gemv, act,
-                         acc);
+                         acc, b_gemm, b_attn, b_tok);
     }
 };
 static Prof g_prof;
@@ -504,6 +505,13 @@ bool Engine::load(const char* path, const EngineOpts& opts, char* err, u64 err_l
         need += ((u64)d_in_proj + conv_dim + d_inner) * sizeof(f32);  // scratch
     }
     need += 32ull << 20;  // activations, route tables, norms, alignment slack
+    // Batched-prefill panels: 11 arrays of B * max(dim) floats (see alloc below).
+    {
+        const u64 Bm = 256;
+        const u64 dim_max = std::max<u64>(cfg_.n_embd, std::max<u64>(q_dim_, kv_dim_));
+        need += Bm * (4ull * dim_max + 2ull * q_dim_ + 2ull * kv_dim_ +
+                      3ull * std::max<u32>(n_max_ff_, 1) + dim_max) * sizeof(f32);
+    }
     if (cfg_.is_gemma4) {
         const u32 ple_w = cfg_.n_embd_per_layer * cfg_.n_layer;
         u32 qkv_max = 0;
@@ -2543,9 +2551,11 @@ bool Engine::gemma4_moe(u32 l, const f32* attn_out, f32* out) {
 // branch of moe() but token-major. Returns false for non-dense layers.
 bool Engine::forward_batch_dense_ffn(const Layer& L, u32 nt) {
     const u32 ff = L.ffn_up.rows;
+    const f64 _tg0 = prof_on() ? now_s() : 0.0;
     // Batched gate/up GEMM: bgu_[t] = Wgate * bxb_[t], buu_[t] = Wup * bxb_[t].
     gemm(L.ffn_up.t, L.ffn_up.p, bxb_, buu_, ff, cfg_.n_embd, nt);
     if (L.ffn_gate.p) gemm(L.ffn_gate.t, L.ffn_gate.p, bxb_, bgu_, ff, cfg_.n_embd, nt);
+    if (prof_on()) g_prof.b_gemm += now_s() - _tg0;
     parallel_tokens_impl([&](u32 t) {
         f32* gu = bgu_ + static_cast<u64>(t) * ff;
         f32* uu = buu_ + static_cast<u64>(t) * ff;
@@ -2559,7 +2569,9 @@ bool Engine::forward_batch_dense_ffn(const Layer& L, u32 nt) {
         if (has_hadamard_) fwht_transform(act, ff);
     }, nt, pool_);
     // Batched down GEMM.
+    const f64 _td0 = prof_on() ? now_s() : 0.0;
     gemm(L.ffn_down.t, L.ffn_down.p, bact_, bdown_, cfg_.n_embd, ff, nt);
+    if (prof_on()) g_prof.b_gemm += now_s() - _td0;
     for (u32 t = 0; t < nt; ++t) {
         f32* d = bdown_ + static_cast<u64>(t) * cfg_.n_embd;
         f32* xt = x_ + static_cast<u64>(t) * cfg_.n_embd;
@@ -2618,9 +2630,12 @@ bool Engine::forward_batch(const u32* ids, u32 nt, u32 pos0) {
             f32* xb = bxb_ + static_cast<u64>(t) * cfg_.n_embd;
             kern::rmsnorm(xb, xt, L.attn_norm, cfg_.n_embd, cfg_.rms_eps);
         }, nt, pool_);
+        const f64 _tg0 = prof_on() ? now_s() : 0.0;
         gemm(L.wq.t, L.wq.p, bxb_, bq_, q_dim_, cfg_.n_embd, nt);
         gemm(L.wk.t, L.wk.p, bxb_, bk_, kv_dim_, cfg_.n_embd, nt);
         gemm(L.wv.t, L.wv.p, bxb_, bv_, kv_dim_, cfg_.n_embd, nt);
+        if (prof_on()) g_prof.b_gemm += now_s() - _tg0;
+        const f64 _tt0 = prof_on() ? now_s() : 0.0;
         parallel_tokens_impl([&](u32 t) {
             f32* q = bq_ + static_cast<u64>(t) * q_dim_;
             f32* k = bk_ + static_cast<u64>(t) * kv_dim_;
@@ -2646,7 +2661,10 @@ bool Engine::forward_batch(const u32* ids, u32 nt, u32 pos0) {
                 kern::rope_inplace(q, k, cfg_.n_head, cfg_.n_head_kv, hd, pos, cfg_.rope_theta);
             kv_.store(kv_slot, pos, k, v);
         }, nt, pool_);
+        if (prof_on()) g_prof.b_tok += now_s() - _tt0;
+        const f64 _ta0 = prof_on() ? now_s() : 0.0;
         attention_batch(kv_slot, pos0, nt, L.attn_sinks);
+        if (prof_on()) g_prof.b_attn += now_s() - _ta0;
         gemm(L.wo.t, L.wo.p, battn_, bproj_, cfg_.n_embd, q_dim_, nt);
         parallel_tokens_impl([&](u32 t) {
             f32* at = battn_ + static_cast<u64>(t) * q_dim_;

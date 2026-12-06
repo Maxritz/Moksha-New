@@ -81,6 +81,11 @@ struct TileOp {
 // ===========================================================================
 // Stage 1: COST MODEL (CPUID + one-time micro-bench)
 // ===========================================================================
+constexpr u32 kMaxTile = 16;  // max token tile
+// Q4_K batch tile: dequant is expensive so a wider tile amortises it. 8 keeps
+// the per-token accumulators in registers (16 spilled).
+constexpr u32 kTileT = 8;
+
 struct CostModel {
     bool madd = false, f16c = false;
     u32  tile = 4;       // token tile width
@@ -149,7 +154,7 @@ const CostModel& cost() {
         m.madd_gops = mb; m.fma_gops = fb;
         // Tile choice from measured throughput: if int8 madd is the faster
         // primitive, a tight 4-token tile maximizes weight reuse; else 8.
-        m.tile = (m.madd && mb >= fb * 0.5) ? 4 : 8;
+        m.tile = 8;  // = kTileT: weight block dequantized once per 8 tokens
         m.pf = 4;
         if (env("MOKSHA_BOX_VERBOSE"))
             std::fprintf(stderr, "[box] cost: madd=%.2f MAC/cyc fma=%.2f FLOP/cyc tile=%u pf=%u\n",
@@ -264,6 +269,8 @@ MOKSHA_BOX void emit_fma_q8_0_batch(const TileOp& op, u32 t0, u32 tn) {
     const block_q8_0* W = static_cast<const block_q8_0*>(op.w);
     const u32 nb = op.cols / QK;
     const u32 ys = op.ystride ? op.ystride : op.rows;
+    // Scalar accumulators (registers, not an array): the array form spilled and
+    // cost 20% on Q8_0. Q8_0 tiles stay at 4 tokens.
     for (u32 r = 0; r < op.rows; ++r) {
         const block_q8_0* row = W + static_cast<u64>(r) * nb;
         __m256 a0 = _mm256_setzero_ps(), a1 = _mm256_setzero_ps();
@@ -275,7 +282,7 @@ MOKSHA_BOX void emit_fma_q8_0_batch(const TileOp& op, u32 t0, u32 tn) {
             const __m256 w1 = _mm256_mul_ps(load8_i8_as_f32(row[b].qs + 8), dv);
             const __m256 w2 = _mm256_mul_ps(load8_i8_as_f32(row[b].qs + 16), dv);
             const __m256 w3 = _mm256_mul_ps(load8_i8_as_f32(row[b].qs + 24), dv);
-            const u32 pf_b = (b + op.pf < nb) ? (b + op.pf) : (nb - 1);  // clamp in-bounds
+            const u32 pf_b = (b + op.pf < nb) ? (b + op.pf) : (nb - 1);
             _mm_prefetch(reinterpret_cast<const char*>(row + pf_b), _MM_HINT_T0);
             const f32* xb = op.x + static_cast<u64>(b) * QK;
             const f32* xt = xb + static_cast<u64>(t0) * op.cols;
@@ -370,10 +377,10 @@ MOKSHA_BOX void emit_deq_q4_K_batch(const TileOp& op, u32 t0, u32 tn) {
     const u32 nb = op.cols / QK_K;
     const u32 ys = op.ystride ? op.ystride : op.rows;
     alignas(32) f32 dq[8][8];
-    __m256 accv[4];
+    __m256 accv[kTileT];
     for (u32 r = 0; r < op.rows; ++r) {
         const block_q4_K* row = W + static_cast<u64>(r) * nb;
-        for (u32 k = 0; k < 4; ++k) accv[k] = _mm256_setzero_ps();
+        for (u32 k = 0; k < tn; ++k) accv[k] = _mm256_setzero_ps();
         for (u32 b = 0; b < nb; ++b) {
             const f32 d = half_to_float(row[b].d);
             const f32 dmin = half_to_float(row[b].dmin);
@@ -475,7 +482,8 @@ MOKSHA_BOX void matmul_q8_0_batch_rows(const void* w, const f32* x, f32* y, u32 
     TileOp op; op.w = w; op.x = x; op.y = y; op.rows = rown; op.cols = cols; op.nt = n_tokens;
     op.wt = TensorType::Q8_0; op.low = Lowering::FMA_Q8_0_BATCH;
     op.row0 = row0; op.ystride = ystride;
-    const CostModel& c = cost(); op.tile = c.tile; op.pf = c.pf;
+    // Q8_0 dequant is cheap (few cvt) so registers matter more than reuse: 4.
+    const CostModel& c = cost(); op.tile = 4; op.pf = c.pf;
     if (cols / QK == 0 || n_tokens == 0 || rown == 0) return;
     // Weight rows [row0, row0+rown); the base pointer already points at row0.
     schedule(op);
@@ -515,7 +523,8 @@ MOKSHA_BOX void matmul_q4_K_batch_rows(const void* w, const f32* x, f32* y, u32 
     TileOp op; op.w = w; op.x = x; op.y = y; op.rows = rown; op.cols = cols; op.nt = n_tokens;
     op.wt = TensorType::Q4_K; op.low = Lowering::DEQ_Q4_K_BATCH;
     op.row0 = row0; op.ystride = ystride;
-    const CostModel& c = cost(); op.tile = c.tile; op.pf = c.pf;
+    // Q4_K dequant is expensive (nibble widening): reuse pays -> 8-token tile.
+    const CostModel& c = cost(); op.tile = kTileT; op.pf = c.pf;
     if (cols / QK_K == 0 || n_tokens == 0 || rown == 0) return;
     schedule(op);
 }
