@@ -5,6 +5,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <string>
 #include <vector>
 
 #include "core/telemetry.h"
@@ -14,6 +15,44 @@ namespace moksha {
 namespace {
 
 u64 align64(u64 v) { return (v + 63) / 64 * 64; }
+
+// Minimal reader for the Kraken expert-popularity sidecar
+// (`<model>.krakenexperts.json`): per layer, the experts in descending mass.
+static void parse_sidecar(const char* path, u32 n_layer, u32 n_hot, u32* out) {
+    FILE* fp = std::fopen(path, "rb");
+    if (!fp) return;
+    std::fseek(fp, 0, SEEK_END);
+    const long sz = std::ftell(fp);
+    std::fseek(fp, 0, SEEK_SET);
+    if (sz <= 0) {
+        std::fclose(fp);
+        return;
+    }
+    std::vector<char> buf(static_cast<size_t>(sz) + 1);
+    const size_t got = std::fread(buf.data(), 1, static_cast<size_t>(sz), fp);
+    std::fclose(fp);
+    buf[got] = 0;
+    const char* p = buf.data();
+    u32 cur = 0, j = 0;
+    char* end = nullptr;
+    while (*p) {
+        if (p[0] == '"' && p[1] == 'l' && !std::strncmp(p, "\"layer\"", 7)) {
+            p += 7;
+            while (*p && *p != ':') ++p;
+            if (*p == ':') ++p;
+            cur = static_cast<u32>(std::strtoul(p, &end, 10));
+            p = end;
+            j = 0;
+        } else if (p[0] == '"' && p[1] == 'e' && p[2] == '"' && p[3] == ':') {
+            p += 4;
+            const u32 e = static_cast<u32>(std::strtoul(p, &end, 10));
+            p = end;
+            if (cur < n_layer && j < n_hot) out[static_cast<u64>(cur) * n_hot + j++] = e;
+        } else {
+            ++p;
+        }
+    }
+}
 
 struct GemvJob {
     TensorType t = TensorType::Unknown;
@@ -102,6 +141,18 @@ bool Engine::load(const char* path, const EngineOpts& opts, char* err, u64 err_l
         return false;
     }
     if (!arch_resolve(gguf_, &cfg_, err, err_len)) return fail("architecture resolution failed");
+
+    // Kraken sidecar: per-layer hot-expert popularity (optional).
+    {
+        const std::string sp = std::string(path) + ".krakenexperts.json";
+        FILE* fp = std::fopen(sp.c_str(), "rb");
+        if (fp) {
+            std::fclose(fp);
+            sidecar_n_ = 16;
+            sidecar_hot_ = meta_arena_.alloc_array<u32>(static_cast<u64>(cfg_.n_layer) * sidecar_n_);
+            if (sidecar_hot_) parse_sidecar(sp.c_str(), cfg_.n_layer, sidecar_n_, sidecar_hot_);
+        }
+    }
 
     // prism.hadamard (Bonsai folded weights): read the activation-rotation params.
     if (gguf_.kv("prism.hadamard.block_size")) {
@@ -296,6 +347,7 @@ bool Engine::load(const char* path, const EngineOpts& opts, char* err, u64 err_l
             qkv_max = std::max(qkv_max, cfg_.n_head * hd + 2u * cfg_.layer_n_head_kv[l] * hd);
         }
         need += (3ull * ple_w + cfg_.n_embd + qkv_max) * sizeof(f32);
+        need += cfg_.n_embd * sizeof(f32);  // g_tmp_
     }
     if (!arena_.init(need)) return fail("cannot reserve engine arena");
 
@@ -382,6 +434,8 @@ bool Engine::load(const char* path, const EngineOpts& opts, char* err, u64 err_l
         }
         g_qkv_ = arena_.alloc_array<f32>(qkv_max);
         if (!g_qkv_) return fail("out of arena for gemma4 qkv scratch");
+        g_tmp_ = arena_.alloc_array<f32>(cfg_.n_embd);
+        if (!g_tmp_) return fail("out of arena for gemma4 router scratch");
     }
 
     if (!dense) {
@@ -477,6 +531,8 @@ void Engine::unload() {
     hadamard_signs_ = nullptr;
     has_hadamard_ = false;
     q_dim_ = kv_dim_ = n_ctx_ = pos_ = 0;
+    sidecar_hot_ = nullptr;
+    sidecar_n_ = 0;
     loops_ = 1;
     loop_begin_ = loop_end_ = kv_slots_ = 0;
     n_max_ff_ = 0;
@@ -519,8 +575,6 @@ bool Engine::resolve_gemma4_tensors(char* err, u64 err_len) {
         m.rows = rows;
         return true;
     };
-
-    if (cfg_.n_expert) return fail("gemma4 MoE layers are not implemented yet");
 
     const GgufTensor* te = gguf_.tensor("token_embd.weight");
     if (!te || te->ne[0] != cfg_.n_embd) return fail("missing token_embd.weight");
@@ -616,6 +670,36 @@ bool Engine::resolve_gemma4_tensors(char* err, u64 err_len) {
             return false;
         L.has_dense_ffn = true;
         if (ff > n_max_ff_) n_max_ff_ = ff;
+
+        if (cfg_.n_expert) {
+            std::snprintf(nm, sizeof(nm), "blk.%u.ffn_gate_inp.weight", l);
+            const GgufTensor* gi = gguf_.tensor(nm);
+            if (gi) {
+                if (!bind(gi, L.gate_inp, cfg_.n_embd, cfg_.n_expert, "ffn_gate_inp"))
+                    return false;
+                std::snprintf(nm, sizeof(nm), "blk.%u.ffn_gate_inp.scale", l);
+                vector_from_tensor(gguf_.tensor(nm), L.gate_inp_scale, cfg_.n_embd);
+                std::snprintf(nm, sizeof(nm), "blk.%u.pre_ffw_norm_2.weight", l);
+                vector_from_tensor(gguf_.tensor(nm), L.ffn_pre_norm_2, cfg_.n_embd);
+                std::snprintf(nm, sizeof(nm), "blk.%u.post_ffw_norm_1.weight", l);
+                vector_from_tensor(gguf_.tensor(nm), L.ffn_post_norm_1, cfg_.n_embd);
+                std::snprintf(nm, sizeof(nm), "blk.%u.post_ffw_norm_2.weight", l);
+                vector_from_tensor(gguf_.tensor(nm), L.ffn_post_norm_2, cfg_.n_embd);
+                std::snprintf(nm, sizeof(nm), "blk.%u.ffn_gate_up_exps.weight", l);
+                L.gate_up_exps = gguf_.tensor(nm);
+                std::snprintf(nm, sizeof(nm), "blk.%u.ffn_down_exps.weight", l);
+                L.down_exps = gguf_.tensor(nm);
+                if (!L.gate_up_exps || !L.down_exps)
+                    return fail("gemma4 MoE expects fused ffn_gate_up_exps");
+                const u32 e_ff = static_cast<u32>(L.gate_up_exps->ne[1] / 2);
+                if (2u * e_ff > n_max_ff_) n_max_ff_ = 2u * e_ff;
+                std::snprintf(nm, sizeof(nm), "blk.%u.ffn_down_exps.scale", l);
+                vector_from_tensor(gguf_.tensor(nm), L.down_exps_scale, cfg_.n_expert);
+                if (!L.gate_inp_scale || !L.ffn_pre_norm_2 || !L.ffn_post_norm_1 ||
+                    !L.ffn_post_norm_2)
+                    return fail("missing gemma4 MoE tensors");
+            }
+        }
 
         if (cfg_.n_embd_per_layer) {
             std::snprintf(nm, sizeof(nm), "blk.%u.inp_gate.weight", l);
@@ -1278,6 +1362,13 @@ bool Engine::moe(u32 layer, const f32* xin) {
         store_.hint(layer, pred_, std::min(pred_n_, k));
         store_.prefetch(layer, pred_, pred_n_, &pool_);
         pred_n_ = 0;
+    }
+    // Kraken sidecar: the file's per-layer popularity order is a ready-made
+    // residency/prefetch hint (advisory only, never changes the result).
+    if (sidecar_n_) {
+        const u32* hot = sidecar_hot_ + static_cast<u64>(layer) * sidecar_n_;
+        store_.hint(layer, hot, sidecar_n_);
+        store_.prefetch(layer, hot, sidecar_n_, &pool_);
     }
 
     std::memset(moe_out_, 0, static_cast<u64>(cfg_.n_embd) * sizeof(f32));
@@ -1946,12 +2037,16 @@ bool Engine::forward_gemma4(u32 token, u32 pos) {
         kern::rmsnorm(proj_, proj_, L.attn_post_norm, n_embd, cfg_.rms_eps);
         kern::vec_add(x_, proj_, n_embd);
 
-        const u32 ff = L.ffn_up.rows;
-        kern::rmsnorm(xb_, x_, L.ffn_norm, n_embd, cfg_.rms_eps);
-        gemv(L.ffn_gate.t, L.ffn_gate.p, xb_, gu_, ff, n_embd);
-        gemv(L.ffn_up.t, L.ffn_up.p, xb_, uu_, ff, n_embd);
-        for (u32 i = 0; i < ff; ++i) act_[i] = gelu(gu_[i]) * uu_[i];
-        gemv(L.ffn_down.t, L.ffn_down.p, act_, down_, n_embd, ff);
+        if (L.gate_inp.ok()) {
+            if (!gemma4_moe(l, x_, down_)) return false;
+        } else {
+            const u32 ff = L.ffn_up.rows;
+            kern::rmsnorm(xb_, x_, L.ffn_norm, n_embd, cfg_.rms_eps);
+            gemv(L.ffn_gate.t, L.ffn_gate.p, xb_, gu_, ff, n_embd);
+            gemv(L.ffn_up.t, L.ffn_up.p, xb_, uu_, ff, n_embd);
+            for (u32 i = 0; i < ff; ++i) act_[i] = gelu(gu_[i]) * uu_[i];
+            gemv(L.ffn_down.t, L.ffn_down.p, act_, down_, n_embd, ff);
+        }
         kern::rmsnorm(down_, down_, L.ffn_post_norm, n_embd, cfg_.rms_eps);
         kern::vec_add(x_, down_, n_embd);
 
@@ -1979,6 +2074,93 @@ bool Engine::forward_gemma4(u32 token, u32 pos) {
     }
     ++stats_.tokens;
     ++pos_;
+    return true;
+}
+
+// gemma4 MoE layer: shared GeGLU expert + routed experts (SOFTMAX gating).
+bool Engine::gemma4_moe(u32 l, const f32* attn_out, f32* out) {
+    Layer& L = layers_[l];
+    const u32 n_embd = cfg_.n_embd;
+    const f32 eps = cfg_.rms_eps;
+    auto gelu = [](f32 x) {
+        const f32 k = 0.7978845608028654f;  // sqrt(2/pi)
+        return 0.5f * x * (1.0f + std::tanh(k * (x + 0.044715f * x * x * x)));
+    };
+
+    // Shared expert: ffn_norm -> GeGLU -> post_ffw_norm_1.
+    const u32 ff = L.ffn_up.rows;
+    kern::rmsnorm(xb_, attn_out, L.ffn_norm, n_embd, eps);
+    gemv(L.ffn_gate.t, L.ffn_gate.p, xb_, gu_, ff, n_embd);
+    gemv(L.ffn_up.t, L.ffn_up.p, xb_, uu_, ff, n_embd);
+    for (u32 i = 0; i < ff; ++i) act_[i] = gelu(gu_[i]) * uu_[i];
+    gemv(L.ffn_down.t, L.ffn_down.p, act_, out, n_embd, ff);
+    kern::rmsnorm(out, out, L.ffn_post_norm_1, n_embd, eps);
+
+    // Router input: rms(attn_out) * (1/sqrt(n_embd)) * gate_inp_scale.
+    f32 ss = 0.0f;
+    for (u32 i = 0; i < n_embd; ++i) ss += attn_out[i] * attn_out[i];
+    const f32 inv = 1.0f / std::sqrt(ss / static_cast<f32>(n_embd) + eps);
+    const f32 rscale = inv / std::sqrt(static_cast<f32>(n_embd));
+    for (u32 i = 0; i < n_embd; ++i)
+        g_tmp_[i] = attn_out[i] * rscale * L.gate_inp_scale[i];
+    gemv(L.gate_inp.t, L.gate_inp.p, g_tmp_, router_, cfg_.n_expert, n_embd);
+    kern::softmax_inplace(router_, cfg_.n_expert);
+
+    u32 k = cfg_.n_expert_used ? cfg_.n_expert_used : 1;
+    if (k > cfg_.n_expert) k = cfg_.n_expert;
+    std::memset(used_, 0, cfg_.n_expert);
+    u32 sel[kMaxRoute];
+    f32 w[kMaxRoute];
+    for (u32 i = 0; i < k; ++i) {
+        f32 best = -1.0f;
+        u32 best_id = cfg_.n_expert;
+        for (u32 e = 0; e < cfg_.n_expert; ++e) {
+            if (used_[e]) continue;
+            if (router_[e] > best) {
+                best = router_[e];
+                best_id = e;
+            }
+        }
+        if (best_id >= cfg_.n_expert) best_id = 0;
+        used_[best_id] = 1;
+        sel[i] = best_id;
+        w[i] = best;
+    }
+    f32 sum = 0.0f;
+    for (u32 i = 0; i < k; ++i) sum += w[i];
+    if (sum > 0.0f) {
+        for (u32 i = 0; i < k; ++i) w[i] /= sum;
+    }
+
+    // Routed experts: fused gate_up [2*ff, n_embd] + down [n_embd, ff],
+    // streamed through the physical store (resident mmap or paged slots).
+    const u32 e_ff = static_cast<u32>(L.gate_up_exps->ne[1] / 2);
+    const TensorType tg = L.gate_up_exps->type;
+    const TensorType td = L.down_exps->type;
+    std::memset(moe_out_, 0, static_cast<u64>(n_embd) * sizeof(f32));
+    kern::rmsnorm(xb_, attn_out, L.ffn_pre_norm_2, n_embd, eps);
+    for (u32 i = 0; i < k; ++i) {
+        const u32 e = sel[i];
+        const u8* wg = store_.acquire(l, e, 0);
+        const u8* wu = store_.acquire(l, e, 1);
+        const u8* wd = store_.acquire(l, e, 2);
+        if (!wg || !wu || !wd) return false;
+        gemv(tg, wg, xb_, gu_, e_ff, n_embd);
+        gemv(tg, wu, xb_, uu_, e_ff, n_embd);
+        for (u32 j = 0; j < e_ff; ++j) act_[j] = gelu(gu_[j]) * uu_[j];
+        gemv(td, wd, act_, down_, n_embd, e_ff);
+        const f32 ww = w[i];
+        for (u32 d = 0; d < n_embd; ++d) moe_out_[d] += ww * down_[d];
+    }
+    kern::rmsnorm(moe_out_, moe_out_, L.ffn_post_norm_2, n_embd, eps);
+    kern::vec_add(out, moe_out_, n_embd);
+
+    // Sidecar (Kraken) popularity: warm the next layer's hot experts.
+    if (sidecar_n_ && l + 1 < cfg_.n_layer) {
+        const u32 hn = sidecar_n_;
+        store_.hint(l, sidecar_hot_ + static_cast<u64>(l) * hn, hn);
+        store_.prefetch(l + 1, sidecar_hot_ + static_cast<u64>(l + 1) * hn, hn, &pool_);
+    }
     return true;
 }
 

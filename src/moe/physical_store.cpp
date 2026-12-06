@@ -46,12 +46,14 @@ bool PhysicalStore::init(const GgufFile& g, const ExpertIndex& idx, Arena& arena
     fd_ = g.fd();
     cfg_ = cfg;
 
-    // Largest single expert part across the model sets the slot layout.
+    // Largest single expert part across the model sets the slot layout. Fused
+    // gate_up tensors split into two half-slabs, so use the extents, not the
+    // whole-tensor expert_stride.
     max_part_bytes_ = 0;
     for (u32 l = 0; l < idx.n_layer(); ++l) {
         for (u32 p = 0; p < kExpertParts; ++p) {
-            const GgufTensor* t = idx.tensor(l, p);
-            if (t && t->expert_stride > max_part_bytes_) max_part_bytes_ = t->expert_stride;
+            const u64 b = idx.extent(l, 0, p).bytes;
+            if (b > max_part_bytes_) max_part_bytes_ = b;
         }
     }
     if (max_part_bytes_ == 0) return fail("no expert payloads indexed");

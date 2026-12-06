@@ -26,7 +26,8 @@ bool ExpertIndex::build(const GgufFile& g, const ModelConfig& cfg, Arena& arena,
     packed_ = false;
     for (u32 l = 0; l < n_layer_ && !packed_; ++l) {
         char nm[128]; std::snprintf(nm, sizeof(nm), "blk.%u.ffn_gate_exps.weight", l);
-        if (g.tensor(nm)) packed_ = true;
+        char nf[128]; std::snprintf(nf, sizeof(nf), "blk.%u.ffn_gate_up_exps.weight", l);
+        if (g.tensor(nm) || g.tensor(nf)) packed_ = true;
     }
 
     static const char* kSuffix[kExpertParts] = {
@@ -43,6 +44,52 @@ bool ExpertIndex::build(const GgufFile& g, const ModelConfig& cfg, Arena& arena,
     for (u32 l = 0; l < n_layer_; ++l) {
         // Dense (leading_dense) layers carry no expert tensors.
         if (l < cfg.leading_dense) { ff_layer_[l] = 0; continue; }
+
+        // Fused gate_up layout (Gemma 4 MoE): one [n_embd, 2*ff, n_expert]
+        // tensor; gate is the first ff rows, up the second ff.
+        char fused_name[128];
+        std::snprintf(fused_name, sizeof(fused_name), "blk.%u.ffn_gate_up_exps.weight", l);
+        if (const GgufTensor* fused = g.tensor(fused_name)) {
+            if (fused->n_dims != 3 || fused->ne[2] != n_expert_)
+                return fail("fused expert tensor rank/expert-count mismatch");
+            if (fused->expert_stride == 0 || (fused->expert_stride % 2) != 0)
+                return fail("fused expert stride is zero or odd");
+            const u64 half = fused->expert_stride / 2;
+            const u64 base = g.data_file_offset() + static_cast<u64>(fused->data - g.file_data());
+            const u32 ff = static_cast<u32>(fused->ne[1] / 2);
+            if (ff == 0) return fail("expert feed-forward width is zero");
+            for (u32 e = 0; e < n_expert_; ++e) {
+                ExpertExtent& g = extents_[(static_cast<u64>(l) * n_expert_ + e) * kExpertParts + 0];
+                g.file_off = base + static_cast<u64>(e) * fused->expert_stride;
+                g.bytes = half;
+                g.map_ptr = fused->data + static_cast<u64>(e) * fused->expert_stride;
+                ExpertExtent& u = extents_[(static_cast<u64>(l) * n_expert_ + e) * kExpertParts + 1];
+                u.file_off = g.file_off + half;
+                u.bytes = half;
+                u.map_ptr = g.map_ptr + half;
+            }
+            std::snprintf(fused_name, sizeof(fused_name), "blk.%u.ffn_down_exps.weight", l);
+            const GgufTensor* down = g.tensor(fused_name);
+            if (!down) return fail("missing packed down expert tensor");
+            if (down->n_dims != 3 || down->ne[2] != n_expert_)
+                return fail("down expert tensor rank/expert-count mismatch");
+            const u64 dbase =
+                g.data_file_offset() + static_cast<u64>(down->data - g.file_data());
+            for (u32 e = 0; e < n_expert_; ++e) {
+                ExpertExtent& d = extents_[(static_cast<u64>(l) * n_expert_ + e) * kExpertParts + 2];
+                d.file_off = dbase + static_cast<u64>(e) * down->expert_stride;
+                d.bytes = down->expert_stride;
+                d.map_ptr = down->data + static_cast<u64>(e) * down->expert_stride;
+            }
+            tensors_[static_cast<u64>(l) * kExpertParts + 0] = fused;
+            tensors_[static_cast<u64>(l) * kExpertParts + 1] = fused;
+            tensors_[static_cast<u64>(l) * kExpertParts + 2] = down;
+            ff_layer_[l] = ff;
+            if (ff > n_ff_) n_ff_ = ff;
+            total += fused->nbytes + down->nbytes;
+            continue;
+        }
+
         for (u32 p = 0; p < kExpertParts; ++p) {
             char name[128];
             std::snprintf(name, sizeof(name), "blk.%u.%s", l, kSuffix[p]);

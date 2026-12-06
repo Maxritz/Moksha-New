@@ -153,12 +153,21 @@ class Engine {
         Mat g_inp_gate, g_proj;
         f32* g_post_norm = nullptr;
         f32 out_scale = 1.0f;
+        // gemma4 MoE layer.
+        const GgufTensor* gate_up_exps = nullptr;  // fused [n_embd, 2*ff, n_expert]
+        const GgufTensor* down_exps = nullptr;     // [ff, n_embd, n_expert]
+        f32* down_exps_scale = nullptr;            // per-expert [n_expert]
+        f32* gate_inp_scale = nullptr;             // router input scale [n_embd]
+        f32* ffn_pre_norm_2 = nullptr;
+        f32* ffn_post_norm_1 = nullptr;
+        f32* ffn_post_norm_2 = nullptr;
     };
 
     bool resolve_tensors(char* err, u64 err_len);
     bool resolve_gemma4_tensors(char* err, u64 err_len);
     bool forward(u32 token, u32 pos);
     bool forward_gemma4(u32 token, u32 pos);
+    bool gemma4_moe(u32 layer, const f32* attn_out, f32* out);
     bool forward_mla(u32 token, u32 pos);
     void mla_attention(u32 kv_slot, u32 pos, const Layer& L);
     bool forward_qwen35(u32 token, u32 pos);
@@ -198,6 +207,9 @@ class Engine {
     f32* g_ple_proj_ = nullptr;  // [n_embd_per_layer * n_layer]
     f32* g_pe_in_ = nullptr;     // [n_embd]
     f32* g_qkv_ = nullptr;       // [max(q_dim + 2*kv_dim)] fused qkv scratch
+    f32* g_tmp_ = nullptr;       // [n_embd] gemma4 router scratch
+    u32* sidecar_hot_ = nullptr; // [n_layer * sidecar_n_] hot expert ids
+    u32 sidecar_n_ = 0;
     u32 n_rot_swa_ = 0;
     f32 rope_theta_swa_ = 0.0f;
     LogicalCache logical_;
