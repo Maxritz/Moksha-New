@@ -227,11 +227,15 @@ MOKSHA_AVX2 void gemv_q4_K(const void* w, const f32* x, f32* y, u32 rows, u32 co
 }
 
 // Q6_K GEMV. Dequant one 256-value block to a temp buffer (matching ref_scalar
-// exactly) then accumulate an AVX2 dot product. The previous fully-vectorised
-// dequant disagreed with the scalar reference; this form is bit-identical.
+// exactly) then accumulate an AVX2 dot product. The inner dequant is vectorised
+// 8 values at a time (was a scalar 32-iteration loop); tmp[] is bit-identical
+// to the scalar reference, so parity holds by construction.
 MOKSHA_AVX2 void gemv_q6_K(const void* w, const f32* x, f32* y, u32 rows, u32 cols) {
     const block_q6_K* W = static_cast<const block_q6_K*>(w);
     const u32 nb = cols / QK_K;
+    const __m128i m0f = _mm_set1_epi8(0x0F);
+    const __m128i m3 = _mm_set1_epi8(0x03);
+    const __m256i sub32 = _mm256_set1_epi32(32);
     f32 tmp[QK_K];
     for (u32 r = 0; r < rows; ++r) {
         const block_q6_K* row = W + static_cast<u64>(r) * nb;
@@ -246,16 +250,27 @@ MOKSHA_AVX2 void gemv_q6_K(const void* w, const f32* x, f32* y, u32 rows, u32 co
                 const u8* qh = qh0 + half * 32;
                 const i8* sc = sc0 + half * 8;
                 f32* yh = tmp + half * 128;
-                for (u32 l = 0; l < 32; ++l) {
+                for (u32 l = 0; l < 32; l += 8) {
                     const u32 is = l / 16;
-                    const i8 q1 = static_cast<i8>((ql[l] & 0x0F) | (((qh[l] >> 0) & 3) << 4)) - 32;
-                    const i8 q2 = static_cast<i8>((ql[l + 32] & 0x0F) | (((qh[l] >> 2) & 3) << 4)) - 32;
-                    const i8 q3 = static_cast<i8>((ql[l] >> 4) | (((qh[l] >> 4) & 3) << 4)) - 32;
-                    const i8 q4 = static_cast<i8>((ql[l + 32] >> 4) | (((qh[l] >> 6) & 3) << 4)) - 32;
-                    yh[l] = d * f32(sc[is + 0]) * f32(q1);
-                    yh[l + 32] = d * f32(sc[is + 2]) * f32(q2);
-                    yh[l + 64] = d * f32(sc[is + 4]) * f32(q3);
-                    yh[l + 96] = d * f32(sc[is + 6]) * f32(q4);
+                    const __m128i qlA = _mm_loadl_epi64(reinterpret_cast<const __m128i*>(ql + l));
+                    const __m128i qlB = _mm_loadl_epi64(reinterpret_cast<const __m128i*>(ql + l + 32));
+                    const __m128i qh8 = _mm_loadl_epi64(reinterpret_cast<const __m128i*>(qh + l));
+                    const __m128i loA = _mm_and_si128(qlA, m0f);
+                    const __m128i loB = _mm_and_si128(qlB, m0f);
+                    const __m128i hiA = _mm_and_si128(_mm_srli_epi16(qlA, 4), m0f);
+                    const __m128i hiB = _mm_and_si128(_mm_srli_epi16(qlB, 4), m0f);
+                    const __m128i q1 = _mm_or_si128(loA, _mm_slli_epi16(_mm_and_si128(qh8, m3), 4));
+                    const __m128i q2 = _mm_or_si128(loB, _mm_slli_epi16(_mm_and_si128(_mm_srli_epi16(qh8, 2), m3), 4));
+                    const __m128i q3 = _mm_or_si128(hiA, _mm_slli_epi16(_mm_and_si128(_mm_srli_epi16(qh8, 4), m3), 4));
+                    const __m128i q4 = _mm_or_si128(hiB, _mm_slli_epi16(_mm_and_si128(_mm_srli_epi16(qh8, 6), m3), 4));
+                    const __m256 f1 = _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_sub_epi32(_mm256_cvtepu8_epi32(q1), sub32)), _mm256_set1_ps(d * f32(sc[is + 0])));
+                    const __m256 f2 = _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_sub_epi32(_mm256_cvtepu8_epi32(q2), sub32)), _mm256_set1_ps(d * f32(sc[is + 2])));
+                    const __m256 f3 = _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_sub_epi32(_mm256_cvtepu8_epi32(q3), sub32)), _mm256_set1_ps(d * f32(sc[is + 4])));
+                    const __m256 f4 = _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_sub_epi32(_mm256_cvtepu8_epi32(q4), sub32)), _mm256_set1_ps(d * f32(sc[is + 6])));
+                    _mm256_storeu_ps(yh + l, f1);
+                    _mm256_storeu_ps(yh + l + 32, f2);
+                    _mm256_storeu_ps(yh + l + 64, f3);
+                    _mm256_storeu_ps(yh + l + 96, f4);
                 }
             }
             const f32* xb = x + static_cast<u64>(b) * QK_K;
