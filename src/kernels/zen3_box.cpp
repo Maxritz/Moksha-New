@@ -33,7 +33,10 @@
 #if defined(_MSC_VER)
 #define MOKSHA_BOX
 #else
-#define MOKSHA_BOX __attribute__((target("avx2,fma,f16c")))
+// force_align_arg_pointer: the AVX2 target attribute makes GCC assume 32-byte
+// stack alignment at entry, but non-AVX callers (engine.cpp) only guarantee
+// 16-byte on Win64 -> aligned __m256 spills fault. Realign at entry to fix it.
+#define MOKSHA_BOX __attribute__((target("avx2,fma,f16c"), force_align_arg_pointer))
 #endif
 
 namespace moksha::kern::box {
@@ -69,6 +72,8 @@ struct TileOp {
     Lowering low = Lowering::FMA_F32;
     u32 tile = 4;   // tokens per tile (from cost model)
     u32 pf = 4;     // prefetch distance in 32-elem blocks
+    u32 row0 = 0;   // first output row this tile owns (for threaded row-split)
+    u32 ystride = 0;// output row stride (0 => rows); full width when row-split
 };
 
 // ===========================================================================
@@ -83,7 +88,7 @@ struct CostModel {
 };
 
 MOKSHA_BOX f64 bench_madd(u32 iters) {
-    // Measure real int8-madd throughput in GOPS/s via rdtsc. Each iter does
+    // Measure real int8-madd throughput in MAC/cycle via rdtsc. Each iter does
     // 32 int8 mul-adds (vpmaddubsw 16 + vpmaddwd 16 -> 32 MACs).
     const __m256i ones = _mm256_set1_epi16(1);
     __m256i a = _mm256_set1_epi8(7), b = _mm256_set1_epi8(13), c = _mm256_set1_epi8(29);
@@ -96,7 +101,10 @@ MOKSHA_BOX f64 bench_madd(u32 iters) {
         a = _mm256_add_epi8(a, c);
     }
     const u64 cyc = __rdtsc() - t0;
-    volatile i32 sink = acc[0] + acc[4]; (void)sink;
+    alignas(32) i32 lanes[8];
+    _mm256_store_si256(reinterpret_cast<__m256i*>(lanes), acc);
+    volatile i32 sink = lanes[0] + lanes[1] + lanes[2] + lanes[3] + lanes[4] + lanes[5] + lanes[6] + lanes[7];
+    (void)sink;
     const f64 ops = 32.0 * f64(iters);
     return cyc ? ops / f64(cyc) : 0.0;  // MACs per cycle
 }
@@ -117,7 +125,10 @@ MOKSHA_BOX f64 bench_fma(u32 iters) {
     const u64 cyc = __rdtsc() - t0;
     __m256 r = _mm256_add_ps(_mm256_add_ps(_mm256_add_ps(v0, v1), _mm256_add_ps(v2, v3)),
                              _mm256_add_ps(_mm256_add_ps(v4, v5), _mm256_add_ps(v6, v7)));
-    volatile f32 sink = hsum256(r); (void)sink;
+    alignas(32) f32 lanes[8];
+    _mm256_store_ps(lanes, r);
+    volatile f32 sink = lanes[0] + lanes[1] + lanes[2] + lanes[3] + lanes[4] + lanes[5] + lanes[6] + lanes[7];
+    (void)sink;
     const f64 flop = 8.0 * 2.0 * f64(iters);
     return cyc ? flop / f64(cyc) : 0.0;  // FLOP per cycle
 }
@@ -212,7 +223,8 @@ MOKSHA_BOX void emit_madd_q8_0(const TileOp& op, u32, u32) {
         __m256 a2 = _mm256_setzero_ps(), a3 = _mm256_setzero_ps();
         u32 b = 0;
         for (; b + 4 <= nb; b += 4) {
-            _mm_prefetch(reinterpret_cast<const char*>(row + b + op.pf), _MM_HINT_T0);
+            const u32 pf_b = (b + op.pf < nb) ? (b + op.pf) : (nb - 1);  // clamp in-bounds
+            _mm_prefetch(reinterpret_cast<const char*>(row + pf_b), _MM_HINT_T0);
             a0 = madd_block(a0, load32_i8(row[b].qs), load32_i8(q[b].qs), half_to_float(row[b].d) * half_to_float(q[b].d));
             a1 = madd_block(a1, load32_i8(row[b + 1].qs), load32_i8(q[b + 1].qs), half_to_float(row[b + 1].d) * half_to_float(q[b + 1].d));
             a2 = madd_block(a2, load32_i8(row[b + 2].qs), load32_i8(q[b + 2].qs), half_to_float(row[b + 2].d) * half_to_float(q[b + 2].d));
@@ -249,6 +261,7 @@ MOKSHA_BOX void emit_madd_q4_0(const TileOp& op, u32, u32) {
 MOKSHA_BOX void emit_fma_q8_0_batch(const TileOp& op, u32 t0, u32 tn) {
     const block_q8_0* W = static_cast<const block_q8_0*>(op.w);
     const u32 nb = op.cols / QK;
+    const u32 ys = op.ystride ? op.ystride : op.rows;
     for (u32 r = 0; r < op.rows; ++r) {
         const block_q8_0* row = W + static_cast<u64>(r) * nb;
         __m256 a0 = _mm256_setzero_ps(), a1 = _mm256_setzero_ps();
@@ -260,7 +273,8 @@ MOKSHA_BOX void emit_fma_q8_0_batch(const TileOp& op, u32 t0, u32 tn) {
             const __m256 w1 = _mm256_mul_ps(load8_i8_as_f32(row[b].qs + 8), dv);
             const __m256 w2 = _mm256_mul_ps(load8_i8_as_f32(row[b].qs + 16), dv);
             const __m256 w3 = _mm256_mul_ps(load8_i8_as_f32(row[b].qs + 24), dv);
-            _mm_prefetch(reinterpret_cast<const char*>(row + b + op.pf), _MM_HINT_T0);
+            const u32 pf_b = (b + op.pf < nb) ? (b + op.pf) : (nb - 1);  // clamp in-bounds
+            _mm_prefetch(reinterpret_cast<const char*>(row + pf_b), _MM_HINT_T0);
             const f32* xb = op.x + static_cast<u64>(b) * QK;
             const f32* xt = xb + static_cast<u64>(t0) * op.cols;
             a0 = _mm256_fmadd_ps(w0, _mm256_loadu_ps(xt + 0), a0);
@@ -277,10 +291,11 @@ MOKSHA_BOX void emit_fma_q8_0_batch(const TileOp& op, u32 t0, u32 tn) {
                 a3 = _mm256_fmadd_ps(w0, _mm256_loadu_ps(xt + 0), a3); a3 = _mm256_fmadd_ps(w1, _mm256_loadu_ps(xt + 8), a3);
                 a3 = _mm256_fmadd_ps(w2, _mm256_loadu_ps(xt + 16), a3); a3 = _mm256_fmadd_ps(w3, _mm256_loadu_ps(xt + 24), a3); }
         }
-        op.y[static_cast<u64>(t0 + 0) * op.rows + r] = hsum256(a0);
-        if (tn > 1) op.y[static_cast<u64>(t0 + 1) * op.rows + r] = hsum256(a1);
-        if (tn > 2) op.y[static_cast<u64>(t0 + 2) * op.rows + r] = hsum256(a2);
-        if (tn > 3) op.y[static_cast<u64>(t0 + 3) * op.rows + r] = hsum256(a3);
+        const u32 orow = op.row0 + r;
+        op.y[static_cast<u64>(t0 + 0) * ys + orow] = hsum256(a0);
+        if (tn > 1) op.y[static_cast<u64>(t0 + 1) * ys + orow] = hsum256(a1);
+        if (tn > 2) op.y[static_cast<u64>(t0 + 2) * ys + orow] = hsum256(a2);
+        if (tn > 3) op.y[static_cast<u64>(t0 + 3) * ys + orow] = hsum256(a3);
     }
 }
 
@@ -321,6 +336,19 @@ MOKSHA_BOX void schedule(const TileOp& op) {
 // ===========================================================================
 // Public entry points (dispatch.cpp calls these)
 // ===========================================================================
+// Row-range batch GEMM: the SCHEDULER's parallel entry. Computes rows
+// [row0,row0+rown) so the engine can split a GEMM across the thread pool.
+MOKSHA_BOX void matmul_q8_0_batch_rows(const void* w, const f32* x, f32* y, u32 row0, u32 rown,
+                                       u32 cols, u32 n_tokens, u32 ystride) {
+    TileOp op; op.w = w; op.x = x; op.y = y; op.rows = rown; op.cols = cols; op.nt = n_tokens;
+    op.wt = TensorType::Q8_0; op.low = Lowering::FMA_Q8_0_BATCH;
+    op.row0 = row0; op.ystride = ystride;
+    const CostModel& c = cost(); op.tile = c.tile; op.pf = c.pf;
+    if (cols / QK == 0 || n_tokens == 0 || rown == 0) return;
+    // Weight rows [row0, row0+rown); the base pointer already points at row0.
+    schedule(op);
+}
+
 MOKSHA_BOX void gemv_q8_0(const void* w, const f32* x, f32* y, u32 rows, u32 cols) {
     TileOp op; op.w = w; op.x = x; op.y = y; op.rows = rows; op.cols = cols; op.nt = 1;
     op.wt = TensorType::Q8_0; op.low = Lowering::MADD_Q8_0;
@@ -339,16 +367,7 @@ MOKSHA_BOX void gemv_q4_0(const void* w, const f32* x, f32* y, u32 rows, u32 col
 
 MOKSHA_BOX void matmul_q8_0_batch(const void* w, const f32* x, f32* y, u32 rows, u32 cols,
                                   u32 n_tokens) {
-    TileOp op; op.w = w; op.x = x; op.y = y; op.rows = rows; op.cols = cols; op.nt = n_tokens;
-    op.wt = TensorType::Q8_0; op.low = Lowering::FMA_Q8_0_BATCH;
-    const CostModel& c = cost(); op.tile = c.tile; op.pf = c.pf;
-    if (cols / QK == 0 || n_tokens == 0) {
-        for (u32 t = 0; t < n_tokens; ++t)
-            matvec_scalar(TensorType::Q8_0, w, x + static_cast<u64>(t) * cols,
-                          y + static_cast<u64>(t) * rows, rows, cols);
-        return;
-    }
-    schedule(op);
+    matmul_q8_0_batch_rows(w, x, y, 0, rows, cols, n_tokens, rows);
 }
 
 // ===========================================================================

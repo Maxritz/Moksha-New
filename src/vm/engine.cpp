@@ -95,6 +95,22 @@ void gemv_task(void* raw, u32 idx, u32) {
                  j->cols);
 }
 
+struct GemmJob {
+    const u8* w = nullptr;
+    const f32* x = nullptr;
+    f32* y = nullptr;
+    u32 rows = 0, cols = 0, nt = 0, chunk = 1;
+    u64 row_bytes = 0;
+};
+void gemm_task(void* raw, u32 idx, u32) {
+    GemmJob* j = static_cast<GemmJob*>(raw);
+    const u32 r0 = idx * j->chunk;
+    if (r0 >= j->rows) return;
+    const u32 nr = std::min(j->chunk, j->rows - r0);
+    kern::box::matmul_q8_0_batch_rows(j->w + static_cast<u64>(r0) * j->row_bytes, j->x, j->y,
+                                      r0, nr, j->cols, j->nt, j->rows);
+}
+
 // Fused expert GEMV: task idx maps to expert e = idx % k, chunk c = idx / k, so
 // consecutive tasks are different experts (all k experts' misses overlap) while
 // each task is still one contiguous matvec over its expert's rows.
@@ -1330,15 +1346,29 @@ void Engine::gemm(TensorType t, const void* w, const f32* x, f32* y, u32 rows, u
     if (nt == 0 || rows == 0 || cols == 0) return;
     if (nt == 1) { gemv(t, w, x, y, rows, cols); return; }
     if (t == TensorType::Q8_0) {
-        kern::box::matmul_q8_0_batch(w, x, y, rows, cols, nt);
+        const u64 row_bytes = type_row_bytes(t, cols);
+        const u64 work = static_cast<u64>(rows) * cols * nt;
+        if (pool_.size() <= 1 || work < (1ull << 17)) {
+            kern::box::matmul_q8_0_batch(w, x, y, rows, cols, nt);
+            return;
+        }
+        GemmJob job;
+        job.w = static_cast<const u8*>(w);
+        job.x = x;
+        job.y = y;
+        job.rows = rows;
+        job.cols = cols;
+        job.nt = nt;
+        job.row_bytes = row_bytes;
+        const u32 want = pool_.size() * 4;
+        job.chunk = std::max<u32>(1, (rows + want - 1) / want);
+        const u32 tasks = (rows + job.chunk - 1) / job.chunk;
+        pool_.run(gemm_task, &job, tasks);
         return;
     }
     // Fallback: per-token.
-    const u64 rb = type_row_bytes(t, cols);
     for (u32 i = 0; i < nt; ++i)
-        gemv(t, static_cast<const u8*>(w) + 0, x + static_cast<u64>(i) * cols,
-             y + static_cast<u64>(i) * rows, rows, cols);
-    (void)rb;
+        gemv(t, w, x + static_cast<u64>(i) * cols, y + static_cast<u64>(i) * rows, rows, cols);
 }
 
 void Engine::gemv_gate_up(TensorType tg, TensorType tu, const u8* const* wg,

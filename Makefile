@@ -37,6 +37,11 @@ $(BUILD)/%.o: %.cpp
 	@mkdir -p $(dir $@)
 	$(CXX) $(CXXFLAGS) $(DEPFLAGS) $(INCLUDES) -c $< -o $@
 
+# zen3_box is the AVX2 translation box: compile the whole TU with -mavx2 so GCC
+# emits correct 32-byte-aligned spills (per-function target() alone faults when
+# a non-AVX caller only 16-aligns the Win64 stack).
+$(BUILD)/src/kernels/zen3_box.o: CXXFLAGS += -mavx2 -mfma -mf16c
+
 -include $(OBJS:.o=.d)
 
 libmoksha.a: $(OBJS)

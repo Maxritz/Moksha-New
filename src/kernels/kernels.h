@@ -57,6 +57,10 @@ void gemv_q4_0(const void* w, const f32* x, f32* y, u32 rows, u32 cols);
 // Batched prefill: Y[n_tokens x rows] = W[rows x cols] * X[n_tokens x cols]^T.
 void matmul_q8_0_batch(const void* w, const f32* x, f32* y, u32 rows, u32 cols,
                        u32 n_tokens);
+// Row-range batch GEMM (threaded entry): computes rows [row0,row0+rown) of a
+// [ystride x n_tokens] token-major output. Weight base points at row0.
+void matmul_q8_0_batch_rows(const void* w, const f32* x, f32* y, u32 row0, u32 rown,
+                            u32 cols, u32 n_tokens, u32 ystride);
 // Vectorized math (vrsqrtps/rcpps+Newton, vmaxps). kern::rmsnorm /
 // kern::softmax_inplace forward here when AVX2 is present.
 void rmsnorm(f32* out, const f32* x, const f32* w, u32 n, f32 eps);

@@ -131,9 +131,9 @@ void detect_classes_linux(Topology& t) {
 // (NTDDI_WIN10_RS1+). Older MinGW headers (e.g. Strawberry r8) omit it, so the
 // efficiency-class probe is compiled only when the field is actually declared;
 // otherwise every core stays Performance (correct on Zen3, which has no E-cores).
-#if defined(NTDDI_VERSION) && (NTDDI_VERSION >= NTDDI_WIN10_RS1)
+#if !defined(__MINGW32__) && defined(NTDDI_VERSION) && (NTDDI_VERSION >= NTDDI_WIN10_RS1)
 #define MOKSHA_HAS_EFFCLASS 1
-#elif defined(_WIN32_WINNT) && (_WIN32_WINNT >= 0x0A00)
+#elif !defined(__MINGW32__) && defined(_WIN32_WINNT) && (_WIN32_WINNT >= 0x0A00)
 #define MOKSHA_HAS_EFFCLASS 1
 #else
 #define MOKSHA_HAS_EFFCLASS 0
