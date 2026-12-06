@@ -649,7 +649,7 @@ bool Engine::resolve_tensors(char* err, u64 err_len) {
                 const u32 ff = static_cast<u32>(fg->ne[1]);
                 if (!bind(fg, L.ffn_gate, cfg_.n_embd, ff, "ffn_gate") ||
                     !bind(fu, L.ffn_up, cfg_.n_embd, ff, "ffn_up") ||
-                    !bind(fd, L.ffn_down, cfg_.n_embd, ff, "ffn_down")) return false;
+                    !bind(fd, L.ffn_down, ff, cfg_.n_embd, "ffn_down")) return false;
                 L.has_dense_ffn = true;
                 if (ff > n_max_ff_) n_max_ff_ = ff;
             }

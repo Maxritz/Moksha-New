@@ -29,9 +29,37 @@ const ArchRequirement kNeeds[] = {
     // (the underscore spelling `qwen3_5` appears in some conversions); both are
     // handled by the Gated DeltaNet forward in the engine.
     {"qwen4_exp", "Gated DeltaNet + Qwen Sparse Attention + gated residual + n-gram embedding"},
+    {"qwen4exp", "Gated DeltaNet + Qwen Sparse Attention + gated residual + n-gram embedding"},
     {"deepseek4", "the DeepSeek V4 sparse-attention block layout"},
+    {"deepseek4-dspark", "the DeepSeek V4 sparse-attention block layout"},
+    {"nemotron_h_moe", "the Nemotron-H MoE block layout (Mamba2 layers with routed experts)"},
+    {"mistral3", "the Mistral 3 block layout"},
+    {"gemma4", "the Gemma 4 block layout (per-head norms, sliding-window attention)"},
+    {"gemma4-assistant", "the Gemma 4 assistant block layout"},
+    {"gemma3", "the Gemma 3 block layout"},
+    {"phi3", "the Phi-3 block layout"},
+    {"granite", "the Granite block layout"},
+    {"bitnet", "the BitNet block layout (ternary weights + per-tensor scales)"},
+    {"starcoder2", "the StarCoder2 block layout"},
+    {"laguna", "the Laguna block layout"},
+    {"spark2_5", "the Spark 2.5 block layout"},
+    {"dflash", "the DFlash block layout"},
+    {"dflash-draft", "the DFlash draft-head layout"},
+    {"qwen35-dflash-draft", "the Qwen3.5 DFlash draft-head layout"},
+    {"dspark", "the DSpark block layout"},
+    {"modern-bert", "the ModernBERT encoder layout"},
+    {"k2-horizon", "the K2-Horizon block layout"},
+    {"lfm2moe", "the LFM2 MoE block layout"},
+    {"llada-moe", "the LLaDA MoE diffusion layout"},
+    {"muse-glimmer", "the Muse-Glimmer block layout"},
+    {"limite", "the Limite block layout"},
+    {"qwen3vl", "the Qwen3-VL vision-language layout"},
+    {"deepseek_moe", "the DeepSeek MoE block layout"},
+    {"glm4_moe", "the GLM-4 MoE block layout"},
+    {"flint", "the Flint MoE block layout"},
     {"mellum", "the Mellum block layout (no verified GGUF mapping yet)"},
     {"flintmoe", "the Flint MoE block layout (no verified GGUF mapping yet)"},
+    {"clip", "the CLIP vision tower (mmproj, not a text decoder)"},
 };
 
 // Reads `<arch>.<suffix>` as u32, tolerating per-layer arrays (max element).
@@ -90,7 +118,7 @@ bool arch_resolve(const GgufFile& g, ModelConfig* cfg, char* err, u64 err_len) {
     if (err && err_len) err[0] = 0;
     auto fail = [&](const char* msg, const char* detail) {
         if (err && err_len) {
-            std::snprintf(err, err_len, "arch: %s%s%s", msg, detail ? " " : "",
+            std::snprintf(err, err_len, "arch '%s': %s%s%s", cfg->arch, msg, detail ? " " : "",
                           detail ? detail : "");
         }
         return false;
