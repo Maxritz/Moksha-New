@@ -291,10 +291,12 @@ bool generate(moksha::Engine& e, moksha::Sampler& s, const std::string& prompt, 
         n = tok.encode(prompt, ids.data(), static_cast<moksha::u32>(ids.size()));
     }
     char err[512];
+    const f64 tp0 = moksha::now_s();
     if (!e.prefill(ids.data(), n, err, sizeof(err))) {
         std::fprintf(stderr, "error: %s\n", err);
         return false;
     }
+    const f64 tp1 = moksha::now_s();
     if (stream) {
         std::fwrite(prompt.data(), 1, prompt.size(), stdout);
         std::fflush(stdout);
@@ -321,6 +323,10 @@ bool generate(moksha::Engine& e, moksha::Sampler& s, const std::string& prompt, 
                     static_cast<double>(emitted) / dt,
                     1000.0 * dt / static_cast<double>(emitted));
     }
+    if (n > 0 && tp1 > tp0)
+        std::printf("[prefill %u tok | %.2f tok/s | %.1f ms/token]\n", n,
+                    static_cast<double>(n) / (tp1 - tp0),
+                    1000.0 * (tp1 - tp0) / static_cast<double>(n));
     if (e.decode_expert_count())
         std::fprintf(stderr, "[census] decode distinct experts %u (%.2f GiB) | warm %.2fs\n",
                      e.decode_expert_count(),

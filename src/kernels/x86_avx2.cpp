@@ -119,16 +119,26 @@ MOKSHA_AVX2 void gemv_q8_0(const void* w, const f32* x, f32* y, u32 rows, u32 co
     const u32 nb = cols / QK;
     for (u32 r = 0; r < rows; ++r) {
         const block_q8_0* row = W + static_cast<u64>(r) * nb;
-        __m256 acc = _mm256_setzero_ps();
+        // Four independent accumulators (one per 8-lane group): a single chain
+        // serialises on FMA latency 4 and caps throughput at ~1/4 of peak.
+        __m256 a0 = _mm256_setzero_ps();
+        __m256 a1 = _mm256_setzero_ps();
+        __m256 a2 = _mm256_setzero_ps();
+        __m256 a3 = _mm256_setzero_ps();
         for (u32 b = 0; b < nb; ++b) {
             const f32 d = half_to_float(row[b].d);
             const __m256 dv = _mm256_set1_ps(d);
             const f32* xb = x + static_cast<u64>(b) * QK;
-            for (u32 g = 0; g < 4; ++g) {
-                const __m256 qf = _mm256_mul_ps(load8_i8_as_f32(row[b].qs + g * 8), dv);
-                acc = _mm256_fmadd_ps(qf, _mm256_loadu_ps(xb + g * 8), acc);
-            }
+            a0 = _mm256_fmadd_ps(_mm256_mul_ps(load8_i8_as_f32(row[b].qs + 0), dv),
+                                 _mm256_loadu_ps(xb + 0), a0);
+            a1 = _mm256_fmadd_ps(_mm256_mul_ps(load8_i8_as_f32(row[b].qs + 8), dv),
+                                 _mm256_loadu_ps(xb + 8), a1);
+            a2 = _mm256_fmadd_ps(_mm256_mul_ps(load8_i8_as_f32(row[b].qs + 16), dv),
+                                 _mm256_loadu_ps(xb + 16), a2);
+            a3 = _mm256_fmadd_ps(_mm256_mul_ps(load8_i8_as_f32(row[b].qs + 24), dv),
+                                 _mm256_loadu_ps(xb + 24), a3);
         }
+        __m256 acc = _mm256_add_ps(_mm256_add_ps(a0, a1), _mm256_add_ps(a2, a3));
         y[r] = hsum256(acc);
     }
 }

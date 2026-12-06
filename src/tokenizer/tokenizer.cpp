@@ -238,7 +238,17 @@ bool Tokenizer::init(const GgufFile& g, Arena& arena, char* err, u64 err_len) {
         eos_ = v == kNoToken ? kNoToken : v;
     }
     add_bos_ = (kind_ == Kind::SentencePiece);
-    g.get_bool("tokenizer.ggml.add_bos_token", &add_bos_);
+    if (!g.get_bool("tokenizer.ggml.add_bos_token", &add_bos_)) {
+        // Key absent: fall back to the architecture default, matching llama.cpp
+        // (llama/mistral prepend BOS; qwen/gemma/gpt-oss do not). Without this
+        // Llama-3 (gpt2 BPE, no add_bos_token key) loses its BOS and the greedy
+        // continuation diverges from the reference.
+        GgufString arch{};
+        if (g.get_str("general.architecture", &arch) && arch.len) {
+            const std::string a(arch.data, arch.len);
+            add_bos_ = (a == "llama" || a == "mistral" || a == "mistral3");
+        }
+    }
 
     const char* kEog[] = {"<|endoftext|>", "<|im_end|>", "<|eot_id|>", "<|end|>",
                           "<|end_of_text|>", "<|eom_id|>"};
