@@ -109,3 +109,28 @@
   the int8-madd with activation-quant (accuracy trade) remains.
 - Decode: Llama 22-23 tok/s vs 19 RAM ceiling (already above naive bound);
   Qwen 8B Q4_K 4.1 vs 5.3 RAM ceiling (77%).
+
+## [RUN-006] 2026-12-07 MODE: HIGH TARGET: cached f32 weight panel for prefill GEMM
+### HYPOTHESIS
+H8: dequantizing each weight row-chunk to an f32 panel ONCE and running a
+pure-FMA GEMM (no int8->f32 cvt in the hot loop) beats inline dequant.
+
+### RESULT: FALSIFIED
+- Llama Q8_0 prefill 211-215 -> 151-155 tok/s (REGRESSION)
+- test_batch 2.28x -> 1.13x
+- Cause: int8 Q8_0 is 34 B per 32 elems; an f32 panel is 128 B. Re-reading the
+  panel per token tile quadruples weight bytes -> memory-volume bound, and the
+  cvt was never the bottleneck. The packed int8 layout is already optimal.
+- Reverted (git checkout). Confirmed back at 211-215 tok/s.
+
+### CONCLUSION
+Prefill GEMM is bound by weight bytes re-read per token tile from L3, not by
+the cvt cost. Any widening of the weight representation (f32 panel, f16)
+increases bytes and loses. Reaching 400 tok/s needs a real register-blocked
+GEMM (16x6 micro-tiles + K-blocking + operands packed once per k-panel), not a
+representation change — a substantial kernel rewrite, not a tweak.
+
+### STATE
+- Llama-3.2-1B Q8_0: prefill 211-215, decode 22-23
+- Qwen3-8B Q4_K_M: prefill ~9, decode ~4.15
+- greedy exact, suite 9/9
