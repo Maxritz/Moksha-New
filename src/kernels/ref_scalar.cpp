@@ -438,12 +438,14 @@ void dequant_row(TensorType t, const void* src, f32* dst, u32 n) {
             for (u32 i = 0; i < n / QK_K; ++i) {
                 const f32 d = half_to_float(b[i].d);
                 f32* y = dst + static_cast<u64>(i) * QK_K;
-                for (u32 j = 0; j < QK_K / 4; ++j) {
-                    const u8 q = b[i].qs[j];
-                    y[j * 4 + 0] = (f32(i32(q & 3) - 1)) * d;
-                    y[j * 4 + 1] = (f32(i32((q >> 2) & 3) - 1)) * d;
-                    y[j * 4 + 2] = (f32(i32((q >> 4) & 3) - 1)) * d;
-                    y[j * 4 + 3] = (f32(i32((q >> 6) & 3) - 1)) * d;
+                // Stage-major: 32-byte stages, then 4 two-bit planes, then 32 lanes.
+                for (u32 j = 0; j < QK_K / 4; j += 32) {
+                    for (u32 l = 0; l < 4; ++l) {
+                        for (u32 m = 0; m < 32; ++m) {
+                            const u8 q = (b[i].qs[j + m] >> (l * 2)) & 3;
+                            *y++ = (f32(i32(q) - 1)) * d;
+                        }
+                    }
                 }
             }
             return;
