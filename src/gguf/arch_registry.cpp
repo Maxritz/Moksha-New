@@ -14,7 +14,7 @@ namespace {
 // listed below and rejected with its missing subsystem named.
 const char* kSupported[] = {"llama", "mistral",  "mistral3", "qwen2",   "qwen3",   "qwen2moe",
                            "qwen3moe", "mixtral", "olmoe", "gpt-oss", "deepseek2", "qwen35",
-                           "qwen35moe", "nemotron_h", "bitnet", "gptoss_moe"};
+                           "qwen35moe", "nemotron_h", "bitnet", "qwen4exp", "gptoss_moe"};
 
 struct ArchRequirement {
     const char* arch;
@@ -29,7 +29,6 @@ const ArchRequirement kNeeds[] = {
     // (the underscore spelling `qwen3_5` appears in some conversions); both are
     // handled by the Gated DeltaNet forward in the engine.
     {"qwen4_exp", "Gated DeltaNet + Qwen Sparse Attention + gated residual + n-gram embedding"},
-    {"qwen4exp", "Gated DeltaNet + Qwen Sparse Attention + gated residual + n-gram embedding"},
     {"deepseek4", "the DeepSeek V4 sparse-attention block layout"},
     {"deepseek4-dspark", "the DeepSeek V4 sparse-attention block layout"},
     {"nemotron_h_moe", "the Nemotron-H MoE block layout (gate-less routed experts)"},
@@ -144,11 +143,18 @@ bool arch_resolve(const GgufFile& g, ModelConfig* cfg, char* err, u64 err_len) {
     // MTP/NextN draft blocks are stored after the main decoder (e.g. Qwen3.5
     // ships blk.32 as a full-attention MTP head). Exclude trailing nextn blocks
     // so the recurrent/full-attention pattern matches the executed layers.
-    while (cfg->n_layer > 0) {
-        char nm[64];
-        std::snprintf(nm, sizeof(nm), "blk.%u.nextn.eh_proj.weight", cfg->n_layer - 1);
-        if (!g.tensor(nm)) break;
-        --cfg->n_layer;
+    if (std::strcmp(a, "qwen4exp") == 0) {
+        // block_count includes the MTP head; drop nextn_predict_layers of them.
+        u32 n_nextn = 0;
+        if (arch_u32(g, a, "nextn_predict_layers", &n_nextn) && cfg->n_layer > n_nextn)
+            cfg->n_layer -= n_nextn;
+    } else {
+        while (cfg->n_layer > 0) {
+            char nm[64];
+            std::snprintf(nm, sizeof(nm), "blk.%u.nextn.eh_proj.weight", cfg->n_layer - 1);
+            if (!g.tensor(nm)) break;
+            --cfg->n_layer;
+        }
     }
     if (!arch_u32(g, a, "embedding_length", &cfg->n_embd)) return fail("missing embedding_length", nullptr);
     if (!arch_u32(g, a, "attention.head_count", &cfg->n_head)) return fail("missing head_count", nullptr);
@@ -193,6 +199,7 @@ bool arch_resolve(const GgufFile& g, ModelConfig* cfg, char* err, u64 err_len) {
     // skip the divisibility check and derive head_dim from the tensors instead.
     const bool indep_head = std::strcmp(a, "qwen35") == 0 || std::strcmp(a, "qwen3_5") == 0 ||
                             std::strcmp(a, "qwen35moe") == 0 || std::strcmp(a, "mistral3") == 0 ||
+                            std::strcmp(a, "qwen4exp") == 0 ||
                             std::strcmp(a, "gpt-oss") == 0 || std::strcmp(a, "gptoss_moe") == 0 ||
                             std::strcmp(a, "nemotron_h") == 0;
     if (cfg->n_head == 0 || (!indep_head && cfg->n_embd % cfg->n_head != 0)) {
@@ -320,7 +327,7 @@ bool arch_resolve(const GgufFile& g, ModelConfig* cfg, char* err, u64 err_len) {
     // qwen35 Gated DeltaNet hybrid. Prefer metadata, fall back to tensor shapes
     // (the shapes are always present for the recurrent layers).
     if (std::strcmp(a, "qwen35") == 0 || std::strcmp(a, "qwen3_5") == 0 ||
-        std::strcmp(a, "qwen35moe") == 0) {
+        std::strcmp(a, "qwen35moe") == 0 || std::strcmp(a, "qwen4exp") == 0) {
         cfg->is_qwen35 = true;
         if (!arch_u32(g, a, "full_attention_interval", &cfg->full_attn_interval) ||
             cfg->full_attn_interval == 0)
@@ -374,6 +381,22 @@ bool arch_resolve(const GgufFile& g, ModelConfig* cfg, char* err, u64 err_len) {
         if (cfg->ssm_dt_rank == 0) cfg->ssm_dt_rank = 96;
         if (cfg->ssm_n_group == 0) cfg->ssm_n_group = 8;
         if (cfg->ssm_d_inner == 0) cfg->ssm_d_inner = cfg->n_embd;
+    }
+    // qwen4exp: Qwen Sparse Attention indexer, Gated Residual, n-gram PLE.
+    if (std::strcmp(a, "qwen4exp") == 0) {
+        cfg->is_qwen4exp = true;
+        arch_u32(g, a, "hyper_connection.count", &cfg->hc_count);
+        arch_u32(g, a, "hyper_connection.low_rank", &cfg->hc_low_rank);
+        arch_u32(g, a, "attention.indexer.head_count", &cfg->indexer_n_head);
+        arch_u32(g, a, "attention.indexer.key_length", &cfg->indexer_head_size);
+        arch_u32(g, a, "attention.indexer.top_k", &cfg->indexer_top_k);
+        arch_u32(g, a, "ple.ngram_size", &cfg->ple_ngram_size);
+        arch_u32(g, a, "ple.heads_per_ngram", &cfg->ple_heads_per_ngram);
+        arch_u32(g, a, "ple.conv_kernel", &cfg->ple_conv_kernel);
+        arch_u32(g, a, "embedding_length_per_layer_input", &cfg->ple_embd_per_layer);
+        if (arch_u32(g, a, "ple.layers", &cfg->ple_layer)) cfg->has_ple = true;
+        if (cfg->hc_count == 0) cfg->hc_count = 4;
+        if (cfg->hc_low_rank == 0) cfg->hc_low_rank = cfg->n_embd;
     }
     return true;
 }

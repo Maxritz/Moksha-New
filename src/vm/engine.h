@@ -136,6 +136,14 @@ class Engine {
         // Dense (single-expert) FFN used by llama/mistral-style decoders.
         Mat ffn_gate, ffn_up, ffn_down;
         bool has_dense_ffn = false;
+        // qwen4exp: fused GDN qkv+z, fused beta/alpha, hyper-connections, QSA indexer.
+        Mat wqkv_gate_fused, ssm_beta_alpha;
+        Mat hc_attn_up, hc_attn_down_inject, hc_ffn_up, hc_ffn_down_inject;
+        f32* hc_attn_norm = nullptr;
+        f32* hc_ffn_norm = nullptr;
+        Mat indexer_q, indexer_k;
+        f32* indexer_q_norm = nullptr;
+        f32* indexer_k_norm = nullptr;
     };
 
     bool resolve_tensors(char* err, u64 err_len);
@@ -147,6 +155,7 @@ class Engine {
     void qwen35_linear(u32 l);
     bool forward_nemotron_h(u32 token, u32 pos);
     void mamba2_layer(u32 l);
+    bool forward_qwen4exp(u32 token, u32 pos);
     void fwht_transform(f32* x, u32 n);  // prism.hadamard activation rotation for input width n
     void fwht_inverse(f32* x, u32 n);    // inverse (FWHT then signs)
     u32 hadamard_sign_offset(u32 width) const;
@@ -160,6 +169,13 @@ class Engine {
     Arena arena_;
     Tokenizer tok_;
     ExpertIndex experts_;
+    // qwen4exp n-gram PLE / output hyper-connection (global tensors).
+    Mat ple_per_layer_embd, ple_conv1d, ple_key, ple_value, ple_query;
+    f32* ple_norm_conv = nullptr;
+    f32* ple_norm_key = nullptr;
+    f32* ple_norm_query = nullptr;
+    Mat output_hc_up, output_hc_down;
+    f32* output_hc_norm = nullptr;
     LogicalCache logical_;
     PhysicalStore store_;
     KvCache kv_;

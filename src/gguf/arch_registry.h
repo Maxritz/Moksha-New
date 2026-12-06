@@ -60,6 +60,18 @@ struct ModelConfig {
     // qwen35 Gated DeltaNet (linear attention) hybrid.
     bool is_qwen35 = false;
     bool is_nemotron_h = false;  // Mamba2 (SSM) + attention + FFN hybrid
+    bool is_qwen4exp = false;    // GDN + QSA + Gated Residual + n-gram PLE
+    u32 hc_count = 0;            // hyper-connection branches
+    u32 hc_low_rank = 0;
+    u32 indexer_n_head = 0;
+    u32 indexer_head_size = 0;
+    u32 indexer_top_k = 0;
+    u32 ple_ngram_size = 0;
+    u32 ple_heads_per_ngram = 0;
+    u32 ple_conv_kernel = 0;
+    u32 ple_embd_per_layer = 0;
+    u32 ple_layer = 0;
+    bool has_ple = false;
     u32 full_attn_interval = 4;  // every Nth layer is full attention
     u32 ssm_d_conv = 4;
     u32 ssm_d_state = 128;

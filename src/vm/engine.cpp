@@ -465,9 +465,13 @@ bool Engine::resolve_tensors(char* err, u64 err_len) {
     }
 
     const GgufTensor* on = gguf_.tensor("output_norm.weight");
-    if (!on) return fail("missing output_norm.weight");
-    vector_from_tensor(on, out_norm_, cfg_.n_embd);
-    if (!out_norm_) return fail("out of arena for output_norm");
+    if (on) {
+        vector_from_tensor(on, out_norm_, cfg_.n_embd);
+        if (!out_norm_) return fail("out of arena for output_norm");
+    } else if (!cfg_.is_qwen4exp) {
+        // qwen4exp normalises through output_hc_norm instead.
+        return fail("missing output_norm.weight");
+    }
 
     auto bind = [&](const GgufTensor* t, Mat& m, u32 cols, u32 rows, const char* what) -> bool {
         if (!t) {
@@ -518,6 +522,28 @@ bool Engine::resolve_tensors(char* err, u64 err_len) {
         return true;
     };
 
+    if (cfg_.is_qwen4exp) {
+        auto bind2 = [&](const char* n, Mat& m) -> bool {
+            const GgufTensor* t = gguf_.tensor(n);
+            if (!t || t->n_dims < 2) return true;
+            return bind(t, m, static_cast<u32>(t->ne[0]), static_cast<u32>(t->ne[1]), n);
+        };
+        if (!bind2("per_layer_token_embd.weight", ple_per_layer_embd) ||
+            !bind2("ple_conv1d.weight", ple_conv1d) ||
+            !bind2("ple_key.weight", ple_key) ||
+            !bind2("ple_value.weight", ple_value) ||
+            !bind2("ple_query.weight", ple_query) ||
+            !bind2("output_hc_up.weight", output_hc_up) ||
+            !bind2("output_hc_down.weight", output_hc_down))
+            return false;
+        vector_from_tensor(gguf_.tensor("ple_norm_conv.weight"), ple_norm_conv, cfg_.ple_embd_per_layer);
+        vector_from_tensor(gguf_.tensor("ple_norm_key.weight"), ple_norm_key, cfg_.ple_embd_per_layer);
+        vector_from_tensor(gguf_.tensor("ple_norm_query.weight"), ple_norm_query, cfg_.ple_embd_per_layer);
+        vector_from_tensor(gguf_.tensor("output_hc_norm.weight"), output_hc_norm,
+                           cfg_.hc_count * cfg_.n_embd);
+        if (!ple_per_layer_embd.p) return fail("missing qwen4exp per_layer_token_embd");
+    }
+
     for (u32 l = 0; l < cfg_.n_layer; ++l) {
         Layer& L = layers_[l];
         char name[160];
@@ -532,8 +558,10 @@ bool Engine::resolve_tensors(char* err, u64 err_len) {
             vector_from_tensor(gguf_.tensor(name), L.ffn_norm, cfg_.n_embd);
         }
         if (!L.attn_norm || !L.ffn_norm) {
-            // nemotron_h reuses attn_norm for its FFN blocks (no separate ffn_norm).
-            if (cfg_.is_nemotron_h && L.attn_norm && !L.ffn_norm) {
+            if (cfg_.is_qwen4exp) {
+                // qwen4exp normalises through hc_attn_norm / hc_ffn_norm.
+            } else if (cfg_.is_nemotron_h && L.attn_norm && !L.ffn_norm) {
+                // nemotron_h reuses attn_norm for its FFN blocks.
                 L.ffn_norm = L.attn_norm;
             } else {
                 return fail("missing layer norms");
@@ -588,6 +616,73 @@ bool Engine::resolve_tensors(char* err, u64 err_len) {
                     !bind(fd, L.ffn_down, ff, cfg_.n_embd, "ffn_down")) return false;
                 L.has_dense_ffn = true;
                 if (ff > n_max_ff_) n_max_ff_ = ff;
+            }
+            if (!bind_shexp(l, L)) return false;
+            continue;
+        }
+
+        if (cfg_.is_qwen4exp) {
+            auto bind2 = [&](const char* n, Mat& m) -> bool {
+                const GgufTensor* t = gguf_.tensor(n);
+                if (!t || t->n_dims < 2) return true;
+                return bind(t, m, static_cast<u32>(t->ne[0]), static_cast<u32>(t->ne[1]), n);
+            };
+            char nm[64];
+            std::snprintf(nm, sizeof(nm), "blk.%u.hc_attn_up.weight", l);
+            if (!bind2(nm, L.hc_attn_up)) return false;
+            std::snprintf(nm, sizeof(nm), "blk.%u.hc_attn_down_inject.weight", l);
+            if (!bind2(nm, L.hc_attn_down_inject)) return false;
+            std::snprintf(nm, sizeof(nm), "blk.%u.hc_ffn_up.weight", l);
+            if (!bind2(nm, L.hc_ffn_up)) return false;
+            std::snprintf(nm, sizeof(nm), "blk.%u.hc_ffn_down_inject.weight", l);
+            if (!bind2(nm, L.hc_ffn_down_inject)) return false;
+            std::snprintf(nm, sizeof(nm), "blk.%u.hc_attn_norm.weight", l);
+            vector_from_tensor(gguf_.tensor(nm), L.hc_attn_norm, cfg_.hc_count * cfg_.n_embd);
+            std::snprintf(nm, sizeof(nm), "blk.%u.hc_ffn_norm.weight", l);
+            vector_from_tensor(gguf_.tensor(nm), L.hc_ffn_norm, cfg_.hc_count * cfg_.n_embd);
+            std::snprintf(nm, sizeof(nm), "blk.%u.attn_qkv_gate.weight", l);
+            if (gguf_.tensor(nm)) {
+                if (!bind2(nm, L.wqkv_gate_fused)) return false;
+                std::snprintf(name, sizeof(name), "blk.%u.ssm_conv1d.weight", l);
+                if (!bind2(name, L.ssm_conv1d)) return false;
+                std::snprintf(name, sizeof(name), "blk.%u.ssm_dt.bias", l);
+                vector_from_tensor(gguf_.tensor(name), L.ssm_dt, cfg_.ssm_dt_rank);
+                std::snprintf(name, sizeof(name), "blk.%u.ssm_a", l);
+                vector_from_tensor(gguf_.tensor(name), L.ssm_a, cfg_.ssm_dt_rank);
+                std::snprintf(name, sizeof(name), "blk.%u.ssm_norm.weight", l);
+                vector_from_tensor(gguf_.tensor(name), L.ssm_norm, cfg_.ssm_d_state);
+                std::snprintf(name, sizeof(name), "blk.%u.ssm_out.weight", l);
+                if (!bind2(name, L.ssm_out)) return false;
+                std::snprintf(name, sizeof(name), "blk.%u.ssm_beta_alpha.weight", l);
+                if (!bind2(name, L.ssm_beta_alpha)) return false;
+            } else {
+                std::snprintf(name, sizeof(name), "blk.%u.attn_q.weight", l);
+                if (!bind2(name, L.wq)) return false;
+                std::snprintf(name, sizeof(name), "blk.%u.attn_k.weight", l);
+                if (!bind2(name, L.wk)) return false;
+                std::snprintf(name, sizeof(name), "blk.%u.attn_v.weight", l);
+                if (!bind2(name, L.wv)) return false;
+                std::snprintf(name, sizeof(name), "blk.%u.attn_output.weight", l);
+                if (!bind2(name, L.wo)) return false;
+                std::snprintf(name, sizeof(name), "blk.%u.attn_q_norm.weight", l);
+                vector_from_tensor(gguf_.tensor(name), L.q_norm, cfg_.n_head_dim);
+                std::snprintf(name, sizeof(name), "blk.%u.attn_k_norm.weight", l);
+                vector_from_tensor(gguf_.tensor(name), L.k_norm, cfg_.n_head_dim);
+                std::snprintf(name, sizeof(name), "blk.%u.indexer_q_proj.weight", l);
+                if (!bind2(name, L.indexer_q)) return false;
+                std::snprintf(name, sizeof(name), "blk.%u.indexer_k_proj.weight", l);
+                if (!bind2(name, L.indexer_k)) return false;
+                std::snprintf(name, sizeof(name), "blk.%u.indexer_q_norm.weight", l);
+                vector_from_tensor(gguf_.tensor(name), L.indexer_q_norm, cfg_.indexer_head_size);
+                std::snprintf(name, sizeof(name), "blk.%u.indexer_k_norm.weight", l);
+                vector_from_tensor(gguf_.tensor(name), L.indexer_k_norm, cfg_.indexer_head_size);
+            }
+            std::snprintf(name, sizeof(name), "blk.%u.ffn_gate_inp.weight", l);
+            const GgufTensor* gi = gguf_.tensor(name);
+            if (gi) {
+                if (!bind(gi, L.gate_inp, cfg_.n_embd, cfg_.n_expert, "ffn_gate_inp")) return false;
+                std::snprintf(name, sizeof(name), "blk.%u.ffn_gate_inp.bias", l);
+                vector_from_tensor(gguf_.tensor(name), L.gate_inp_bias, cfg_.n_expert);
             }
             if (!bind_shexp(l, L)) return false;
             continue;
@@ -1146,6 +1241,15 @@ void Engine::mla_attention(u32 kv_slot, u32 pos, const Layer& L) {
     }
 }
 
+bool Engine::forward_qwen4exp(u32 token, u32 pos) {
+    (void)token;
+    (void)pos;
+    std::fprintf(stderr,
+                 "moksha: qwen4exp forward is not implemented "
+                 "(needs Qwen Sparse Attention, Gated Residual, n-gram PLE)\n");
+    return false;
+}
+
 // qwen35 helpers ----------------------------------------------------------------
 // Partial RoPE over the first n_rot dims (NeoX half-split, matching Qwen3.5's
 // rotate_half). For text the three mrope sections share one position, so the
@@ -1484,6 +1588,7 @@ bool Engine::forward(u32 token, u32 pos) {
     if (cfg_.is_mla) return forward_mla(token, pos);
     if (cfg_.is_qwen35) return forward_qwen35(token, pos);
     if (cfg_.is_nemotron_h) return forward_nemotron_h(token, pos);
+    if (cfg_.is_qwen4exp) return forward_qwen4exp(token, pos);
     if (token >= cfg_.n_vocab) return false;
     if (pos >= n_ctx_) return false;
     const u32 hd = cfg_.n_head_dim;
