@@ -5,6 +5,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <vector>
 
 #include "core/telemetry.h"
 #include "pal/pal.h"
@@ -211,6 +212,30 @@ bool Engine::load(const char* path, const EngineOpts& opts, char* err, u64 err_l
     loop_end_ = le;
     kv_slots_ = cfg_.n_layer + (loops - 1) * (le - lb);
 
+    // Per-slot KV geometry. Gemma 4 mixes sliding-window layers (small head_dim)
+    // with full-attention layers (large head_dim); every other family uses one
+    // uniform geometry, so the arrays are constant for them.
+    std::vector<u32> slot_nkv(kv_slots_), slot_hd(kv_slots_);
+    auto slot_layer = [&](u32 s) -> u32 {
+        if (s < loop_begin_) return s;
+        const u32 span = loop_end_ - loop_begin_;
+        if (s < loop_begin_ + span * loops_) return loop_begin_ + (s - loop_begin_) / loops_;
+        return loop_end_ + (s - (loop_begin_ + span * loops_));
+    };
+    u64 kv_dim_sum = 0, kv_blocks_sum = 0;
+    u32 kv_dim_max = 0;
+    for (u32 s = 0; s < kv_slots_; ++s) {
+        const u32 l = slot_layer(s);
+        const u32 nkv = cfg_.layer_n_head_kv[l] ? cfg_.layer_n_head_kv[l] : cfg_.n_head_kv;
+        const u32 hd = cfg_.layer_head_dim[l] ? cfg_.layer_head_dim[l] : cfg_.n_head_dim;
+        slot_nkv[s] = nkv;
+        slot_hd[s] = hd;
+        kv_dim_sum += static_cast<u64>(nkv) * hd;
+        kv_blocks_sum += static_cast<u64>(nkv) * (hd / QK);
+        kv_dim_max = std::max(kv_dim_max, nkv * hd);
+    }
+    kv_dim_ = kv_dim_max;
+
     // Context budget. KV is FP32 by default, or Q4_0-compressed (7.1x smaller)
     // when --kvq4 is set; either way fit it to a third of free memory.
     u32 n_ctx = opts.n_ctx ? opts.n_ctx : std::min<u32>(cfg_.n_ctx_train, 4096);
@@ -220,8 +245,8 @@ bool Engine::load(const char* path, const EngineOpts& opts, char* err, u64 err_l
     const u64 mla_row = mla ? (u64(cfg_.kv_lora) + cfg_.n_rot) : 0;  // f32 per pos per layer
     const u64 kv_per_pos = mla
         ? mla_row * kv_slots_ * sizeof(f32)
-        : (kvq ? 2ull * kv_slots_ * (kv_dim_ / QK) * sizeof(block_q4_0)
-               : 2ull * kv_slots_ * kv_dim_ * sizeof(f32));
+        : (kvq ? 2ull * kv_blocks_sum * sizeof(block_q4_0)
+               : 2ull * kv_dim_sum * sizeof(f32));
     const u64 kv_budget = pal::mem_available_bytes() / 3;
     if (kv_per_pos && kv_per_pos * n_ctx > kv_budget) {
         n_ctx = static_cast<u32>(std::max<u64>(64, kv_budget / kv_per_pos));
@@ -263,6 +288,15 @@ bool Engine::load(const char* path, const EngineOpts& opts, char* err, u64 err_l
         need += ((u64)d_in_proj + conv_dim + d_inner) * sizeof(f32);  // scratch
     }
     need += 32ull << 20;  // activations, route tables, norms, alignment slack
+    if (cfg_.is_gemma4) {
+        const u32 ple_w = cfg_.n_embd_per_layer * cfg_.n_layer;
+        u32 qkv_max = 0;
+        for (u32 l = 0; l < cfg_.n_layer; ++l) {
+            const u32 hd = cfg_.layer_head_dim[l];
+            qkv_max = std::max(qkv_max, cfg_.n_head * hd + 2u * cfg_.layer_n_head_kv[l] * hd);
+        }
+        need += (3ull * ple_w + cfg_.n_embd + qkv_max) * sizeof(f32);
+    }
     if (!arena_.init(need)) return fail("cannot reserve engine arena");
 
     layers_ = arena_.alloc_array<Layer>(cfg_.n_layer);
@@ -270,7 +304,7 @@ bool Engine::load(const char* path, const EngineOpts& opts, char* err, u64 err_l
     for (u32 i = 0; i < cfg_.n_layer; ++i) layers_[i] = Layer{};
 
     if (!mla) {
-        if (!kv_.init(arena_, kv_slots_, n_ctx_, cfg_.n_head_kv, cfg_.n_head_dim, kvq, err,
+        if (!kv_.init(arena_, kv_slots_, n_ctx_, slot_nkv.data(), slot_hd.data(), kvq, err,
                       err_len)) {
             return fail("kv cache init failed");
         }
@@ -329,6 +363,25 @@ bool Engine::load(const char* path, const EngineOpts& opts, char* err, u64 err_l
             (u64)cfg_.n_layer * (cfg_.ssm_d_conv - 1) * conv_dim * sizeof(f32), 64));
         if (!nm_zxBCdt_ || !nm_conv_ || !nm_y_ || !nm_state_ || !nm_conv_state_)
             return fail("out of arena for nemotron_h scratch/state");
+    }
+
+    if (cfg_.is_gemma4 && cfg_.n_embd_per_layer) {
+        const u32 ple_w = cfg_.n_embd_per_layer * cfg_.n_layer;
+        g_ple_ = arena_.alloc_array<f32>(ple_w);
+        g_ple_tok_ = arena_.alloc_array<f32>(ple_w);
+        g_ple_proj_ = arena_.alloc_array<f32>(ple_w);
+        g_pe_in_ = arena_.alloc_array<f32>(cfg_.n_embd);
+        if (!g_ple_ || !g_ple_tok_ || !g_ple_proj_ || !g_pe_in_)
+            return fail("out of arena for gemma4 scratch");
+    }
+    if (cfg_.is_gemma4) {
+        u32 qkv_max = 0;
+        for (u32 l = 0; l < cfg_.n_layer; ++l) {
+            const u32 hd = cfg_.layer_head_dim[l];
+            qkv_max = std::max(qkv_max, cfg_.n_head * hd + 2u * cfg_.layer_n_head_kv[l] * hd);
+        }
+        g_qkv_ = arena_.alloc_array<f32>(qkv_max);
+        if (!g_qkv_) return fail("out of arena for gemma4 qkv scratch");
     }
 
     if (!dense) {
@@ -442,7 +495,153 @@ void Engine::vector_from_tensor(const GgufTensor* t, f32*& dst, u32 expect) {
     for (u32 i = n; i < expect; ++i) dst[i] = 0.0f;
 }
 
+bool Engine::resolve_gemma4_tensors(char* err, u64 err_len) {
+    auto fail = [&](const char* msg) {
+        if (err && err_len) std::snprintf(err, err_len, "engine: %s", msg);
+        return false;
+    };
+    auto bind = [&](const GgufTensor* t, Mat& m, u32 cols, u32 rows, const char* what) -> bool {
+        if (!t) {
+            if (err && err_len) std::snprintf(err, err_len, "engine: missing %s", what);
+            return false;
+        }
+        const u64 got_rows = t->n_dims >= 2 ? t->ne[1] : 1;
+        if (t->n_dims < 1 || t->ne[0] != cols || got_rows != rows) {
+            if (err && err_len)
+                std::snprintf(err, err_len, "engine: %s shape mismatch (got %llux%llu)", what,
+                              static_cast<unsigned long long>(t->ne[0]),
+                              static_cast<unsigned long long>(t->ne[1]));
+            return false;
+        }
+        m.p = t->data;
+        m.t = t->type;
+        m.cols = cols;
+        m.rows = rows;
+        return true;
+    };
+
+    if (cfg_.n_expert) return fail("gemma4 MoE layers are not implemented yet");
+
+    const GgufTensor* te = gguf_.tensor("token_embd.weight");
+    if (!te || te->ne[0] != cfg_.n_embd) return fail("missing token_embd.weight");
+    tok_embd_ = Mat{te->data, te->type, static_cast<u32>(te->ne[1]), static_cast<u32>(te->ne[0])};
+
+    const GgufTensor* ow = gguf_.tensor("output.weight");
+    if (ow) {
+        if (!bind(ow, out_w_, cfg_.n_embd, cfg_.n_vocab, "output")) return false;
+        out_tied_ = false;
+    } else {
+        out_w_ = tok_embd_;
+        out_tied_ = true;
+    }
+    vector_from_tensor(gguf_.tensor("output_norm.weight"), out_norm_, cfg_.n_embd);
+    if (!out_norm_) return fail("missing output_norm.weight");
+
+    const u32 ple_w = cfg_.n_embd_per_layer * cfg_.n_layer;
+    if (cfg_.n_embd_per_layer) {
+        if (!bind(gguf_.tensor("per_layer_token_embd.weight"), g_ple_tok_embd_, ple_w,
+                  cfg_.n_vocab, "per_layer_token_embd"))
+            return false;
+        if (!bind(gguf_.tensor("per_layer_model_proj.weight"), g_ple_model_proj_, cfg_.n_embd,
+                  ple_w, "per_layer_model_proj"))
+            return false;
+        vector_from_tensor(gguf_.tensor("per_layer_proj_norm.weight"), g_ple_proj_norm_,
+                           cfg_.n_embd_per_layer);
+        if (!g_ple_proj_norm_) return fail("missing per_layer_proj_norm.weight");
+    }
+    if (cfg_.n_rot) {
+        vector_from_tensor(gguf_.tensor("rope_freqs.weight"), g_rope_freqs_, cfg_.n_rot / 2);
+        if (!g_rope_freqs_) return fail("missing rope_freqs.weight");
+    }
+
+    for (u32 l = 0; l < cfg_.n_layer; ++l) {
+        Layer& L = layers_[l];
+        char nm[160];
+        const u32 hd = cfg_.layer_head_dim[l];
+        const u32 q_dim = cfg_.n_head * hd;
+        const u32 kv_dim = cfg_.layer_n_head_kv[l] * hd;
+        std::snprintf(nm, sizeof(nm), "blk.%u.attn_norm.weight", l);
+        vector_from_tensor(gguf_.tensor(nm), L.attn_norm, cfg_.n_embd);
+        std::snprintf(nm, sizeof(nm), "blk.%u.post_attention_norm.weight", l);
+        vector_from_tensor(gguf_.tensor(nm), L.attn_post_norm, cfg_.n_embd);
+        std::snprintf(nm, sizeof(nm), "blk.%u.ffn_norm.weight", l);
+        vector_from_tensor(gguf_.tensor(nm), L.ffn_norm, cfg_.n_embd);
+        std::snprintf(nm, sizeof(nm), "blk.%u.post_ffw_norm.weight", l);
+        vector_from_tensor(gguf_.tensor(nm), L.ffn_post_norm, cfg_.n_embd);
+        if (!L.attn_norm || !L.attn_post_norm || !L.ffn_norm || !L.ffn_post_norm)
+            return fail("missing gemma4 layer norms");
+
+        const bool has_kv = cfg_.layer_has_kv[l];
+        std::snprintf(nm, sizeof(nm), "blk.%u.attn_qkv.weight", l);
+        const GgufTensor* qkv = has_kv ? gguf_.tensor(nm) : nullptr;
+        if (qkv) {
+            // Fused [Q; K; V] projection (some Gemma 4 conversions).
+            if (!bind(qkv, L.wqkv, cfg_.n_embd, q_dim + 2u * kv_dim, "attn_qkv")) return false;
+        } else {
+            std::snprintf(nm, sizeof(nm), "blk.%u.attn_q.weight", l);
+            if (!bind(gguf_.tensor(nm), L.wq, cfg_.n_embd, q_dim, "attn_q")) return false;
+            if (has_kv) {
+                std::snprintf(nm, sizeof(nm), "blk.%u.attn_k.weight", l);
+                if (!bind(gguf_.tensor(nm), L.wk, cfg_.n_embd, kv_dim, "attn_k")) return false;
+                std::snprintf(nm, sizeof(nm), "blk.%u.attn_v.weight", l);
+                if (gguf_.tensor(nm)) {
+                    if (!bind(gguf_.tensor(nm), L.wv, cfg_.n_embd, kv_dim, "attn_v")) return false;
+                } else {
+                    L.wv = L.wk;  // no v_proj: the reference uses K as V
+                }
+            }
+        }
+        std::snprintf(nm, sizeof(nm), "blk.%u.attn_output.weight", l);
+        if (!bind(gguf_.tensor(nm), L.wo, q_dim, cfg_.n_embd, "attn_output")) return false;
+        std::snprintf(nm, sizeof(nm), "blk.%u.attn_q_norm.weight", l);
+        vector_from_tensor(gguf_.tensor(nm), L.q_norm, hd);
+        if (has_kv) {
+            std::snprintf(nm, sizeof(nm), "blk.%u.attn_k_norm.weight", l);
+            vector_from_tensor(gguf_.tensor(nm), L.k_norm, hd);
+            if (!L.k_norm) return fail("missing gemma4 k norm");
+        }
+        if (!L.q_norm) return fail("missing gemma4 q norm");
+
+        std::snprintf(nm, sizeof(nm), "blk.%u.ffn_gate.weight", l);
+        const GgufTensor* fg = gguf_.tensor(nm);
+        std::snprintf(nm, sizeof(nm), "blk.%u.ffn_up.weight", l);
+        const GgufTensor* fu = gguf_.tensor(nm);
+        std::snprintf(nm, sizeof(nm), "blk.%u.ffn_down.weight", l);
+        const GgufTensor* fd = gguf_.tensor(nm);
+        if (!fg || !fu || !fd) return fail("missing gemma4 FFN tensors");
+        const u32 ff = static_cast<u32>(fu->ne[1]);
+        if (!bind(fg, L.ffn_gate, cfg_.n_embd, ff, "ffn_gate") ||
+            !bind(fu, L.ffn_up, cfg_.n_embd, ff, "ffn_up") ||
+            !bind(fd, L.ffn_down, ff, cfg_.n_embd, "ffn_down"))
+            return false;
+        L.has_dense_ffn = true;
+        if (ff > n_max_ff_) n_max_ff_ = ff;
+
+        if (cfg_.n_embd_per_layer) {
+            std::snprintf(nm, sizeof(nm), "blk.%u.inp_gate.weight", l);
+            if (!bind(gguf_.tensor(nm), L.g_inp_gate, cfg_.n_embd, cfg_.n_embd_per_layer,
+                      "inp_gate"))
+                return false;
+            std::snprintf(nm, sizeof(nm), "blk.%u.proj.weight", l);
+            if (!bind(gguf_.tensor(nm), L.g_proj, cfg_.n_embd_per_layer, cfg_.n_embd, "proj"))
+                return false;
+            std::snprintf(nm, sizeof(nm), "blk.%u.post_norm.weight", l);
+            vector_from_tensor(gguf_.tensor(nm), L.g_post_norm, cfg_.n_embd);
+            if (!L.g_post_norm) return fail("missing gemma4 per-layer post norm");
+        }
+        std::snprintf(nm, sizeof(nm), "blk.%u.layer_output_scale.weight", l);
+        if (const GgufTensor* os = gguf_.tensor(nm)) {
+            if (os->n_elements >= 1)
+                L.out_scale = reinterpret_cast<const f32*>(os->data)[0];
+        } else {
+            L.out_scale = 1.0f;
+        }
+    }
+    return true;
+}
+
 bool Engine::resolve_tensors(char* err, u64 err_len) {
+    if (cfg_.is_gemma4) return resolve_gemma4_tensors(err, err_len);
     auto fail = [&](const char* msg) {
         if (err && err_len) std::snprintf(err, err_len, "engine: %s", msg);
         return false;
@@ -1619,8 +1818,173 @@ bool Engine::forward_nemotron_h(u32 token, u32 pos) {
     return true;
 }
 
+void Engine::attention_gemma4(u32 kv_slot, u32 pos, u32 hd, u32 nkv, u32 swa) {
+    AttnCtx c;
+    c.q = q_;
+    c.kv = &kv_;
+    c.kv_slot = kv_slot;
+    c.out = attn_;
+    c.scores = scores_;
+    c.kbuf = kbuf_;
+    c.vbuf = vbuf_;
+    c.n_head = cfg_.n_head;
+    c.n_head_kv = nkv;
+    c.hd = hd;
+    c.n_ctx = n_ctx_;
+    c.pos = pos;
+    c.swa = swa;
+    c.sinks = nullptr;
+    c.scale = 1.0f;  // Gemma 4 uses self.scaling = 1.0
+    pool_.run(attn_task, &c, cfg_.n_head);
+}
+
+void Engine::rope_gemma4(f32* v, u32 n_head, u32 hd, u32 pos, u32 l) {
+    const bool swa = cfg_.layer_is_swa[l];
+    const u32 n_rot = swa ? cfg_.n_rot_swa : cfg_.n_rot;
+    const f32 theta = swa ? cfg_.rope_theta_swa : cfg_.rope_theta;
+    const u32 half = n_rot / 2;
+    for (u32 h = 0; h < n_head; ++h) {
+        f32* p = v + static_cast<u64>(h) * hd;
+        for (u32 i = 0; i < half; ++i) {
+            f32 inv = std::pow(theta, -2.0f * f32(i) / f32(n_rot));
+            if (!swa && g_rope_freqs_) inv /= g_rope_freqs_[i];
+            const f32 ang = f32(pos) * inv;
+            const f32 c = std::cos(ang), s = std::sin(ang);
+            const f32 a = p[i], b = p[i + half];
+            p[i] = a * c - b * s;
+            p[i + half] = a * s + b * c;
+        }
+    }
+}
+
+// Gemma 4 dense forward (E4B/E2B; MoE layers are rejected at load).
+bool Engine::forward_gemma4(u32 token, u32 pos) {
+    if (token >= cfg_.n_vocab || pos >= n_ctx_) return false;
+    const u32 n_embd = cfg_.n_embd;
+    const u32 pl = cfg_.n_embd_per_layer;
+    const u32 ple_w = pl * cfg_.n_layer;
+
+    auto gelu = [](f32 x) {
+        const f32 k = 0.7978845608028654f;  // sqrt(2/pi)
+        return 0.5f * x * (1.0f + std::tanh(k * (x + 0.044715f * x * x * x)));
+    };
+    auto rms_now = [](f32* p, u32 n, f32 eps) {
+        f32 ss = 0.0f;
+        for (u32 i = 0; i < n; ++i) ss += p[i] * p[i];
+        const f32 inv = 1.0f / std::sqrt(ss / static_cast<f32>(n) + eps);
+        for (u32 i = 0; i < n; ++i) p[i] *= inv;
+    };
+
+    // Scaled token embedding (Gemma multiplies by sqrt(n_embd)).
+    const u8* row =
+        static_cast<const u8*>(tok_embd_.p) + static_cast<u64>(token) * tok_embd_.row_bytes();
+    kern::dequant_row(tok_embd_.t, row, x_, n_embd);
+    const f32 emb_scale = std::sqrt(static_cast<f32>(n_embd));
+    for (u32 i = 0; i < n_embd; ++i) x_[i] *= emb_scale;
+
+    // Per-layer embeddings (PLE): project the input, norm each layer slice, add
+    // the token's per-layer embedding. Matches project_per_layer_inputs().
+    if (pl) {
+        const u8* prow = static_cast<const u8*>(g_ple_tok_embd_.p) +
+                         static_cast<u64>(token) * g_ple_tok_embd_.row_bytes();
+        kern::dequant_row(g_ple_tok_embd_.t, prow, g_ple_tok_, ple_w);
+        gemv(g_ple_model_proj_.t, g_ple_model_proj_.p, x_, g_ple_proj_, ple_w, n_embd);
+        const f32 eps2 = cfg_.rms_eps * static_cast<f32>(n_embd);
+        const f32 pn_scale = 1.0f / std::sqrt(2.0f);
+        const f32 tok_scale = std::sqrt(static_cast<f32>(pl)) / std::sqrt(2.0f);
+        for (u32 l = 0; l < cfg_.n_layer; ++l) {
+            f32* p = g_ple_proj_ + static_cast<u64>(l) * pl;
+            rms_now(p, pl, eps2);
+            for (u32 i = 0; i < pl; ++i) {
+                g_ple_[(static_cast<u64>(l) * pl) + i] =
+                    p[i] * g_ple_proj_norm_[i] * pn_scale +
+                    g_ple_tok_[(static_cast<u64>(l) * pl) + i] * tok_scale;
+            }
+        }
+    }
+
+    for (u32 l = 0; l < cfg_.n_layer; ++l) {
+        Layer& L = layers_[l];
+        const u32 hd = cfg_.layer_head_dim[l];
+        const u32 nkv = cfg_.layer_n_head_kv[l];
+        const u32 q_dim = cfg_.n_head * hd;
+        const u32 kv_dim = nkv * hd;
+        const u32 slot = l;  // gemma4 runs one pass (loops_ == 1)
+
+        kern::rmsnorm(xb_, x_, L.attn_norm, n_embd, cfg_.rms_eps);
+        if (L.wqkv.ok()) {
+            gemv(L.wqkv.t, L.wqkv.p, xb_, g_qkv_, q_dim + 2u * kv_dim, n_embd);
+            std::memcpy(q_, g_qkv_, static_cast<u64>(q_dim) * sizeof(f32));
+            std::memcpy(k_, g_qkv_ + q_dim, static_cast<u64>(kv_dim) * sizeof(f32));
+            std::memcpy(v_, g_qkv_ + q_dim + kv_dim, static_cast<u64>(kv_dim) * sizeof(f32));
+        } else {
+            gemv(L.wq.t, L.wq.p, xb_, q_, q_dim, n_embd);
+            if (cfg_.layer_has_kv[l]) {
+                gemv(L.wk.t, L.wk.p, xb_, k_, kv_dim, n_embd);
+                gemv(L.wv.t, L.wv.p, xb_, v_, kv_dim, n_embd);
+            }
+        }
+        for (u32 h = 0; h < cfg_.n_head; ++h)
+            kern::rmsnorm(q_ + static_cast<u64>(h) * hd, q_ + static_cast<u64>(h) * hd,
+                          L.q_norm, hd, cfg_.rms_eps);
+        rope_gemma4(q_, cfg_.n_head, hd, pos, l);
+
+        if (cfg_.layer_has_kv[l]) {
+            for (u32 h = 0; h < nkv; ++h) {
+                f32* kh = k_ + static_cast<u64>(h) * hd;
+                f32* vh = v_ + static_cast<u64>(h) * hd;
+                kern::rmsnorm(kh, kh, L.k_norm, hd, cfg_.rms_eps);
+                rms_now(vh, hd, cfg_.rms_eps);
+            }
+            rope_gemma4(k_, nkv, hd, pos, l);
+            kv_.store(slot, pos, k_, v_);
+        }
+        const u32 kv_slot = cfg_.layer_has_kv[l] ? slot : cfg_.layer_kv_source[l];
+        attention_gemma4(kv_slot, pos, hd, nkv, cfg_.layer_is_swa[l] ? cfg_.n_swa : 0);
+
+        gemv(L.wo.t, L.wo.p, attn_, proj_, n_embd, q_dim);
+        kern::rmsnorm(proj_, proj_, L.attn_post_norm, n_embd, cfg_.rms_eps);
+        kern::vec_add(x_, proj_, n_embd);
+
+        const u32 ff = L.ffn_up.rows;
+        kern::rmsnorm(xb_, x_, L.ffn_norm, n_embd, cfg_.rms_eps);
+        gemv(L.ffn_gate.t, L.ffn_gate.p, xb_, gu_, ff, n_embd);
+        gemv(L.ffn_up.t, L.ffn_up.p, xb_, uu_, ff, n_embd);
+        for (u32 i = 0; i < ff; ++i) act_[i] = gelu(gu_[i]) * uu_[i];
+        gemv(L.ffn_down.t, L.ffn_down.p, act_, down_, n_embd, ff);
+        kern::rmsnorm(down_, down_, L.ffn_post_norm, n_embd, cfg_.rms_eps);
+        kern::vec_add(x_, down_, n_embd);
+
+        if (pl) {
+            std::memcpy(g_pe_in_, x_, static_cast<u64>(n_embd) * sizeof(f32));
+            gemv(L.g_inp_gate.t, L.g_inp_gate.p, x_, g_ple_proj_, pl, n_embd);
+            for (u32 i = 0; i < pl; ++i) g_ple_proj_[i] = gelu(g_ple_proj_[i]);
+            const f32* pl_layer = g_ple_ + static_cast<u64>(l) * pl;
+            for (u32 i = 0; i < pl; ++i) g_ple_proj_[i] *= pl_layer[i];
+            gemv(L.g_proj.t, L.g_proj.p, g_ple_proj_, down_, n_embd, pl);
+            kern::rmsnorm(down_, down_, L.g_post_norm, n_embd, cfg_.rms_eps);
+            for (u32 i = 0; i < n_embd; ++i) x_[i] = g_pe_in_[i] + down_[i];
+        }
+        if (L.out_scale != 1.0f) {
+            for (u32 i = 0; i < n_embd; ++i) x_[i] *= L.out_scale;
+        }
+    }
+
+    kern::rmsnorm(xb_, x_, out_norm_, n_embd, cfg_.rms_eps);
+    gemv(out_w_.t, out_w_.p, xb_, logits_, cfg_.n_vocab, n_embd);
+    if (cfg_.final_logit_softcapping > 0.0f) {
+        const f32 cap = cfg_.final_logit_softcapping;
+        for (u32 i = 0; i < cfg_.n_vocab; ++i)
+            logits_[i] = cap * std::tanh(logits_[i] / cap);
+    }
+    ++stats_.tokens;
+    ++pos_;
+    return true;
+}
+
 bool Engine::forward(u32 token, u32 pos) {
     if (cfg_.is_mla) return forward_mla(token, pos);
+    if (cfg_.is_gemma4) return forward_gemma4(token, pos);
     if (cfg_.is_qwen35) return forward_qwen35(token, pos);
     if (cfg_.is_nemotron_h) return forward_nemotron_h(token, pos);
     if (cfg_.is_qwen4exp) return forward_qwen4exp(token, pos);

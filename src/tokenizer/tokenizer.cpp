@@ -138,7 +138,8 @@ bool Tokenizer::init(const GgufFile& g, Arena& arena, char* err, u64 err_len) {
     if (g.get_str("tokenizer.ggml.model", &model)) {
         const std::string_view m = model.view();
         kind_ = (m == "gpt2" || m == "qwen2" || m == "qwen3") ? Kind::Gpt2Bpe
-                                                             : Kind::SentencePiece;
+             : (m == "gemma4" || m == "gemma3")               ? Kind::GemmaBpe
+                                                              : Kind::SentencePiece;
     }
 
     const GgufString* toks = nullptr;
@@ -217,6 +218,11 @@ bool Tokenizer::init(const GgufFile& g, Arena& arena, char* err, u64 err_len) {
         byte_to_token_[b] = id;
     }
     cp_to_byte_[0x2581] = ' ';  // SentencePiece '▁'
+    if (kind_ == Kind::GemmaBpe) {
+        // Gemma BPE writes a word-initial space as U+2581, not GPT-2's 'Ġ'.
+        const u32 sp = find_piece("\xE2\x96\x81");
+        if (sp != kNoToken) byte_to_token_[0x20] = sp;
+    }
 
     // Special ids.
     bos_ = unk_ = eos_ = kNoToken;

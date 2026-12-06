@@ -172,7 +172,7 @@ rather than miscomputing:
 | `qwen4_exp` | Gated DeltaNet + Qwen Sparse Attention + gated residual + n-gram embedding |
 | `deepseek4`, `deepseek4-dspark` | DeepSeek V4 sparse-attention block layout |
 | `nemotron_h_moe` | Nemotron-H MoE block layout (gate-less routed experts) |
-| `gemma4`, `gemma4-assistant`, `gemma3` | Gemma block layout (per-head norms, sliding-window attention) |
+| `gemma4-assistant`, `gemma3` | Gemma block layout (per-head norms, sliding-window attention) |
 | `granite` | Granite block layout |
 | `phi3` | Phi-3 block layout (needs the qwen4 pre-tokenizer with ignore_merges) |
 | `starcoder2` | StarCoder2 block layout |
@@ -189,6 +189,14 @@ rather than miscomputing:
 
 `--inspect` still parses any of them, which is the intended way to map their
 tensor layout before writing the kernels.
+
+Gemma 4 (dense E4B/E2B and the 12B/26B/31B families) runs through a dedicated
+path: per-layer head dims (sliding-window 256 vs full 512), per-layer KV head
+counts, KV-sharing layers, per-layer embeddings (PLE), GeGLU FFN, and the
+30.0 logit softcap. Verified: E4B Q4_K_M greedy is token-exact with
+llama.cpp; E4B Q8_0 logits match at cos 0.99996; the 12B top-1 matches the
+reference for each quant (Q4_K 496, Q6_K 9079), with logit drift that grows
+with depth on the 48-layer Q4_K file.
 
 ## Quantisation support
 

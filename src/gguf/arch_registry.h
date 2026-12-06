@@ -80,6 +80,22 @@ struct ModelConfig {
     u32 ssm_dt_rank = 32;
     u32 ssm_n_group = 16;
     u32 ssm_d_inner = 4096;
+    // gemma4: per-layer attention geometry. Sliding-window layers use a smaller
+    // head_dim than full-attention layers, and the last `shared_kv_layers` layers
+    // reuse an earlier layer's KV instead of writing their own.
+    static constexpr u32 kMaxLayers = 512;
+    u32 layer_n_head_kv[kMaxLayers] = {};
+    u32 layer_head_dim[kMaxLayers] = {};
+    u32 layer_kv_source[kMaxLayers] = {};  // layer whose KV this layer reads
+    u8 layer_has_kv[kMaxLayers] = {};      // 1 = writes its own KV
+    u8 layer_is_swa[kMaxLayers] = {};      // 1 = sliding-window attention
+    bool is_gemma4 = false;
+    u32 n_embd_per_layer = 0;   // per-layer embedding width (PLE)
+    u32 n_layer_kv_from_start = 0;
+    u32 n_head_dim_swa = 0;     // sliding-window head dim
+    u32 n_rot_swa = 0;          // sliding-window rope dims
+    f32 rope_theta_swa = 0.0f;  // sliding-window rope base
+    f32 final_logit_softcapping = 0.0f;
 };
 
 bool arch_supported(const char* arch);

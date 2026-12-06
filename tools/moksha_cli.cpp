@@ -23,6 +23,7 @@ struct Args {
     const char* model = nullptr;
     const char* prompt = nullptr;
     int tokens = 128;
+    std::string ids;
     f32 temp = 0.8f;
     int top_k = 40;
     f32 top_p = 0.95f;
@@ -48,6 +49,7 @@ void usage() {
         "moksha %s — clean-room MoE GGUF inference (x86-64)\n"
         "usage: moksha_cli --model model.gguf [options]\n"
         "  --prompt TEXT      single-shot completion\n"
+        "  --ids \"2,818,...\"  explicit token ids (bypasses the tokenizer)\n"
         "  --tokens N         max generated tokens (default 128)\n"
         "  --temp F           temperature (default 0.8, 0 = greedy)\n"
         "  --top-k N          top-k (default 40)\n"
@@ -86,6 +88,8 @@ bool parse(int argc, char** argv, Args& a) {
         } else if (k == "--tokens") {
             const char* v = next("--tokens");
             if (v) a.tokens = std::atoi(v);
+        } else if (k == "--ids") {
+            a.ids = next("--ids");
         } else if (k == "--temp") {
             const char* v = next("--temp");
             if (v) a.temp = static_cast<f32>(std::atof(v));
@@ -252,10 +256,25 @@ int inspect_file(const char* path) {
 }
 
 bool generate(moksha::Engine& e, moksha::Sampler& s, const std::string& prompt, int max_tokens,
-              bool stream) {
+              bool stream, const std::string& id_arg) {
     const moksha::Tokenizer& tok = e.tokenizer();
     std::vector<moksha::u32> ids(prompt.size() + 16);
-    const moksha::u32 n = tok.encode(prompt, ids.data(), static_cast<moksha::u32>(ids.size()));
+    moksha::u32 n;
+    if (!id_arg.empty()) {
+        ids.clear();
+        const char* p = id_arg.c_str();
+        while (*p) {
+            char* end = nullptr;
+            const unsigned long v = std::strtoul(p, &end, 10);
+            if (end == p) break;
+            ids.push_back(static_cast<moksha::u32>(v));
+            p = end;
+            while (*p == ',' || *p == ' ') ++p;
+        }
+        n = static_cast<moksha::u32>(ids.size());
+    } else {
+        n = tok.encode(prompt, ids.data(), static_cast<moksha::u32>(ids.size()));
+    }
     char err[512];
     if (!e.prefill(ids.data(), n, err, sizeof(err))) {
         std::fprintf(stderr, "error: %s\n", err);
@@ -331,7 +350,7 @@ int main(int argc, char** argv) {
 
     if (a.bench) {
         e.reset();
-        const bool ok = generate(e, s, "The quick brown fox", 32, false);
+        const bool ok = generate(e, s, "The quick brown fox", 32, false, "");
         const moksha::EngineStats& st = e.stats();
         std::printf(
             "{\"kind\":\"bench\",\"prefill_s\":%.4f,\"decode_s\":%.4f,\"tokens\":%llu,"
@@ -342,7 +361,7 @@ int main(int argc, char** argv) {
     }
 
     if (a.prompt) {
-        const bool ok = generate(e, s, a.prompt, a.tokens, true);
+        const bool ok = generate(e, s, a.prompt, a.tokens, true, a.ids);
         return ok ? 0 : 1;
     }
 
@@ -357,7 +376,7 @@ int main(int argc, char** argv) {
             e.reset();
             continue;
         }
-        if (!generate(e, s, line, a.tokens, true)) break;
+        if (!generate(e, s, line, a.tokens, true, a.ids)) break;
         e.reset();  // each turn is independent (no chat template yet)
     }
     return 0;

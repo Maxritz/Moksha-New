@@ -1,6 +1,7 @@
 // MOKSHA — model architecture resolution from GGUF metadata.
 #include "gguf/arch_registry.h"
 
+#include <algorithm>
 #include <cstdio>
 #include <cstring>
 #include <cmath>
@@ -14,7 +15,8 @@ namespace {
 // listed below and rejected with its missing subsystem named.
 const char* kSupported[] = {"llama", "mistral",  "mistral3", "qwen2",   "qwen3",   "qwen2moe",
                            "qwen3moe", "mixtral", "olmoe", "gpt-oss", "deepseek2", "qwen35",
-                           "qwen35moe", "nemotron_h", "bitnet", "qwen4exp", "gptoss_moe"};
+                           "qwen35moe", "nemotron_h", "bitnet", "qwen4exp", "gemma4",
+                           "gptoss_moe"};
 
 struct ArchRequirement {
     const char* arch;
@@ -32,7 +34,6 @@ const ArchRequirement kNeeds[] = {
     {"deepseek4", "the DeepSeek V4 sparse-attention block layout"},
     {"deepseek4-dspark", "the DeepSeek V4 sparse-attention block layout"},
     {"nemotron_h_moe", "the Nemotron-H MoE block layout (gate-less routed experts)"},
-    {"gemma4", "the Gemma 4 block layout (per-head norms, sliding-window attention)"},
     {"gemma4-assistant", "the Gemma 4 assistant block layout"},
     {"gemma3", "the Gemma 3 block layout"},
     {"granite", "the Granite block layout"},
@@ -193,6 +194,67 @@ bool arch_resolve(const GgufFile& g, ModelConfig* cfg, char* err, u64 err_len) {
             else if (ow && ow->n_dims >= 2) cfg->n_vocab = static_cast<u32>(ow->ne[1]);
             else return fail("missing vocab size", nullptr);
         }
+    }
+
+    // gemma4: per-layer head dims (SWA vs full), KV sharing, per-layer PLE.
+    if (std::strcmp(a, "gemma4") == 0) {
+        cfg->is_gemma4 = true;
+        arch_u32(g, a, "attention.key_length", &cfg->n_head_dim);
+        arch_u32(g, a, "attention.key_length_swa", &cfg->n_head_dim_swa);
+        arch_u32(g, a, "rope.dimension_count", &cfg->n_rot);
+        arch_u32(g, a, "rope.dimension_count_swa", &cfg->n_rot_swa);
+        arch_f32(g, a, "rope.freq_base_swa", &cfg->rope_theta_swa);
+        arch_f32(g, a, "final_logit_softcapping", &cfg->final_logit_softcapping);
+        arch_u32(g, a, "embedding_length_per_layer_input", &cfg->n_embd_per_layer);
+        u32 shared = 0;
+        arch_u32(g, a, "attention.shared_kv_layers", &shared);
+        cfg->n_layer_kv_from_start = cfg->n_layer > shared ? cfg->n_layer - shared : 0;
+        if (cfg->n_head_dim_swa == 0) cfg->n_head_dim_swa = cfg->n_head_dim;
+        if (cfg->n_rot == 0) cfg->n_rot = cfg->n_head_dim;
+        if (cfg->n_rot_swa == 0) cfg->n_rot_swa = cfg->n_head_dim_swa;
+        if (cfg->rope_theta_swa <= 0.0f) cfg->rope_theta_swa = cfg->rope_theta;
+        char key[160];
+        std::snprintf(key, sizeof(key), "%s.attention.sliding_window_pattern", a);
+        const GgufKv* pat = g.kv(key);
+        if (pat && pat->value.type == GGUF_ARRAY && pat->value.arr_type == GGUF_BOOL &&
+            pat->value.arr_count >= cfg->n_layer) {
+            const u8* p = static_cast<const u8*>(pat->value.arr_data);
+            for (u32 l = 0; l < cfg->n_layer; ++l) cfg->layer_is_swa[l] = p[l] ? 1 : 0;
+        }
+        // Per-layer KV head count (some full-attention layers use a single head).
+        std::snprintf(key, sizeof(key), "%s.attention.head_count_kv", a);
+        const GgufKv* hkv = g.kv(key);
+        if (hkv && hkv->value.type == GGUF_ARRAY && hkv->value.arr_count >= cfg->n_layer) {
+            const u32 t = hkv->value.arr_type;
+            for (u32 l = 0; l < cfg->n_layer; ++l) {
+                u64 v = cfg->n_head_kv;
+                switch (t) {
+                    case GGUF_UINT32: v = static_cast<const u32*>(hkv->value.arr_data)[l]; break;
+                    case GGUF_UINT64: v = static_cast<const u64*>(hkv->value.arr_data)[l]; break;
+                    case GGUF_INT32:
+                        v = static_cast<u64>(static_cast<const i32*>(hkv->value.arr_data)[l]);
+                        break;
+                    default: break;
+                }
+                cfg->layer_n_head_kv[l] = static_cast<u32>(v);
+            }
+        }
+        for (u32 l = 0; l < cfg->n_layer; ++l) {
+            const u32 swa = cfg->layer_is_swa[l];
+            const bool has_kv = l < cfg->n_layer_kv_from_start;
+            cfg->layer_has_kv[l] = has_kv ? 1 : 0;
+            const u32 src = has_kv ? l
+                : (cfg->n_layer_kv_from_start > (swa ? 2u : 1u)
+                       ? cfg->n_layer_kv_from_start - (swa ? 2u : 1u)
+                       : 0);
+            cfg->layer_kv_source[l] = src;
+            cfg->layer_head_dim[l] = swa ? cfg->n_head_dim_swa : cfg->n_head_dim;
+            if (!cfg->layer_n_head_kv[l]) cfg->layer_n_head_kv[l] = cfg->n_head_kv;
+            cfg->n_head_kv = std::max(cfg->n_head_kv, cfg->layer_n_head_kv[l]);
+        }
+        // Scratch/binding use the maximum geometry.
+        cfg->n_head_dim = std::max(cfg->n_head_dim, cfg->n_head_dim_swa);
+        return true;
     }
 
     // qwen35/gpt-oss have an attention head_dim independent of n_embd/n_head, so

@@ -14,11 +14,15 @@ constexpr u32 kNoToken = 0xFFFFFFFFu;
 
 class Tokenizer {
   public:
-    enum class Kind : u8 { Gpt2Bpe = 0, SentencePiece = 1 };
+    enum class Kind : u8 { Gpt2Bpe = 0, SentencePiece = 1, GemmaBpe = 2 };
 
     bool init(const GgufFile& g, Arena& arena, char* err, u64 err_len);
     Kind kind() const { return kind_; }
-    const char* kind_name() const { return kind_ == Kind::Gpt2Bpe ? "gpt2-bpe" : "spm"; }
+    const char* kind_name() const {
+        return kind_ == Kind::Gpt2Bpe ? "gpt2-bpe"
+             : kind_ == Kind::GemmaBpe ? "gemma-bpe"
+                                       : "spm";
+    }
     u32 n_vocab() const { return n_vocab_; }
     u32 id_bos() const { return bos_; }
     u32 id_eos() const { return eos_; }

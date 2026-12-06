@@ -147,10 +147,18 @@ class Engine {
         Mat indexer_q, indexer_k;
         f32* indexer_q_norm = nullptr;
         f32* indexer_k_norm = nullptr;
+        // gemma4: post-attention/FFN norms, per-layer PLE, layer output scale.
+        f32* attn_post_norm = nullptr;
+        f32* ffn_post_norm = nullptr;
+        Mat g_inp_gate, g_proj;
+        f32* g_post_norm = nullptr;
+        f32 out_scale = 1.0f;
     };
 
     bool resolve_tensors(char* err, u64 err_len);
+    bool resolve_gemma4_tensors(char* err, u64 err_len);
     bool forward(u32 token, u32 pos);
+    bool forward_gemma4(u32 token, u32 pos);
     bool forward_mla(u32 token, u32 pos);
     void mla_attention(u32 kv_slot, u32 pos, const Layer& L);
     bool forward_qwen35(u32 token, u32 pos);
@@ -164,6 +172,8 @@ class Engine {
     u32 hadamard_sign_offset(u32 width) const;
     void gemv(TensorType t, const void* w, const f32* x, f32* y, u32 rows, u32 cols);
     void attention(u32 kv_slot, u32 pos, const f32* sinks);
+    void attention_gemma4(u32 kv_slot, u32 pos, u32 hd, u32 nkv, u32 swa);
+    void rope_gemma4(f32* v, u32 n_head, u32 hd, u32 pos, u32 l);
     bool moe(u32 layer, const f32* x);
     void vector_from_tensor(const GgufTensor* t, f32*& dst, u32 expect);
 
@@ -179,6 +189,17 @@ class Engine {
     f32* ple_norm_query = nullptr;
     Mat output_hc_up, output_hc_down;
     f32* output_hc_norm = nullptr;
+    // gemma4 global tensors + scratch.
+    Mat g_ple_tok_embd_, g_ple_model_proj_;
+    f32* g_rope_freqs_ = nullptr;
+    f32* g_ple_proj_norm_ = nullptr;
+    f32* g_ple_ = nullptr;       // [n_embd_per_layer * n_layer]
+    f32* g_ple_tok_ = nullptr;   // [n_embd_per_layer * n_layer]
+    f32* g_ple_proj_ = nullptr;  // [n_embd_per_layer * n_layer]
+    f32* g_pe_in_ = nullptr;     // [n_embd]
+    f32* g_qkv_ = nullptr;       // [max(q_dim + 2*kv_dim)] fused qkv scratch
+    u32 n_rot_swa_ = 0;
+    f32 rope_theta_swa_ = 0.0f;
     LogicalCache logical_;
     PhysicalStore store_;
     KvCache kv_;
