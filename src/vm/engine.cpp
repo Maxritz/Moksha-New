@@ -866,13 +866,30 @@ bool Engine::resolve_tensors(char* err, u64 err_len) {
         std::snprintf(name, sizeof(name), "blk.%u.attn_k_norm.weight", l);
         vector_from_tensor(gguf_.tensor(name), L.k_norm, cfg_.n_head_dim);
 
-        // Optional attention biases (Qwen2 family).
+        // Optional attention biases (Qwen2 family; gpt-oss adds attn_output.bias).
         std::snprintf(name, sizeof(name), "blk.%u.attn_q.bias", l);
         vector_from_tensor(gguf_.tensor(name), L.bq, q_dim_);
         std::snprintf(name, sizeof(name), "blk.%u.attn_k.bias", l);
         vector_from_tensor(gguf_.tensor(name), L.bk, kv_dim_);
         std::snprintf(name, sizeof(name), "blk.%u.attn_v.bias", l);
         vector_from_tensor(gguf_.tensor(name), L.bv, kv_dim_);
+        std::snprintf(name, sizeof(name), "blk.%u.attn_output.bias", l);
+        vector_from_tensor(gguf_.tensor(name), L.bo, cfg_.n_embd);
+
+        // gpt-oss: per-expert FFN biases (one bias vector per expert).
+        if (cfg_.n_expert) {
+            auto bind2 = [&](const char* n, Mat& m) -> void {
+                const GgufTensor* t = gguf_.tensor(n);
+                if (t && t->n_dims >= 2)
+                    (void)bind(t, m, static_cast<u32>(t->ne[0]), static_cast<u32>(t->ne[1]), n);
+            };
+            std::snprintf(name, sizeof(name), "blk.%u.ffn_gate_exps.bias", l);
+            bind2(name, L.gate_exps_bias);
+            std::snprintf(name, sizeof(name), "blk.%u.ffn_up_exps.bias", l);
+            bind2(name, L.up_exps_bias);
+            std::snprintf(name, sizeof(name), "blk.%u.ffn_down_exps.bias", l);
+            bind2(name, L.down_exps_bias);
+        }
 
         // Optional shared expert.
         if (!bind_shexp(l, L)) return false;
@@ -924,6 +941,13 @@ void Engine::attention(u32 kv_slot, u32 pos, const f32* sinks) {
 
 bool Engine::moe(u32 layer, const f32* xin) {
     Layer& L = layers_[layer];
+
+    // gpt-oss: per-expert bias vector at expert e's offset within a [width, n_expert] F32 tensor.
+    auto add_expert_bias = [](const Mat& m, u32 e, f32* dst, u32 n) {
+        if (!m.p || m.t != TensorType::F32) return;
+        const f32* b = static_cast<const f32*>(m.p) + static_cast<u64>(e) * m.cols;
+        for (u32 i = 0; i < n; ++i) dst[i] += b[i];
+    };
 
     // Dense decoder (llama/mistral-style, or leading_dense MLA layers): one SwiGLU FFN, no routing.
     if (!cfg_.n_expert || L.has_dense_ffn) {
@@ -1077,8 +1101,15 @@ bool Engine::moe(u32 layer, const f32* xin) {
         const u32 ff = experts_.n_ff_layer(layer);
         gemv(tg, wg, xin, gu_, ff, cfg_.n_embd);
         gemv(tu, wu, xin, uu_, ff, cfg_.n_embd);
+        // gpt-oss: add this expert's gate/up bias vectors.
+        if (L.gate_exps_bias.p)
+            add_expert_bias(L.gate_exps_bias, e, gu_, ff);
+        if (L.up_exps_bias.p)
+            add_expert_bias(L.up_exps_bias, e, uu_, ff);
         kern::swiglu(act_, gu_, uu_, ff);
         gemv(td, wd, act_, down_, cfg_.n_embd, ff);
+        if (L.down_exps_bias.p)
+            add_expert_bias(L.down_exps_bias, e, down_, cfg_.n_embd);
         const f32 weight = w[i];
         for (u32 d = 0; d < cfg_.n_embd; ++d) moe_out_[d] += weight * down_[d];
     }
@@ -1631,6 +1662,7 @@ bool Engine::forward(u32 token, u32 pos) {
         if (L.attn_sub_norm)
             kern::rmsnorm(attn_, attn_, L.attn_sub_norm, q_dim_, cfg_.rms_eps);
         gemv(L.wo.t, L.wo.p, attn_, proj_, cfg_.n_embd, q_dim_);
+        if (L.bo) kern::vec_add(proj_, L.bo, cfg_.n_embd);  // gpt-oss attn_output bias
         kern::vec_add(x_, proj_, cfg_.n_embd);
 
         kern::rmsnorm(xb_, x_, L.ffn_norm, cfg_.n_embd, cfg_.rms_eps);

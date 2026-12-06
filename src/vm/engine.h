@@ -129,7 +129,10 @@ class Engine {
         f32* bq = nullptr;
         f32* bk = nullptr;
         f32* bv = nullptr;
+        f32* bo = nullptr;               // attn_output bias (gpt-oss)
         f32* gate_inp_bias = nullptr;   // router bias (gpt-oss)
+        // Per-expert FFN biases (gpt-oss): [ff, n_expert] for gate/up, [n_embd, n_expert] for down.
+        Mat gate_exps_bias, up_exps_bias, down_exps_bias;
         Mat shexp_gate, shexp_up, shexp_down, shexp_router;
         bool has_shexp = false;
         f32* attn_sinks = nullptr;   // per-head sink logits (gpt-oss), n_head
