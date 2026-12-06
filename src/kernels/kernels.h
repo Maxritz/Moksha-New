@@ -61,6 +61,8 @@ void matmul_q8_0_batch(const void* w, const f32* x, f32* y, u32 rows, u32 cols,
 // kern::softmax_inplace forward here when AVX2 is present.
 void rmsnorm(f32* out, const f32* x, const f32* w, u32 n, f32 eps);
 void softmax_inplace(f32* x, u32 n);
+void swiglu(f32* out, const f32* gate, const f32* up, u32 n);
+void swiglu_oai(f32* out, const f32* gate, const f32* up, u32 n);
 }  // namespace box
 
 // Shared math -----------------------------------------------------------------

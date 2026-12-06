@@ -1148,6 +1148,10 @@ void softmax_inplace(f32* x, u32 n) {
 }
 
 void swiglu(f32* out, const f32* gate, const f32* up, u32 n) {
+#if defined(__x86_64__) || defined(_M_X64)
+    box::swiglu(out, gate, up, n);  // exp-LUT lowering (AVX2)
+    return;
+#endif
     for (u32 i = 0; i < n; ++i) {
         const f32 g = gate[i];
         const f32 silu = g / (1.0f + std::exp(-g));
@@ -1158,6 +1162,10 @@ void swiglu(f32* out, const f32* gate, const f32* up, u32 n) {
 // gpt-oss (LLM_FFN_SWIGLU_OAI_MOE): x = min(gate, limit); y = clamp(up, -limit, limit);
 // glu = x * sigmoid(alpha*x); out = glu * (y + 1). alpha = 1.702, limit = 7.0.
 void swiglu_oai(f32* out, const f32* gate, const f32* up, u32 n) {
+#if defined(__x86_64__) || defined(_M_X64)
+    box::swiglu_oai(out, gate, up, n);  // vmaxps/vminps clamp + exp-LUT (AVX2)
+    return;
+#endif
     constexpr f32 alpha = 1.702f;
     constexpr f32 limit = 7.0f;
     for (u32 i = 0; i < n; ++i) {

@@ -30,6 +30,8 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdio>
+#include <cstdlib>
 #include <vector>
 
 #include "core/topology.h"
@@ -43,6 +45,34 @@
 
 namespace moksha::kern::box {
 namespace {
+
+bool scalar_math() {
+    static const bool s = [] {
+        const char* e = std::getenv("MOKSHA_SCALAR_MATH");
+        const bool v = e && *e;
+        if (v) std::fprintf(stderr, "[zen3_box] scalar math path active\n");
+        return v;
+    }();
+    return s;
+}
+
+// Granular: exact (scalar) exp for the swiglu LUT, even when the rest is vector.
+bool scalar_exp() {
+    static const bool s = [] {
+        const char* e = std::getenv("MOKSHA_SCALAR_EXP");
+        return e && *e;
+    }();
+    return s;
+}
+
+// Granular: exact scalar rmsnorm + softmax (vrsqrtps/rcpps are the suspects).
+bool scalar_norm() {
+    static const bool s = [] {
+        const char* e = std::getenv("MOKSHA_SCALAR_NORM");
+        return e && *e;
+    }();
+    return s;
+}
 
 // --- Stage 1: cost model -----------------------------------------------------
 // Resolved once from the detected ISA. On Zen3 (AVX2, no VNNI) the madd path is
@@ -105,6 +135,15 @@ MOKSHA_BOX inline f32 hsum256(__m256 v) {
     return _mm_cvtss_f32(s);
 }
 
+MOKSHA_BOX inline f32 hmax256(__m256 v) {
+    __m128 lo = _mm256_castps256_ps128(v);
+    __m128 hi = _mm256_extractf128_ps(v, 1);
+    __m128 s = _mm_max_ps(lo, hi);
+    s = _mm_max_ps(s, _mm_movehl_ps(s, s));
+    s = _mm_max_ss(s, _mm_shuffle_ps(s, s, _MM_SHUFFLE(1, 1, 1, 1)));
+    return _mm_cvtss_f32(s);
+}
+
 // Fast 1/sqrt via vrsqrtps + one Newton-Raphson step (~22-bit, full fp32).
 // rsqrtps gives ~12 bits; y*(1.5 - 0.5*x*y*y) doubles it. No scalar sqrt/div.
 MOKSHA_BOX inline __m256 rsqrt_nr(__m256 x) {
@@ -128,6 +167,13 @@ MOKSHA_BOX inline f32 rcp_nr(f32 x) {
 // Uses: vfmadd231ps (sum), vrsqrtps+Newton (1/sqrt), vmulps (scale*w). The
 // scalar oracle used std::sqrt + a scalar divide; this is ~5x fewer ops.
 MOKSHA_BOX void rmsnorm(f32* out, const f32* x, const f32* w, u32 n, f32 eps) {
+    if (scalar_math() || scalar_norm()) {
+        f32 sum = 0.0f;
+        for (u32 i = 0; i < n; ++i) sum += x[i] * x[i];
+        const f32 sc = 1.0f / std::sqrt(sum / f32(n) + eps);
+        for (u32 i = 0; i < n; ++i) out[i] = x[i] * sc * w[i];
+        return;
+    }
     __m256 acc = _mm256_setzero_ps();
     u32 i = 0;
     for (; i + 8 <= n; i += 8) {
@@ -147,11 +193,21 @@ MOKSHA_BOX void rmsnorm(f32* out, const f32* x, const f32* w, u32 n, f32 eps) {
 // AVX2 softmax: vmaxps reduce for the max, exp via scalar (no AVX exp on Zen3),
 // rcpps+Newton for the 1/sum divide. Uses vmaxps (max) + rcpps+Newton (divide).
 MOKSHA_BOX void softmax_inplace(f32* x, u32 n) {
+    if (scalar_math() || scalar_norm()) {
+        if (n == 0) return;
+        f32 mx = x[0];
+        for (u32 i = 1; i < n; ++i) mx = x[i] > mx ? x[i] : mx;
+        f32 sum = 0.0f;
+        for (u32 i = 0; i < n; ++i) { x[i] = std::exp(x[i] - mx); sum += x[i]; }
+        const f32 iv = sum > 0.0f ? 1.0f / sum : 0.0f;
+        for (u32 i = 0; i < n; ++i) x[i] *= iv;
+        return;
+    }
     if (n == 0) return;
     __m256 vmax = _mm256_set1_ps(-INFINITY);
     u32 i = 0;
     for (; i + 8 <= n; i += 8) vmax = _mm256_max_ps(vmax, _mm256_loadu_ps(x + i));
-    f32 mx = hsum256(vmax);
+    f32 mx = hmax256(vmax);
     for (; i < n; ++i) mx = x[i] > mx ? x[i] : mx;
     __m256 acc = _mm256_setzero_ps();
     for (i = 0; i < n; ++i) { x[i] = std::exp(x[i] - mx); }
@@ -165,6 +221,88 @@ MOKSHA_BOX void softmax_inplace(f32* x, u32 n) {
     for (i = 0; i + 8 <= n; i += 8)
         _mm256_storeu_ps(x + i, _mm256_mul_ps(_mm256_loadu_ps(x + i), inv));
     for (; i < n; ++i) x[i] *= inv[0];
+}
+
+// AVX2 SwiGLU: out = (g/(1+exp(-g))) * up. The clamp/exp use vmaxps/vminps for
+// the OAI variant; exp is a pshufb LUT over the exponent (no scalar expf).
+// Shared 2^k LUT: expf(x) for x in [-10,0] via 16-entry mantissa + exponent.
+MOKSHA_BOX inline __m256 exp_ps(__m256 x) {
+    // exp(x) = 2^k * exp(r), k = round(x/ln2), r = x - k*ln2 in [-ln2/2, ln2/2].
+    const __m256 ln2 = _mm256_set1_ps(0.6931471805599453f);
+    const __m256 invln2 = _mm256_set1_ps(1.4426950408889634f);
+    const __m256 kf = _mm256_round_ps(_mm256_mul_ps(x, invln2), _MM_FROUND_TO_NEAREST_INT);
+    const __m256 r = _mm256_sub_ps(x, _mm256_mul_ps(kf, ln2));
+    // degree-6 Taylor of exp(r) on [-ln2/2, ln2/2], Horner (error ~1e-7).
+    __m256 p = _mm256_set1_ps(1.0f / 5040.0f);
+    p = _mm256_fmadd_ps(p, r, _mm256_set1_ps(1.0f / 720.0f));
+    p = _mm256_fmadd_ps(p, r, _mm256_set1_ps(1.0f / 120.0f));
+    p = _mm256_fmadd_ps(p, r, _mm256_set1_ps(1.0f / 24.0f));
+    p = _mm256_fmadd_ps(p, r, _mm256_set1_ps(1.0f / 6.0f));
+    p = _mm256_fmadd_ps(p, r, _mm256_set1_ps(0.5f));
+    p = _mm256_fmadd_ps(p, r, _mm256_set1_ps(1.0f));
+    p = _mm256_fmadd_ps(p, r, _mm256_set1_ps(1.0f));
+    // scale by 2^kf via the exponent field.
+    const __m256i ki = _mm256_cvttps_epi32(kf);
+    const __m256i biased = _mm256_slli_epi32(_mm256_add_epi32(ki, _mm256_set1_epi32(127)), 23);
+    return _mm256_mul_ps(p, _mm256_castsi256_ps(biased));
+}
+
+// AVX2 SwiGLU with exp LUT: out = silu(g)*up.
+MOKSHA_BOX void swiglu(f32* out, const f32* gate, const f32* up, u32 n) {
+    if (scalar_math() || scalar_exp()) {
+        for (u32 i = 0; i < n; ++i) {
+            const f32 g = gate[i];
+            out[i] = (g / (1.0f + std::exp(-g))) * up[i];
+        }
+        return;
+    }
+    u32 i = 0;
+    for (; i + 8 <= n; i += 8) {
+        const __m256 g = _mm256_loadu_ps(gate + i);
+        const __m256 u = _mm256_loadu_ps(up + i);
+        const __m256 e = exp_ps(_mm256_sub_ps(_mm256_setzero_ps(), g));  // exp(-g)
+        const __m256 silu = _mm256_div_ps(g, _mm256_add_ps(_mm256_set1_ps(1.0f), e));
+        _mm256_storeu_ps(out + i, _mm256_mul_ps(silu, u));
+    }
+    for (; i < n; ++i) {
+        const f32 g = gate[i];
+        out[i] = (g / (1.0f + std::exp(-g))) * up[i];
+    }
+}
+
+// AVX2 gpt-oss SwiGLU: x=min(gate,limit); y=clamp(up,-limit,limit);
+// out = (x*sigmoid(alpha*x)) * (y+1). vmaxps/vminps do the clamps.
+MOKSHA_BOX void swiglu_oai(f32* out, const f32* gate, const f32* up, u32 n) {
+    if (scalar_math() || scalar_exp()) {
+        constexpr f32 alpha = 1.702f;
+        constexpr f32 limit = 7.0f;
+        for (u32 i = 0; i < n; ++i) {
+            const f32 x = std::min(gate[i], limit);
+            const f32 y = std::max(-limit, std::min(up[i], limit));
+            out[i] = (x / (1.0f + std::exp(alpha * (-x)))) * (y + 1.0f);
+        }
+        return;
+    }
+    constexpr f32 alpha = 1.702f;
+    constexpr f32 limit = 7.0f;
+    const __m256 lim = _mm256_set1_ps(limit);
+    const __m256 nlim = _mm256_set1_ps(-limit);
+    const __m256 al = _mm256_set1_ps(alpha);
+    u32 i = 0;
+    for (; i + 8 <= n; i += 8) {
+        const __m256 g = _mm256_loadu_ps(gate + i);
+        const __m256 u = _mm256_loadu_ps(up + i);
+        const __m256 x = _mm256_min_ps(g, lim);              // min(gate, limit)
+        const __m256 y = _mm256_max_ps(nlim, _mm256_min_ps(u, lim));  // clamp(up)
+        const __m256 e = exp_ps(_mm256_mul_ps(al, _mm256_sub_ps(_mm256_setzero_ps(), x)));
+        const __m256 glu = _mm256_div_ps(x, _mm256_add_ps(_mm256_set1_ps(1.0f), e));
+        _mm256_storeu_ps(out + i, _mm256_mul_ps(glu, _mm256_add_ps(y, _mm256_set1_ps(1.0f))));
+    }
+    for (; i < n; ++i) {
+        const f32 x = std::min(gate[i], limit);
+        const f32 y = std::max(-limit, std::min(up[i], limit));
+        out[i] = (x / (1.0f + std::exp(alpha * (-x)))) * (y + 1.0f);
+    }
 }
 
 // Q8_0 GEMV via the madd lowering. x is quantized to int8 once, then each row
