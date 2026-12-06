@@ -46,6 +46,11 @@ void gemv_rocmfp4(const void* w, const f32* x, f32* y, u32 rows, u32 cols);
 void gemv_rocmfp4_fast(const void* w, const f32* x, f32* y, u32 rows, u32 cols);
 void gemv_iq4_xs(const void* w, const f32* x, f32* y, u32 rows, u32 cols);
 void gemv_nvfp4(const void* w, const f32* x, f32* y, u32 rows, u32 cols);
+// ARD Track A: sparse NVFP4 GEMV. Only the `nnz` listed (index,value) pairs of
+// the down-input are touched, so ~89% of the weight bytes / FMAs are skipped
+// (ReLU² FFNs are ~89% exact-zero). x is unused except for API symmetry.
+void gemv_nvfp4_sparse(const void* w, const f32* x, f32* y, u32 rows, u32 cols,
+                       const u32* nz_idx, const f32* nz_val, u32 nnz);
 void gemv_q1_0(const void* w, const f32* x, f32* y, u32 rows, u32 cols);
 }  // namespace avx2
 

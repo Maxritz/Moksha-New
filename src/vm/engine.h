@@ -309,6 +309,9 @@ class Engine {
     f32* bscores_ = nullptr;  // batch attention: per-worker * rep * (n_ctx+1)
     u32* pred_ = nullptr;
     u32 pred_n_ = 0;
+    // ARD Track A sparse down-input: nonzero indices/values of act_ (ReLU² FFN).
+    u32* nz_idx_ = nullptr;  // [n_max_ff]
+    f32* nz_val_ = nullptr;  // [n_max_ff]
     u32 ** route_lists_ = nullptr;
     u32* route_counts_ = nullptr;
     f32* mla_cache_ = nullptr;   // [n_layer * n_ctx * (kv_lora + n_rot)] compressed KV
