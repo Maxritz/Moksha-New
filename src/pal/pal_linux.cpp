@@ -65,7 +65,12 @@ void* file_map_ro(int fd, u64 bytes) {
     if (fd < 0 || bytes == 0) return nullptr;
     // MAP_POPULATE is intentionally avoided: experts are demand-paged.
     void* p = ::mmap(nullptr, static_cast<size_t>(bytes), PROT_READ, MAP_PRIVATE, fd, 0);
-    return p == MAP_FAILED ? nullptr : p;
+    if (p == MAP_FAILED) return nullptr;
+    // Real fix for dense decode: the whole model is streamed sequentially every
+    // token. MADV_SEQUENTIAL enables aggressive readahead; MADV_HUGEPAGE backs
+    // the 4.9 GB mapping with 2 MB pages (2.4k TLB entries vs 1.2M at 4 KB).
+    (void)::madvise(p, static_cast<size_t>(bytes), MADV_SEQUENTIAL | MADV_HUGEPAGE);
+    return p;
 }
 
 void file_unmap(void* p, u64 bytes) {
