@@ -3,6 +3,7 @@
 
 #include <cstdio>
 #include <cstring>
+#include <cmath>
 
 namespace moksha {
 namespace {
@@ -232,13 +233,58 @@ bool arch_resolve(const GgufFile& g, ModelConfig* cfg, char* err, u64 err_len) {
     // deepseek2 MLA: low-rank compressed KV.
     if (std::strcmp(a, "deepseek2") == 0) {
         cfg->is_mla = true;
-        cfg->router_sigmoid = true;
-        cfg->norm_topk_prob = true;
+        // Gating: honour the GGUF key when present (1 softmax, 2 sigmoid,
+        // 3 raw-logit top-k softmax, 4 sqrt-softplus); otherwise llama.cpp
+        // defaults DeepSeek V2/V2.5 files to softmax. Sigmoid is only the
+        // legacy GLM 4.7 Lite fallback (47/48 layers, vocab 154880).
+        u32 gating = 1;
+        if (arch_u32(g, a, "expert_gating_func", &gating)) {
+            if (gating < 1 || gating > 4) gating = 1;
+        } else {
+            gating = ((cfg->n_layer == 47 || cfg->n_layer == 48) && cfg->n_vocab == 154880) ? 2 : 1;
+        }
+        cfg->expert_gating = gating;
+        // expert_weights_norm is read above from metadata (default false); the
+        // reference only normalises top-k weights when the file asks for it.
+        arch_f32(g, a, "expert_weights_scale", &cfg->expert_weights_scale);
+        if (!(cfg->expert_weights_scale > 0.0f)) cfg->expert_weights_scale = 1.0f;
         arch_u32(g, a, "attention.kv_lora_rank", &cfg->kv_lora);
         arch_u32(g, a, "attention.key_length", &cfg->head_k);
         arch_u32(g, a, "attention.value_length", &cfg->head_v);
         arch_u32(g, a, "rope.dimension_count", &cfg->n_rot);
         arch_u32(g, a, "leading_dense_block_count", &cfg->leading_dense);
+        // YaRN attention-scale pre-factor (deepseek2). Mirrors the reference:
+        //   freq_scale   = 1/sqrt(factor)
+        //   log_mul      = yarn_log_multiplier / 0.1   (undo convert-script factor)
+        //   attn_factor  = 1                             (deepseek2 yarn_attn_factor)
+        //   mscale       = attn_factor*(1+0.1*log(1/freq_scale))
+        //                  * (1+0.1*log_mul*log(1/freq_scale))
+        //   kq_scale     = mscale^2 / sqrt(head_k)
+        arch_f32(g, a, "rope.scaling.factor", &cfg->rope_yarn_factor);
+        arch_f32(g, a, "rope.scaling.yarn_log_multiplier", &cfg->rope_yarn_log_mul);
+        if (cfg->rope_yarn_factor > 0.0f && cfg->head_k > 0) {
+            const f32 freq_scale = 1.0f / cfg->rope_yarn_factor;
+            const f32 log_mul = cfg->rope_yarn_log_mul / 0.1f;
+            const f32 lf = std::log(1.0f / freq_scale);
+            // deepseek2 get_yarn_attn_factor() returns 1.0 (the cos/sin magnitude
+            // cancels); the graph's attn_factor_org therefore equals 1.0.
+            const f32 attn_factor_org = 1.0f;
+            const f32 mscale = attn_factor_org * (1.0f + 0.1f * log_mul * lf);
+            cfg->mla_kq_scale = mscale * mscale / std::sqrt(static_cast<f32>(cfg->head_k));
+            cfg->rope_yarn_freq_scale = freq_scale;
+            // YaRN NTK-by-parts ramp correction dims (beta_fast=32, beta_slow=1,
+            // truncated) — mirrors ggml_rope_yarn_corr_dims.
+            const f32 n_dims = static_cast<f32>(cfg->n_rot > 0 ? cfg->n_rot : cfg->head_k);
+            const f32 n_ctx_orig = 4096.0f;  // deepseek2 GGUFs use 4096
+            const f32 pi = 3.14159265358979323846f;
+            auto corr_dim = [&](f32 n_rot_beta) {
+                return n_dims * std::log(n_ctx_orig / (n_rot_beta * 2.0f * pi)) / (2.0f * std::log(10000.0f));
+            };
+            f32 start = std::floor(corr_dim(32.0f));
+            f32 end = std::ceil(corr_dim(1.0f));
+            cfg->rope_yarn_corr0 = std::max(0.0f, start);
+            cfg->rope_yarn_corr1 = std::min(n_dims - 1.0f, end);
+        }
     }
     // qwen35 Gated DeltaNet hybrid. Prefer metadata, fall back to tensor shapes
     // (the shapes are always present for the recurrent layers).

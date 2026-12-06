@@ -484,6 +484,32 @@ bool Engine::resolve_tensors(char* err, u64 err_len) {
         return true;
     };
 
+    // Optional shared expert (deepseek2-style). The MLA branch below returns
+    // early, so it must call this too; the generic path calls it after the
+    // dense/MoE router binding.
+    auto bind_shexp = [&](u32 l, Layer& L) -> bool {
+        char nm[160];
+        std::snprintf(nm, sizeof(nm), "blk.%u.ffn_gate_shexp.weight", l);
+        const GgufTensor* sg = gguf_.tensor(nm);
+        if (!sg) return true;
+        std::snprintf(nm, sizeof(nm), "blk.%u.ffn_up_shexp.weight", l);
+        const GgufTensor* su = gguf_.tensor(nm);
+        std::snprintf(nm, sizeof(nm), "blk.%u.ffn_down_shexp.weight", l);
+        const GgufTensor* sd = gguf_.tensor(nm);
+        const u32 ff = static_cast<u32>(sg->ne[1]);
+        if (!su || !sd || !bind(sg, L.shexp_gate, cfg_.n_embd, ff, "ffn_gate_shexp") ||
+            !bind(su, L.shexp_up, cfg_.n_embd, ff, "ffn_up_shexp") ||
+            !bind(sd, L.shexp_down, ff, cfg_.n_embd, "ffn_down_shexp")) {
+            return fail("shared expert shape mismatch");
+        }
+        std::snprintf(nm, sizeof(nm), "blk.%u.ffn_gate_inp_shexp.weight", l);
+        const GgufTensor* sr = gguf_.tensor(nm);
+        if (sr && !bind(sr, L.shexp_router, cfg_.n_embd, 1, "ffn_gate_inp_shexp")) return false;
+        L.has_shexp = true;
+        if (ff > n_max_ff_) n_max_ff_ = ff;
+        return true;
+    };
+
     for (u32 l = 0; l < cfg_.n_layer; ++l) {
         Layer& L = layers_[l];
         char name[160];
@@ -527,7 +553,7 @@ bool Engine::resolve_tensors(char* err, u64 err_len) {
             if (!bind(gguf_.tensor(name), L.wkv_b, cfg_.kv_lora, kvb_cols, "attn_kv_b")) return false;
             std::snprintf(name, sizeof(name), "blk.%u.attn_output.weight", l);
             if (!bind(gguf_.tensor(name), L.wo, cfg_.n_head * cfg_.head_v, cfg_.n_embd, "attn_output")) return false;
-            // FFN (dense for leading_dense layers, else MoE) — fall through to shared FFN binding below.
+            // FFN (dense for leading_dense layers, else MoE).
             if (cfg_.n_expert && l >= cfg_.leading_dense) {
                 std::snprintf(name, sizeof(name), "blk.%u.ffn_gate_inp.weight", l);
                 const GgufTensor* gi = gguf_.tensor(name);
@@ -550,6 +576,7 @@ bool Engine::resolve_tensors(char* err, u64 err_len) {
                 L.has_dense_ffn = true;
                 if (ff > n_max_ff_) n_max_ff_ = ff;
             }
+            if (!bind_shexp(l, L)) return false;
             continue;
         }
 
@@ -719,27 +746,7 @@ bool Engine::resolve_tensors(char* err, u64 err_len) {
         vector_from_tensor(gguf_.tensor(name), L.bv, kv_dim_);
 
         // Optional shared expert.
-        std::snprintf(name, sizeof(name), "blk.%u.ffn_gate_shexp.weight", l);
-        const GgufTensor* sg = gguf_.tensor(name);
-        if (sg) {
-            std::snprintf(name, sizeof(name), "blk.%u.ffn_up_shexp.weight", l);
-            const GgufTensor* su = gguf_.tensor(name);
-            std::snprintf(name, sizeof(name), "blk.%u.ffn_down_shexp.weight", l);
-            const GgufTensor* sd = gguf_.tensor(name);
-            const u32 ff = static_cast<u32>(sg->ne[1]);
-            if (!su || !sd || !bind(sg, L.shexp_gate, cfg_.n_embd, ff, "ffn_gate_shexp") ||
-                !bind(su, L.shexp_up, cfg_.n_embd, ff, "ffn_up_shexp") ||
-                !bind(sd, L.shexp_down, ff, cfg_.n_embd, "ffn_down_shexp")) {
-                return fail("shared expert shape mismatch");
-            }
-            std::snprintf(name, sizeof(name), "blk.%u.ffn_gate_inp_shexp.weight", l);
-            const GgufTensor* sr = gguf_.tensor(name);
-            if (sr) {
-                if (!bind(sr, L.shexp_router, cfg_.n_embd, 1, "ffn_gate_inp_shexp")) return false;
-            }
-            L.has_shexp = true;
-            if (ff > n_max_ff_) n_max_ff_ = ff;
-        }
+        if (!bind_shexp(l, L)) return false;
     }
     return true;
 }
@@ -812,11 +819,25 @@ bool Engine::moe(u32 layer, const f32* xin) {
     for (u32 d = 0; d < cfg_.n_expert; ++d) {
         if (!std::isfinite(router_[d])) router_[d] = 0.0f;
     }
-    if (cfg_.router_sigmoid) {
-        // DeepSeek-V2/V3: per-expert sigmoid gate (no cross-expert normalisation).
-        for (u32 d = 0; d < cfg_.n_expert; ++d) router_[d] = 1.0f / (1.0f + std::exp(-router_[d]));
-    } else {
-        kern::softmax_inplace(router_, cfg_.n_expert);
+    switch (cfg_.expert_gating) {
+        case 2:
+            // DeepSeek-V2/V3: per-expert sigmoid gate (no cross-expert normalisation).
+            for (u32 d = 0; d < cfg_.n_expert; ++d) router_[d] = 1.0f / (1.0f + std::exp(-router_[d]));
+            break;
+        case 3:
+            // Raw logits select the experts; softmax is applied to the top-k
+            // weights only, after selection (llama.cpp SOFTMAX_WEIGHT).
+            break;
+        case 4:
+            // gpt-oss: sqrt(softplus(logits)).
+            for (u32 d = 0; d < cfg_.n_expert; ++d) {
+                const f32 v = router_[d];
+                router_[d] = std::sqrt(v > 20.0f ? v : std::log1p(std::exp(v)));
+            }
+            break;
+        default:
+            kern::softmax_inplace(router_, cfg_.n_expert);
+            break;
     }
 
     u32 k = cfg_.n_expert_used ? cfg_.n_expert_used : 1;
@@ -842,12 +863,16 @@ bool Engine::moe(u32 layer, const f32* xin) {
         sel[i] = best_id;
         w[i] = best;
     }
+    if (cfg_.expert_gating == 3) kern::softmax_inplace(w, k);
     if (cfg_.norm_topk_prob) {
         f32 sum = 0.0f;
         for (u32 i = 0; i < k; ++i) sum += w[i];
         if (sum > 0.0f) {
             for (u32 i = 0; i < k; ++i) w[i] /= sum;
         }
+    }
+    if (cfg_.expert_weights_scale != 0.0f && cfg_.expert_weights_scale != 1.0f) {
+        for (u32 i = 0; i < k; ++i) w[i] *= cfg_.expert_weights_scale;
     }
     LogicalCache::order_ascending(sel, w, k);
 
@@ -951,6 +976,30 @@ bool Engine::moe(u32 layer, const f32* xin) {
     return true;
 }
 
+// YaRN NTK-by-parts RoPE (deepseek2): rotates consecutive pairs (i, i+1),
+// matching ggml's GGML_ROPE_TYPE_NORM. Pure rotation (magnitude 1.0); the
+// cos/sin mscale cancels for deepseek2 and is folded into the KQ scale.
+static void mla_rope_yarn(f32* v, u32 n_rot, u32 pos, f32 theta, f32 freq_scale,
+                          f32 corr0, f32 corr1, f32 ext_factor) {
+    const u32 half = n_rot / 2;
+    const f32 theta_scale = std::pow(theta, -2.0f / static_cast<f32>(n_rot));
+    const f32 denom = std::max(0.001f, corr1 - corr0);
+    for (u32 i = 0; i < half; ++i) {
+        const f32 inv = std::pow(theta_scale, static_cast<f32>(i));  // theta^(-2i/n_rot)
+        const f32 theta_extrap = static_cast<f32>(pos) * inv;
+        const f32 theta_interp = freq_scale * theta_extrap;
+        const f32 y = (static_cast<f32>(i) - corr0) / denom;         // i0/2 == i
+        const f32 ramp = 1.0f - std::min(1.0f, std::max(0.0f, y));
+        const f32 ramp_mix = ramp * ext_factor;
+        const f32 ang = theta_interp * (1.0f - ramp_mix) + theta_extrap * ramp_mix;
+        const f32 c = std::cos(ang), s = std::sin(ang);
+        const f32 a = v[2 * i];
+        const f32 b = v[2 * i + 1];
+        v[2 * i] = a * c - b * s;
+        v[2 * i + 1] = a * s + b * c;
+    }
+}
+
 // MLA (deepseek2) forward: absorbed low-rank KV attention.
 bool Engine::forward_mla(u32 token, u32 pos) {
     if (token >= cfg_.n_vocab || pos >= n_ctx_) return false;
@@ -965,16 +1014,21 @@ bool Engine::forward_mla(u32 token, u32 pos) {
         // q = Wq·xb  [n_head*head_k]
         gemv(L.wq.t, L.wq.p, xb_, q_, cfg_.n_head * hk, cfg_.n_embd);
         // partial RoPE on q_pe (last n_rot dims of each head)
+        const bool yarn = cfg_.rope_yarn_freq_scale > 0.0f;
+        const f32 freq_scale = yarn ? cfg_.rope_yarn_freq_scale : 1.0f;
+        const f32 ext = yarn ? 1.0f : 0.0f;
         for (u32 h = 0; h < cfg_.n_head; ++h) {
             f32* qpe = q_ + (u64)h * hk + nope;
-            kern::rope_inplace(qpe, qpe, 1, 0, kr, pos, cfg_.rope_theta);  // rope q only (k arg unused)
+            mla_rope_yarn(qpe, kr, pos, cfg_.rope_theta, freq_scale,
+                          cfg_.rope_yarn_corr0, cfg_.rope_yarn_corr1, ext);
         }
         // kv_cmpr_pe = Wkv_a·xb  [kv_lora + n_rot]
         gemv(L.wkv_a.t, L.wkv_a.p, xb_, mla_kvc_, kl + kr, cfg_.n_embd);
         // normalize the compressed-KV part (attn_kv_a_norm), not the k_pe tail
         if (L.kv_a_norm) kern::rmsnorm(mla_kvc_, mla_kvc_, L.kv_a_norm, kl, cfg_.rms_eps);
         // RoPE k_pe (single shared head)
-        kern::rope_inplace(mla_kvc_ + kl, mla_kvc_ + kl, 1, 0, kr, pos, cfg_.rope_theta);
+        mla_rope_yarn(mla_kvc_ + kl, kr, pos, cfg_.rope_theta, freq_scale,
+                      cfg_.rope_yarn_corr0, cfg_.rope_yarn_corr1, ext);
         // store compressed KV for this position
         f32* dst = mla_cache_ + ((u64)kv_slot * n_ctx_ + pos) * (kl + kr);
         std::memcpy(dst, mla_kvc_, (u64)(kl + kr) * sizeof(f32));
@@ -1006,7 +1060,7 @@ void Engine::mla_attention(u32 kv_slot, u32 pos, const Layer& L) {
     const u64 wkv_b_row = type_row_bytes(L.wkv_b.t, kl);  // bytes for one out-row (kv_lora elems)
     const u8* wb = (const u8*)L.wkv_b.p;
     const u32 n = pos + 1;
-    const f32 scale = 1.0f / std::sqrt((f32)hk);
+    const f32 scale = cfg_.mla_kq_scale > 0.0f ? cfg_.mla_kq_scale : 1.0f / std::sqrt((f32)hk);
     f32* tmp = mla_wb_;  // [max(nope,hvv) * kl] dequant scratch
     for (u32 h = 0; h < cfg_.n_head; ++h) {
         const f32* qh = q_ + (u64)h * hk;

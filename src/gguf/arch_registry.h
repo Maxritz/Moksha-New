@@ -41,9 +41,22 @@ struct ModelConfig {
     u32 head_k = 0;           // n_embd_head_k (nope + rope)
     u32 head_v = 0;           // n_embd_head_v
     u32 n_rot = 0;            // rope dims within head_k
+    // YaRN RoPE scaling (deepseek2). factor 0 = disabled.
+    f32 rope_yarn_factor = 0.0f;
+    f32 rope_yarn_log_mul = 0.0f;   // raw rope.scaling.yarn_log_multiplier
+    f32 mla_kq_scale = 0.0f;        // precomputed mscale^2 / sqrt(head_k); 0 = use 1/sqrt(head_k)
+    f32 rope_yarn_freq_scale = 0.0f;  // 1/sqrt(factor)
+    f32 rope_yarn_corr0 = 0.0f;       // YaRN ramp start (correction dim)
+    f32 rope_yarn_corr1 = 0.0f;       // YaRN ramp end (correction dim)
     u32 leading_dense = 0;    // first N layers are dense FFN (not MoE)
     bool is_mla = false;
-    bool router_sigmoid = false;  // DeepSeek-V2/V3 sigmoid gating (not softmax)
+    // MoE router gating, matching llama.cpp's llama_expert_gating_func_type:
+    // 1 = softmax over all experts, 2 = sigmoid per expert, 3 = raw logits
+    // (softmax over the selected top-k only), 4 = sqrt(softplus(logits)).
+    u32 expert_gating = 1;
+    // Applied to the top-k routing weights after the optional normalisation
+    // (llama.cpp's expert_weights_scale; 1 = no scaling).
+    f32 expert_weights_scale = 1.0f;
     // qwen35 Gated DeltaNet (linear attention) hybrid.
     bool is_qwen35 = false;
     bool is_nemotron_h = false;  // Mamba2 (SSM) + attention + FFN hybrid
