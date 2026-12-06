@@ -2,6 +2,7 @@
 #include "vm/engine.h"
 
 #include <algorithm>
+#include <functional>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -93,6 +94,16 @@ void gemv_task(void* raw, u32 idx, u32) {
     const u32 nr = std::min(j->chunk, j->rows - r0);
     kern::matvec(j->t, j->w + static_cast<u64>(r0) * j->row_bytes, j->x, j->y + r0, nr,
                  j->cols);
+}
+
+// Parallel-for over nt tokens: spreads the per-token work (rope/norm/swiglu)
+// across the pool so the token GROUP scales with cores, not just the GEMM rows.
+void parallel_tokens_impl(const std::function<void(u32)>& fn, u32 nt, ThreadPool& pool) {
+    if (pool.size() <= 1 || nt < 4) { for (u32 t = 0; t < nt; ++t) fn(t); return; }
+    auto thunk = [](void* c, u32 idx, u32) {
+        (*static_cast<const std::function<void(u32)>*>(c))(idx);
+    };
+    pool.run(thunk, const_cast<std::function<void(u32)>*>(&fn), nt);  // &fn valid: run blocks
 }
 
 struct GemmJob {
@@ -204,6 +215,52 @@ void attn_task(void* raw, u32 h, u32 worker) {
     for (u32 t = t0; t < n; ++t) {
         const f32 w = sc[t];
         c->kv->load_v(c->kv_slot, t, kvh, vb);
+        for (u32 i = 0; i < c->hd; ++i) oh[i] += w * vb[i];
+    }
+}
+
+// Flattened batch attention: one task per (token, head), so a single pool_.run
+// parallelises across BOTH the nt prompt tokens and the heads (nt separate runs
+// only parallelised heads and left the per-token work serial -> no scaling).
+struct BatchAttnCtx {
+    const f32* bq = nullptr;    // [nt * q_dim]
+    f32* battn = nullptr;       // [nt * q_dim]
+    const KvCache* kv = nullptr;
+    u32 kv_slot = 0, pos0 = 0, nt = 0;
+    f32* scores = nullptr;      // per-worker * n_ctx
+    f32* kbuf = nullptr;        // per-worker * hd
+    f32* vbuf = nullptr;
+    const f32* sinks = nullptr;
+    u32 n_head = 0, n_head_kv = 0, hd = 0, n_ctx = 0, swa = 0;
+    f32 scale = 1.0f;
+    u32 q_dim = 0;
+};
+
+void attn_batch_task(void* raw, u32 idx, u32 worker) {
+    BatchAttnCtx* c = static_cast<BatchAttnCtx*>(raw);
+    const u32 h = idx % c->n_head;
+    const u32 t = idx / c->n_head;
+    const u32 rep = c->n_head / (c->n_head_kv ? c->n_head_kv : 1);
+    const u32 kvh = h / (rep ? rep : 1);
+    const f32* qh = c->bq + static_cast<u64>(t) * c->q_dim + static_cast<u64>(h) * c->hd;
+    f32* sc = c->scores + static_cast<u64>(worker) * c->n_ctx;
+    f32* kb = c->kbuf + static_cast<u64>(worker) * c->hd;
+    f32* vb = c->vbuf + static_cast<u64>(worker) * c->hd;
+    const u32 pos = c->pos0 + t;
+    const u32 n = pos + 1;
+    const u32 t0 = (c->swa && n > c->swa) ? (n - c->swa) : 0;
+    for (u32 tt = t0; tt < n; ++tt) {
+        c->kv->load_k(c->kv_slot, tt, kvh, kb);
+        sc[tt] = kern::dot_f32(qh, kb, c->hd) * c->scale;
+    }
+    u32 m = n - t0;
+    if (c->sinks) { sc[n] = c->sinks[h]; ++m; }
+    kern::softmax_inplace(sc + t0, m);
+    f32* oh = c->battn + static_cast<u64>(t) * c->q_dim + static_cast<u64>(h) * c->hd;
+    for (u32 i = 0; i < c->hd; ++i) oh[i] = 0.0f;
+    for (u32 tt = t0; tt < n; ++tt) {
+        const f32 w = sc[tt];
+        c->kv->load_v(c->kv_slot, tt, kvh, vb);
         for (u32 i = 0; i < c->hd; ++i) oh[i] += w * vb[i];
     }
 }
@@ -2480,7 +2537,7 @@ bool Engine::forward_batch_dense_ffn(const Layer& L, u32 nt) {
     // Batched gate/up GEMM: bgu_[t] = Wgate * bxb_[t], buu_[t] = Wup * bxb_[t].
     gemm(L.ffn_up.t, L.ffn_up.p, bxb_, buu_, ff, cfg_.n_embd, nt);
     if (L.ffn_gate.p) gemm(L.ffn_gate.t, L.ffn_gate.p, bxb_, bgu_, ff, cfg_.n_embd, nt);
-    for (u32 t = 0; t < nt; ++t) {
+    parallel_tokens_impl([&](u32 t) {
         f32* gu = bgu_ + static_cast<u64>(t) * ff;
         f32* uu = buu_ + static_cast<u64>(t) * ff;
         f32* act = bact_ + static_cast<u64>(t) * ff;
@@ -2491,7 +2548,7 @@ bool Engine::forward_batch_dense_ffn(const Layer& L, u32 nt) {
         }
         if (L.ffn_sub_norm) kern::rmsnorm(act, act, L.ffn_sub_norm, ff, cfg_.rms_eps);
         if (has_hadamard_) fwht_transform(act, ff);
-    }
+    }, nt, pool_);
     // Batched down GEMM.
     gemm(L.ffn_down.t, L.ffn_down.p, bact_, bdown_, cfg_.n_embd, ff, nt);
     for (u32 t = 0; t < nt; ++t) {
@@ -2503,27 +2560,28 @@ bool Engine::forward_batch_dense_ffn(const Layer& L, u32 nt) {
 }
 
 // Batched attention for nt tokens at pos0..pos0+nt-1. K/V already stored.
+// ONE pool_.run over nt*n_head tasks: the token group is spread across all
+// threads (16x work), instead of nt serial runs that only split the heads.
 void Engine::attention_batch(u32 kv_slot, u32 pos0, u32 nt, const f32* sinks) {
-    const u32 hd = cfg_.n_head_dim;
-    for (u32 t = 0; t < nt; ++t) {
-        AttnCtx c;
-        c.q = bq_ + static_cast<u64>(t) * q_dim_;
-        c.kv = &kv_;
-        c.kv_slot = kv_slot;
-        c.out = battn_ + static_cast<u64>(t) * q_dim_;
-        c.scores = scores_;
-        c.kbuf = kbuf_;
-        c.vbuf = vbuf_;
-        c.n_head = cfg_.n_head;
-        c.n_head_kv = cfg_.n_head_kv;
-        c.hd = hd;
-        c.n_ctx = n_ctx_;
-        c.pos = pos0 + t;
-        c.swa = cfg_.n_swa;
-        c.sinks = sinks;
-        c.scale = 1.0f / std::sqrt(static_cast<f32>(hd));
-        pool_.run(attn_task, &c, cfg_.n_head);
-    }
+    BatchAttnCtx c;
+    c.bq = bq_;
+    c.battn = battn_;
+    c.kv = &kv_;
+    c.kv_slot = kv_slot;
+    c.pos0 = pos0;
+    c.nt = nt;
+    c.scores = scores_;
+    c.kbuf = kbuf_;
+    c.vbuf = vbuf_;
+    c.sinks = sinks;
+    c.n_head = cfg_.n_head;
+    c.n_head_kv = cfg_.n_head_kv;
+    c.hd = cfg_.n_head_dim;
+    c.n_ctx = n_ctx_;
+    c.swa = cfg_.n_swa;
+    c.scale = 1.0f / std::sqrt(static_cast<f32>(cfg_.n_head_dim));
+    c.q_dim = q_dim_;
+    pool_.run(attn_batch_task, &c, nt * cfg_.n_head);
 }
 
 // Batched prefill for the standard dense decoder. Processes nt tokens together:
@@ -2546,15 +2604,15 @@ bool Engine::forward_batch(const u32* ids, u32 nt, u32 pos0) {
     auto run_layer = [&](u32 l, u32 kv_slot) -> bool {
         Layer& L = layers_[l];
         // Norm + batched QKV (one GEMM over all nt tokens per projection).
-        for (u32 t = 0; t < nt; ++t) {
+        parallel_tokens_impl([&](u32 t) {
             const f32* xt = x_ + static_cast<u64>(t) * cfg_.n_embd;
             f32* xb = bxb_ + static_cast<u64>(t) * cfg_.n_embd;
             kern::rmsnorm(xb, xt, L.attn_norm, cfg_.n_embd, cfg_.rms_eps);
-        }
+        }, nt, pool_);
         gemm(L.wq.t, L.wq.p, bxb_, bq_, q_dim_, cfg_.n_embd, nt);
         gemm(L.wk.t, L.wk.p, bxb_, bk_, kv_dim_, cfg_.n_embd, nt);
         gemm(L.wv.t, L.wv.p, bxb_, bv_, kv_dim_, cfg_.n_embd, nt);
-        for (u32 t = 0; t < nt; ++t) {
+        parallel_tokens_impl([&](u32 t) {
             f32* q = bq_ + static_cast<u64>(t) * q_dim_;
             f32* k = bk_ + static_cast<u64>(t) * kv_dim_;
             f32* v = bv_ + static_cast<u64>(t) * kv_dim_;
@@ -2578,22 +2636,19 @@ bool Engine::forward_batch(const u32* ids, u32 nt, u32 pos0) {
             else
                 kern::rope_inplace(q, k, cfg_.n_head, cfg_.n_head_kv, hd, pos, cfg_.rope_theta);
             kv_.store(kv_slot, pos, k, v);
-        }
+        }, nt, pool_);
         attention_batch(kv_slot, pos0, nt, L.attn_sinks);
-        if (L.attn_sub_norm)
-            for (u32 t = 0; t < nt; ++t)
-                kern::rmsnorm(battn_ + static_cast<u64>(t) * q_dim_,
-                              battn_ + static_cast<u64>(t) * q_dim_, L.attn_sub_norm, q_dim_,
-                              cfg_.rms_eps);
         gemm(L.wo.t, L.wo.p, battn_, bproj_, cfg_.n_embd, q_dim_, nt);
-        for (u32 t = 0; t < nt; ++t) {
+        parallel_tokens_impl([&](u32 t) {
+            f32* at = battn_ + static_cast<u64>(t) * q_dim_;
+            if (L.attn_sub_norm) kern::rmsnorm(at, at, L.attn_sub_norm, q_dim_, cfg_.rms_eps);
             f32* p = bproj_ + static_cast<u64>(t) * cfg_.n_embd;
             if (L.bo) kern::vec_add(p, L.bo, cfg_.n_embd);
             f32* xt = x_ + static_cast<u64>(t) * cfg_.n_embd;
             kern::vec_add(xt, p, cfg_.n_embd);
             kern::rmsnorm(bxb_ + static_cast<u64>(t) * cfg_.n_embd, xt, L.ffn_norm,
                           cfg_.n_embd, cfg_.rms_eps);
-        }
+        }, nt, pool_);
         if (cfg_.n_expert && !L.has_dense_ffn) return false;  // MoE batch not yet
         return forward_batch_dense_ffn(L, nt);
     };

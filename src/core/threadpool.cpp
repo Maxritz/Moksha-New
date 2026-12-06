@@ -56,24 +56,32 @@ void ThreadPool::loop(u32 id) {
     for (;;) {
         TaskFn fn = nullptr;
         void* ctx = nullptr;
-        u32 i = 0;
         {
             std::unique_lock<std::mutex> lk(m_);
             cv_.wait(lk, [&] { return stop_ || gen_ != seen; });
             if (stop_) return;
             seen = gen_;
-            if (next_ >= count_) continue;
             fn = fn_;
             ctx = ctx_;
-            i = next_++;
         }
-        {
-            TaskScope scope;
-            fn(ctx, i, id);
-        }
-        {
-            std::lock_guard<std::mutex> lk(m_);
-            if (--remaining_ == 0) done_cv_.notify_all();
+        // Drain the task queue: grab tasks until this generation is exhausted,
+        // THEN go back to wait. (Taking one task and re-waiting left 15 workers
+        // doing 1 task each while the caller starved them -> no scaling.)
+        for (;;) {
+            u32 i;
+            {
+                std::lock_guard<std::mutex> lk(m_);
+                if (gen_ != seen || next_ >= count_) break;  // gen changed -> re-wait (ctx_ may be freed)
+                i = next_++;
+            }
+            {
+                TaskScope scope;
+                fn(ctx, i, id);
+            }
+            {
+                std::lock_guard<std::mutex> lk(m_);
+                if (--remaining_ == 0) done_cv_.notify_all();
+            }
         }
     }
 }
@@ -107,6 +115,7 @@ void ThreadPool::run(TaskFn fn, void* ctx, u32 count) {
                 if (next_ >= count_) break;
                 i = next_++;
             }
+            std::this_thread::yield();  // let workers grab their share (no main-thread starvation)
             fn(ctx, i, 0);
             std::lock_guard<std::mutex> lk(m_);
             if (--remaining_ == 0) {
