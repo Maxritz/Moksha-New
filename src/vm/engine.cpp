@@ -974,7 +974,8 @@ bool Engine::moe(u32 layer, const f32* xin) {
     for (u32 d = 0; d < cfg_.n_expert; ++d) {
         if (!std::isfinite(router_[d])) router_[d] = 0.0f;
     }
-    switch (cfg_.expert_gating) {
+    const u32 gating = cfg_.expert_gating;
+    switch (gating) {
         case 2:
             // DeepSeek-V2/V3: per-expert sigmoid gate (no cross-expert normalisation).
             for (u32 d = 0; d < cfg_.n_expert; ++d) router_[d] = 1.0f / (1.0f + std::exp(-router_[d]));
@@ -984,7 +985,7 @@ bool Engine::moe(u32 layer, const f32* xin) {
             // weights only, after selection (llama.cpp SOFTMAX_WEIGHT).
             break;
         case 4:
-            // gpt-oss: sqrt(softplus(logits)).
+            // sqrt(softplus(logits)) (legacy; no current arch selects it).
             for (u32 d = 0; d < cfg_.n_expert; ++d) {
                 const f32 v = router_[d];
                 router_[d] = std::sqrt(v > 20.0f ? v : std::log1p(std::exp(v)));
@@ -1018,7 +1019,7 @@ bool Engine::moe(u32 layer, const f32* xin) {
         sel[i] = best_id;
         w[i] = best;
     }
-    if (cfg_.expert_gating == 3) kern::softmax_inplace(w, k);
+    if (gating == 3) kern::softmax_inplace(w, k);
     if (cfg_.norm_topk_prob) {
         f32 sum = 0.0f;
         for (u32 i = 0; i < k; ++i) sum += w[i];
@@ -1106,7 +1107,10 @@ bool Engine::moe(u32 layer, const f32* xin) {
             add_expert_bias(L.gate_exps_bias, e, gu_, ff);
         if (L.up_exps_bias.p)
             add_expert_bias(L.up_exps_bias, e, uu_, ff);
-        kern::swiglu(act_, gu_, uu_, ff);
+        if (gating == 3)  // gpt-oss SOFTMAX_WEIGHT -> OAI clamped SwiGLU
+            kern::swiglu_oai(act_, gu_, uu_, ff);
+        else
+            kern::swiglu(act_, gu_, uu_, ff);
         gemv(td, wd, act_, down_, cfg_.n_embd, ff);
         if (L.down_exps_bias.p)
             add_expert_bias(L.down_exps_bias, e, down_, cfg_.n_embd);
@@ -1654,7 +1658,14 @@ bool Engine::forward(u32 token, u32 pos) {
             }
         }
 
-        kern::rope_inplace(q_, k_, cfg_.n_head, cfg_.n_head_kv, hd, pos, cfg_.rope_theta);
+        if (cfg_.rope_attn_mscale != 1.0f)  // gpt-oss YaRN (mscale + NTK-by-parts ramp)
+            kern::rope_inplace_yarn(q_, k_, cfg_.n_head, cfg_.n_head_kv, hd, pos,
+                                    cfg_.rope_theta, cfg_.rope_yarn_freq_scale,
+                                    cfg_.rope_yarn_corr0, cfg_.rope_yarn_corr1,
+                                    cfg_.rope_yarn_ext_factor, cfg_.rope_attn_mscale);
+        else
+            kern::rope_inplace(q_, k_, cfg_.n_head, cfg_.n_head_kv, hd, pos,
+                               cfg_.rope_theta);
 
         kv_.store(kv_slot, pos, k_, v_);
 

@@ -396,8 +396,9 @@ void dequant_row(TensorType t, const void* src, f32* dst, u32 n) {
         case TensorType::MXFP4: {
             const block_mxfp4* b = static_cast<const block_mxfp4*>(src);
             for (u32 i = 0; i < n / QK; ++i) {
-                // E8M0: d = 2^(e-127).
-                const f32 d = std::ldexp(1.0f, i32(b[i].e) - 127);
+                // E8M0: d = 2^(e-127). kFp4Values is the E2M1 table scaled 2x
+                // (i8 cannot hold 0.5), so halve the scale to compensate.
+                const f32 d = std::ldexp(1.0f, i32(b[i].e) - 128);
                 for (u32 j = 0; j < QK / 2; ++j) {
                     dst[i * QK + j] = d * f32(kFp4Values[b[i].qs[j] & 0x0F]);
                     dst[i * QK + j + QK / 2] = d * f32(kFp4Values[b[i].qs[j] >> 4]);
@@ -1144,6 +1145,44 @@ void swiglu(f32* out, const f32* gate, const f32* up, u32 n) {
         const f32 silu = g / (1.0f + std::exp(-g));
         out[i] = silu * up[i];
     }
+}
+
+// gpt-oss (LLM_FFN_SWIGLU_OAI_MOE): x = min(gate, limit); y = clamp(up, -limit, limit);
+// glu = x * sigmoid(alpha*x); out = glu * (y + 1). alpha = 1.702, limit = 7.0.
+void swiglu_oai(f32* out, const f32* gate, const f32* up, u32 n) {
+    constexpr f32 alpha = 1.702f;
+    constexpr f32 limit = 7.0f;
+    for (u32 i = 0; i < n; ++i) {
+        const f32 x = std::min(gate[i], limit);
+        const f32 y = std::max(-limit, std::min(up[i], limit));
+        const f32 glu = x / (1.0f + std::exp(alpha * (-x)));
+        out[i] = glu * (y + 1.0f);
+    }
+}
+
+// YaRN (NTK-by-parts) RoPE with NEOX half-split pairing, matching ggml's
+// rope_yarn + rotate_pairs(n_dims, n_dims/2). cos/sin carry `mscale`.
+void rope_inplace_yarn(f32* q, f32* k, u32 n_head, u32 n_head_kv, u32 head_dim, u32 pos,
+                       f32 theta, f32 freq_scale, f32 corr0, f32 corr1, f32 ext_factor,
+                       f32 mscale) {
+    const u32 half = head_dim / 2;
+    const f32 denom = std::max(0.001f, corr1 - corr0);
+    auto rot = [&](f32* v) {
+        for (u32 i = 0; i < half; ++i) {
+            const f32 inv = std::pow(theta, -2.0f * f32(i) / f32(head_dim));
+            const f32 theta_extrap = f32(pos) * inv;
+            const f32 theta_interp = freq_scale * theta_extrap;
+            f32 ramp_mix = 1.0f - std::min(1.0f, std::max(0.0f, (f32(i) - corr0) / denom));
+            ramp_mix *= ext_factor;
+            const f32 ang = theta_interp * (1.0f - ramp_mix) + theta_extrap * ramp_mix;
+            const f32 c = std::cos(ang) * mscale, s = std::sin(ang) * mscale;
+            const f32 a = v[i], b = v[i + half];
+            v[i] = a * c - b * s;
+            v[i + half] = a * s + b * c;
+        }
+    };
+    for (u32 h = 0; h < n_head; ++h) rot(q + static_cast<u64>(h) * head_dim);
+    for (u32 h = 0; h < n_head_kv; ++h) rot(k + static_cast<u64>(h) * head_dim);
 }
 
 void rope_inplace(f32* q, f32* k, u32 n_head, u32 n_head_kv, u32 head_dim, u32 pos,

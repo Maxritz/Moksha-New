@@ -387,7 +387,9 @@ MOKSHA_AVX2 void gemv_mxfp4(const void* w, const f32* x, f32* y, u32 rows, u32 c
         const block_mxfp4* row = W + static_cast<u64>(r) * nb;
         __m256 acc = _mm256_setzero_ps();
         for (u32 b = 0; b < nb; ++b) {
-            const __m256 dv = _mm256_set1_ps(std::ldexp(1.0f, i32(row[b].e) - 127));
+            // kFp4Values is the E2M1 table scaled 2x, so the E8M0 scale is
+            // halved (2^(e-128)) to keep the product at the true value.
+            const __m256 dv = _mm256_set1_ps(std::ldexp(1.0f, i32(row[b].e) - 128));
             __m128i raw = _mm_loadu_si128(reinterpret_cast<const __m128i*>(row[b].qs));
             __m128i lo = _mm_and_si128(raw, mask);
             __m128i hi = _mm_and_si128(_mm_srli_epi16(raw, 4), mask);

@@ -268,6 +268,34 @@ bool arch_resolve(const GgufFile& g, ModelConfig* cfg, char* err, u64 err_len) {
     // gpt-oss: per-head attention sinks + sliding-window attention.
     cfg->has_attn_sinks = g.tensor("blk.0.attn_sinks.weight") != nullptr;
     arch_u32(g, a, "attention.sliding_window", &cfg->n_swa);
+    // gpt-oss routes with SOFTMAX_WEIGHT (top-k by raw logit, then softmax over the k);
+    // the GGUF omits expert_gating_func, so set it explicitly.
+    if (std::strcmp(a, "gpt-oss") == 0 || std::strcmp(a, "gptoss_moe") == 0) {
+        cfg->expert_gating = 3;
+        // YaRN RoPE: ggml multiplies cos/sin by mscale = 1 + 0.1*ln(1/freq_scale)
+        // (attn_factor = 1). freq_scale = 1/factor. This scales Q and K, not the
+        // attention-sink logits, so it cannot be folded into the KQ scale alone.
+        f32 yarn_factor = 0.0f;
+        if (arch_f32(g, a, "rope.scaling.factor", &yarn_factor) && yarn_factor > 1.0f) {
+            cfg->rope_attn_mscale = 1.0f + 0.1f * std::log(yarn_factor);
+            cfg->rope_yarn_freq_scale = 1.0f / yarn_factor;
+            arch_f32(g, a, "rope.scaling.yarn_ext_factor", &cfg->rope_yarn_ext_factor);
+            // ggml_rope_yarn_corr_dims: n_dims*ln(n_ctx_orig/(beta*2pi))/(2*ln(theta)),
+            // floored at the start and ceiled at the end.
+            u32 n_ctx_orig_u = 4096;
+            arch_u32(g, a, "rope.scaling.original_context_length", &n_ctx_orig_u);
+            const f32 n_ctx_orig = static_cast<f32>(n_ctx_orig_u);
+            const f32 n_dims = static_cast<f32>(cfg->n_head_dim);
+            const f32 log_base = std::log(cfg->rope_theta);
+            auto corr_dim = [&](f32 beta) {
+                return n_dims *
+                       std::log(n_ctx_orig / (beta * 2.0f * 3.14159265358979323846f)) /
+                       (2.0f * log_base);
+            };
+            cfg->rope_yarn_corr0 = std::max(0.0f, std::floor(corr_dim(32.0f)));
+            cfg->rope_yarn_corr1 = std::min(n_dims - 1.0f, std::ceil(corr_dim(1.0f)));
+        }
+    }
     // deepseek2 MLA: low-rank compressed KV.
     if (std::strcmp(a, "deepseek2") == 0) {
         cfg->is_mla = true;

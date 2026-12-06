@@ -54,8 +54,12 @@ f32 dot_f32(const f32* a, const f32* b, u32 n);
 void rmsnorm(f32* out, const f32* x, const f32* w, u32 n, f32 eps);
 void softmax_inplace(f32* x, u32 n);
 void swiglu(f32* out, const f32* gate, const f32* up, u32 n);
+void swiglu_oai(f32* out, const f32* gate, const f32* up, u32 n);
 void rope_inplace(f32* q, f32* k, u32 n_head, u32 n_head_kv, u32 head_dim, u32 pos,
                   f32 theta);
+void rope_inplace_yarn(f32* q, f32* k, u32 n_head, u32 n_head_kv, u32 head_dim, u32 pos,
+                       f32 theta, f32 freq_scale, f32 corr0, f32 corr1, f32 ext_factor,
+                       f32 mscale);
 void vec_add(f32* dst, const f32* src, u32 n);
 void vec_scale(f32* dst, f32 s, u32 n);
 void vec_copy(f32* dst, const f32* src, u32 n);

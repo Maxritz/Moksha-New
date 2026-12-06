@@ -48,6 +48,8 @@ struct ModelConfig {
     f32 rope_yarn_freq_scale = 0.0f;  // 1/sqrt(factor)
     f32 rope_yarn_corr0 = 0.0f;       // YaRN ramp start (correction dim)
     f32 rope_yarn_corr1 = 0.0f;       // YaRN ramp end (correction dim)
+    f32 rope_attn_mscale = 1.0f;      // YaRN cos/sin magnitude (gpt-oss: 1+0.1*ln(factor))
+    f32 rope_yarn_ext_factor = 1.0f;  // YaRN extrapolation mix (default 1)
     u32 leading_dense = 0;    // first N layers are dense FFN (not MoE)
     bool is_mla = false;
     // MoE router gating, matching llama.cpp's llama_expert_gating_func_type:
