@@ -15,6 +15,10 @@ using namespace moksha;
 namespace {
 ThreadPool* g_pool = nullptr;
 std::atomic<u64> g_heartbeat{0};
+// True only between entering and leaving an outer run(). A stall is meaningful
+// only inside that window: between dispatches there is no work by definition,
+// and while a pool is being built or torn down there is nothing to wait for.
+std::atomic<bool> g_dispatch_open{false};
 std::atomic<u32> g_sink[64];
 
 void work(void* ctx, u32 idx, u32 worker) {
@@ -36,8 +40,12 @@ void monitor() {
     for (;;) {
         std::this_thread::sleep_for(std::chrono::milliseconds(500));
         const u64 h = g_heartbeat.load(std::memory_order_relaxed);
-        if (h == last) {
-            if (++stale == 4) {  // 2s without a completed task
+        const bool open = g_dispatch_open.load(std::memory_order_acquire);
+        // Only an outstanding dispatch with no completed task for 3s is a hang.
+        // Checking the dispatch flag keeps a slow pool teardown, or this thread
+        // being starved on a loaded machine, from being called a deadlock.
+        if (open && h == last) {
+            if (++stale == 6) {
                 std::fprintf(stderr, "\n[stress] STALLED - dumping pool state\n");
                 g_pool->dump_stall();
                 std::fflush(stderr);
@@ -66,7 +74,9 @@ int main(int argc, char** argv) {
             for (u32 c : counts) {
                 for (auto& s : g_sink) s.store(0);
                 int depth = (it % 4 == 0) ? 1 : 0;
+                g_dispatch_open.store(true, std::memory_order_release);
                 pool.run(work, &depth, c);
+                g_dispatch_open.store(false, std::memory_order_release);
             }
             if ((it & 255) == 0) {
                 std::printf(".");

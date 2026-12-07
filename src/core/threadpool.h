@@ -36,9 +36,9 @@ class ThreadPool {
     void run(TaskFn fn, void* ctx, u32 count);
     u32 size() const { return n_; }
 
-    // Print what every thread in the pool is doing right now. Used by the stall
-    // watchdog (MOKSHA_POOL_WDT_MS) and by tests that want a hang to explain
-    // itself instead of wedging the run.
+    // Print what every thread in the pool is doing right now. Called by
+    // test_pool_stress's monitor so a hang explains itself instead of wedging
+    // the run; callable from a debugger too.
     void dump_stall() const;
 
   private:
