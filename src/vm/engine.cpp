@@ -366,6 +366,12 @@ bool Engine::load(const char* path, const EngineOpts& opts, char* err, u64 err_l
         return false;
     };
     opts_ = opts;
+    if (opts_.dense_probe_path) {
+        dense_probe_fp_ = std::fopen(opts_.dense_probe_path, "wb");
+        if (!dense_probe_fp_) return fail("cannot open dense probe CSV output");
+        std::fprintf(dense_probe_fp_,
+                     "position,phase,layer,weight_type,ffn_width,exact_zero_fraction,mean_abs,p50_abs,p90_abs,p99_abs,target_sparsity,threshold,measured_sparsity,retained_l1_fraction,active_256_panel_fraction,estimated_q4k_weight_skip_fraction,masked_output_relative_l2\n");
+    }
 
     if (!meta_arena_.init(64ull << 20)) return fail("cannot reserve metadata arena");
     if (!gguf_.open(path, meta_arena_, err, err_len)) {
@@ -835,6 +841,11 @@ bool Engine::load(const char* path, const EngineOpts& opts, char* err, u64 err_l
 
 void Engine::unload() {
     ready_ = false;
+    if (dense_probe_fp_) {
+        std::fclose(dense_probe_fp_);
+        dense_probe_fp_ = nullptr;
+    }
+    prefilling_ = decoding_ = false;
     pool_.shutdown();
     store_.reset();
     logical_ = LogicalCache{};
@@ -1587,6 +1598,71 @@ void Engine::gemv(TensorType t, const void* w, const f32* x, f32* y, u32 rows, u
     if (prof_on()) g_prof.dec_gemv += now_s() - _tg;
 }
 
+// Gate-0 dense FFN probe. The normal dense output is supplied by the caller;
+// masked outputs are recomputed with the same weights/kernel so this measures
+// per-projection approximation error, not end-to-end sequence divergence.
+void Engine::probe_dense_down(u32 layer, u32 position, TensorType type, const void* weights,
+                              const f32* input, const f32* dense_output, u32 rows, u32 cols) {
+    if (!dense_probe_fp_ || !input || !dense_output || !weights || cols == 0 || rows == 0) return;
+    const u32 every = std::max<u32>(1, opts_.dense_probe_every);
+    if (position % every != 0) return;
+
+    std::vector<f32> magnitudes(cols);
+    f64 sum_abs = 0.0, base_sq = 0.0;
+    u64 exact_zeros = 0;
+    for (u32 i = 0; i < cols; ++i) {
+        magnitudes[i] = std::fabs(input[i]);
+        sum_abs += magnitudes[i];
+        if (input[i] == 0.0f) ++exact_zeros;
+    }
+    for (u32 i = 0; i < rows; ++i) base_sq += static_cast<f64>(dense_output[i]) * dense_output[i];
+    std::sort(magnitudes.begin(), magnitudes.end());
+    auto percentile = [&](f64 p) -> f32 {
+        const size_t idx = static_cast<size_t>(p * static_cast<f64>(cols - 1));
+        return magnitudes[idx];
+    };
+    const f64 mean_abs = sum_abs / cols;
+    const f32 p50 = percentile(0.50), p90 = percentile(0.90), p99 = percentile(0.99);
+    const f32 targets[] = {0.10f, 0.20f, 0.30f, 0.40f, 0.50f};
+    std::vector<f32> masked(cols), approx(rows);
+    constexpr u32 kPanel = 256;
+    const u32 n_panels = (cols + kPanel - 1) / kPanel;
+    for (f32 target : targets) {
+        const f32 threshold = percentile(target);
+        f64 kept_l1 = 0.0;
+        u64 zeros = 0, active_panels = 0;
+        for (u32 i = 0; i < cols; ++i) {
+            const f32 v = std::fabs(input[i]) < threshold ? 0.0f : input[i];
+            masked[i] = v;
+            if (v == 0.0f) ++zeros;
+            else kept_l1 += std::fabs(v);
+        }
+        for (u32 p = 0; p < n_panels; ++p) {
+            const u32 begin = p * kPanel;
+            const u32 end = std::min<u32>(cols, begin + kPanel);
+            bool any = false;
+            for (u32 i = begin; i < end; ++i) any |= masked[i] != 0.0f;
+            if (any) ++active_panels;
+        }
+        gemv(type, weights, masked.data(), approx.data(), rows, cols);
+        f64 diff_sq = 0.0;
+        for (u32 i = 0; i < rows; ++i) {
+            const f64 d = static_cast<f64>(approx[i]) - dense_output[i];
+            diff_sq += d * d;
+        }
+        const f64 rel = std::sqrt(diff_sq / std::max<f64>(base_sq, 1e-30));
+        const f64 panel_active = static_cast<f64>(active_panels) / n_panels;
+        const f64 q4k_skip = type == TensorType::Q4_K ? 1.0 - panel_active : 0.0;
+        std::fprintf(dense_probe_fp_,
+                     "%u,%s,%u,%s,%u,%.9g,%.9g,%.9g,%.9g,%.9g,%.3f,%.9g,%.9g,%.9g,%.9g,%.9g,%.9g\n",
+                     position, prefilling_ ? "prefill" : "decode", layer, type_name(type), cols,
+                     static_cast<f64>(exact_zeros) / cols, mean_abs, p50, p90, p99,
+                     static_cast<double>(target), threshold, static_cast<f64>(zeros) / cols,
+                     sum_abs > 0.0 ? kept_l1 / sum_abs : 1.0, panel_active, q4k_skip, rel);
+    }
+    std::fflush(dense_probe_fp_);
+}
+
 void Engine::gemm(TensorType t, const void* w, const f32* x, f32* y, u32 rows, u32 cols,
                   u32 nt) {
     if (nt == 0 || rows == 0 || cols == 0) return;
@@ -1784,6 +1860,7 @@ bool Engine::moe(u32 layer, const f32* xin) {
         } else {
             gemv(L.ffn_down.t, L.ffn_down.p, act_, down_, cfg_.n_embd, ff);
         }
+        probe_dense_down(layer, pos_, L.ffn_down.t, L.ffn_down.p, act_, down_, cfg_.n_embd, ff);
         kern::vec_add(x_, down_, cfg_.n_embd);
         route_counts_[layer] = 0;
         return true;
@@ -2790,7 +2867,7 @@ bool Engine::gemma4_moe(u32 l, const f32* attn_out, f32* out) {
 
 // Batched dense FFN: X[nt x n_embd] -> swiglu -> down -> X. Mirrors the dense
 // branch of moe() but token-major. Returns false for non-dense layers.
-bool Engine::forward_batch_dense_ffn(const Layer& L, u32 nt) {
+bool Engine::forward_batch_dense_ffn(const Layer& L, u32 layer, u32 nt, u32 pos0) {
     const u32 ff = L.ffn_up.rows;
     const f64 _tg0 = prof_on() ? now_s() : 0.0;
     // Batched gate/up GEMM: bgu_[t] = Wgate * bxb_[t], buu_[t] = Wup * bxb_[t].
@@ -2813,6 +2890,12 @@ bool Engine::forward_batch_dense_ffn(const Layer& L, u32 nt) {
     const f64 _td0 = prof_on() ? now_s() : 0.0;
     gemm(L.ffn_down.t, L.ffn_down.p, bact_, bdown_, cfg_.n_embd, ff, nt);
     if (prof_on()) g_prof.b_gemm += now_s() - _td0;
+    for (u32 t = 0; t < nt; ++t) {
+        probe_dense_down(layer, pos0 + t, L.ffn_down.t, L.ffn_down.p,
+                         bact_ + static_cast<u64>(t) * ff,
+                         bdown_ + static_cast<u64>(t) * cfg_.n_embd,
+                         cfg_.n_embd, ff);
+    }
     for (u32 t = 0; t < nt; ++t) {
         f32* d = bdown_ + static_cast<u64>(t) * cfg_.n_embd;
         f32* xt = x_ + static_cast<u64>(t) * cfg_.n_embd;
@@ -2920,7 +3003,7 @@ bool Engine::forward_batch(const u32* ids, u32 nt, u32 pos0) {
                           cfg_.n_embd, cfg_.rms_eps);
         }, nt, pool_);
         if (cfg_.n_expert && !L.has_dense_ffn) return false;  // MoE batch not yet
-        return forward_batch_dense_ffn(L, nt);
+        return forward_batch_dense_ffn(L, l, nt, pos0);
     };
 
     const u32 span = loop_end_ - loop_begin_;

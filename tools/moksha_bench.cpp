@@ -38,6 +38,7 @@ u64 fnv1a(u64 h, const void* p, size_t n) {
 
 int main(int argc, char** argv) {
     const char* model = nullptr;
+    const char* prompt_text = "The quick brown fox jumps over the lazy dog.";
     int threads = 1;
     bool paged = false;
     bool zero_copy = true;
@@ -49,12 +50,17 @@ int main(int argc, char** argv) {
     moksha::EvictPolicy evict = moksha::EvictPolicy::Lfu;
     bool kv_compressed = false;
     int ctx_tokens = 0;
+    const char* dense_probe_path = nullptr;
+    int dense_probe_every = 1;
 
     for (int i = 1; i < argc; ++i) {
         const char* k = argv[i];
         auto val = [&]() -> const char* { return i + 1 < argc ? argv[++i] : nullptr; };
         if (std::strcmp(k, "--model") == 0) {
             model = val();
+        } else if (std::strcmp(k, "--prompt") == 0) {
+            prompt_text = val();
+            if (!prompt_text) return 2;
         } else if (std::strcmp(k, "--threads") == 0) {
             const char* v = val();
             if (v) threads = std::atoi(v);
@@ -70,6 +76,11 @@ int main(int argc, char** argv) {
         } else if (std::strcmp(k, "--ctx-tokens") == 0) {
             const char* v = val();
             if (v) ctx_tokens = std::atoi(v);
+        } else if (std::strcmp(k, "--dense-probe") == 0) {
+            dense_probe_path = val();
+        } else if (std::strcmp(k, "--dense-probe-every") == 0) {
+            const char* v = val();
+            if (v) dense_probe_every = std::atoi(v);
         } else if (std::strcmp(k, "--steps") == 0) {
             const char* v = val();
             if (v) steps = std::atoi(v);
@@ -99,9 +110,9 @@ int main(int argc, char** argv) {
     }
     if (!model) {
         std::fprintf(stderr,
-                     "usage: moksha_bench --model M.gguf [--threads N] [--paged] [--copy] [--slots N]\n"
+                     "usage: moksha_bench --model M.gguf [--prompt TEXT] [--threads N] [--paged] [--copy] [--slots N]\n"
                      "                    [--evict lfu|next-use] [--loops N] [--loop-begin N] [--loop-end N]\n"
-                     "                    [--steps N]\n");
+                     "                    [--steps N] [--dense-probe CSV] [--dense-probe-every N]\n");
         return 2;
     }
 
@@ -124,7 +135,14 @@ int main(int argc, char** argv) {
     o.loop_begin = static_cast<u32>(loop_begin > 0 ? loop_begin : 0);
     o.loop_end = static_cast<u32>(loop_end > 0 ? loop_end : 0);
     o.kv_compressed = kv_compressed;
+    o.dense_probe_path = dense_probe_path;
+    o.dense_probe_every = static_cast<u32>(dense_probe_every > 0 ? dense_probe_every : 1);
 
+    if (dense_probe_path) {
+        std::fprintf(stderr,
+                     "dense probe: writing per-layer FFN-down CSV to %s (masked GEMVs add major overhead; do not use this run for throughput)\n",
+                     dense_probe_path);
+    }
     moksha::Engine e;
     char err[512];
     if (!e.load(model, o, err, sizeof(err))) {
@@ -136,7 +154,7 @@ int main(int argc, char** argv) {
                 c.n_embd, c.n_expert, c.n_expert_used, e.store().paged() ? "paged" : "resident");
     std::printf("kernels    %s\n", e.kernel_table().isa);
 
-    const char* prompt = "The quick brown fox jumps over the lazy dog.";
+    const char* prompt = prompt_text;
     std::vector<moksha::u32> ids(std::strlen(prompt) + 16);
     const moksha::u32 n0 = e.tokenizer().encode(prompt, ids.data(), static_cast<moksha::u32>(ids.size()));
     // Long-context probe: repeat the prompt ids up to --ctx-tokens (bounded by
