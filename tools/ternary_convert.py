@@ -303,6 +303,20 @@ def _w_kv(buf, key, vtype, val):
         buf += struct.pack("<f", val)
     elif vtype == BOOL:
         buf += struct.pack("<B", 1 if val else 0)
+    elif vtype == U8:
+        buf += struct.pack("<B", val)
+    elif vtype == I8:
+        buf += struct.pack("<b", val)
+    elif vtype == U16:
+        buf += struct.pack("<H", val)
+    elif vtype == I16:
+        buf += struct.pack("<h", val)
+    elif vtype == I32:
+        buf += struct.pack("<i", val)
+    elif vtype == I64:
+        buf += struct.pack("<q", val)
+    elif vtype == F64:
+        buf += struct.pack("<d", val)
     elif vtype == STR:
         _w_string(buf, val)
     elif vtype == ARR:

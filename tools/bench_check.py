@@ -226,7 +226,8 @@ def main():
         if failures:
             print(f"baseline NOT written: {failures} entries were nondeterministic or unreadable")
             return 1
-        doc["entries"] = entries
+        # Entries are updated in place, so keep the full list: writing the
+        # --only subset back would silently drop every other entry.
         with open(args.baseline, "w", encoding="utf-8", newline="\n") as f:
             json.dump(doc, f, indent=2)
             f.write("\n")

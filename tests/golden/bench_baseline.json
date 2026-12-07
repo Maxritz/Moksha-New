@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "note": "Numeric drift baseline for moksha_bench. fp is an exact gate; arena/kv size are near-exact; tok/s uses a loose threshold because single prefill runs on a busy desktop swing ~25%. Regenerate with `make bench-baseline` only for intentional changes (a new kernel, a different thread default).",
+  "note": "Numeric drift baseline for moksha_bench. fp is an exact gate; arena/kv size are near-exact; tok/s uses a loose threshold because single prefill runs on a busy desktop swing ~25%. Regenerate with `make bench-baseline` only for intentional changes (a new kernel, a different thread default). The llama32-1b-q4_0/q4_1 fixtures are built by tools/requant_legacy.py so the legacy 4-bit kernel path is covered.",
   "defaults": {
     "decode_tol": 0.12,
     "prefill_tol": 0.25,
@@ -22,6 +22,40 @@
       "arena_mb": 267.5,
       "kv_mb": 128.0,
       "fp": "68b12a3db3a9e2a7",
+      "recorded_with": "./build-cmake/moksha_bench.exe"
+    },
+    {
+      "name": "llama32-1b-q4_0",
+      "model": "C:\\testGGUF\\Llama-3.2-1B-Instruct-q4_0.gguf",
+      "args": [
+        "--threads",
+        "16",
+        "--steps",
+        "4"
+      ],
+      "env": "MOKSHA_BENCH_LLAMA32_Q4_0",
+      "prefill_tok_s": 57.39,
+      "decode_tok_s": 48.97,
+      "arena_mb": 267.5,
+      "kv_mb": 128.0,
+      "fp": "7b501ed8053cf326",
+      "recorded_with": "./build-cmake/moksha_bench.exe"
+    },
+    {
+      "name": "llama32-1b-q4_1",
+      "model": "C:\\testGGUF\\Llama-3.2-1B-Instruct-q4_1.gguf",
+      "args": [
+        "--threads",
+        "16",
+        "--steps",
+        "4"
+      ],
+      "env": "MOKSHA_BENCH_LLAMA32_Q4_1",
+      "prefill_tok_s": 53.78,
+      "decode_tok_s": 44.14,
+      "arena_mb": 267.5,
+      "kv_mb": 128.0,
+      "fp": "bb81f1e4800332ca",
       "recorded_with": "./build-cmake/moksha_bench.exe"
     },
     {
