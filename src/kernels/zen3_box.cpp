@@ -174,9 +174,19 @@ struct QScratch {
     std::vector<f32> ws;    // per-row combined weight scales (precomputed per row)
     std::vector<f32> ws2;   // second scale array (q4_1/q5_1 m*dx)
 };
+// The scratch lives in a thread_local *pointer* and is intentionally never
+// freed. A thread_local object with a non-trivial destructor (six std::vectors)
+// registers a TLS teardown callback, and on this toolchain that callback runs
+// after the thread-local block has been released: the destructor then reads a
+// stale `this` (observed: xq.size == 1894076743, every other vector 0) and
+// RtlFreeHeap reports STATUS_HEAP_CORRUPTION (0xC0000374) at worker-thread exit
+// -- which is what killed every multi-threaded K-quant/q4_0 run. A pointer is
+// trivially destructible, so no teardown callback is registered; the per-thread
+// scratch is a constant few KiB and is reused for the process lifetime.
 QScratch& qscratch() {
-    thread_local QScratch s;
-    return s;
+    thread_local QScratch* s = nullptr;
+    if (s == nullptr) s = new QScratch();
+    return *s;
 }
 
 // Vectorized Q8_0 activation quantize with per-16 sub-block sums. n must be a
@@ -298,9 +308,11 @@ MOKSHA_BOX inline void precompute_scales(const Block* row, const f32* dx, u32 nb
         h = _mm_insert_epi16(h, row[b + 5].d, 5);
         h = _mm_insert_epi16(h, row[b + 6].d, 6);
         h = _mm_insert_epi16(h, row[b + 7].d, 7);
-        __m128 f = _mm_cvtph_ps(h);
-        f = _mm_mul_ps(f, _mm_loadu_ps(dx + b));
-        _mm_storeu_ps(s + b, f);
+        // _mm_cvtph_ps converts only the LOW 4 halves, so it silently left
+        // s[b+4..b+7] stale while b advanced by 8: q4_0/q4_1/q5_0/q5_1 GEMV ran
+        // 24-160% off the scalar oracle. Convert and store all 8 lanes.
+        const __m256 f = _mm256_cvtph_ps(h);
+        _mm256_storeu_ps(s + b, _mm256_mul_ps(f, _mm256_loadu_ps(dx + b)));
     }
     for (; b < nb; ++b) s[b] = half_to_float(row[b].d) * dx[b];
 }
@@ -335,9 +347,9 @@ MOKSHA_BOX inline void precompute_scales_dm(const Block* row, const f32* dx, u32
         hm = _mm_insert_epi16(hm, row[b + 6].m, 6);
         hd = _mm_insert_epi16(hd, row[b + 7].d, 7);
         hm = _mm_insert_epi16(hm, row[b + 7].m, 7);
-        const __m128 dxv = _mm_loadu_ps(dx + b);
-        _mm_storeu_ps(sd + b, _mm_mul_ps(_mm_cvtph_ps(hd), dxv));
-        _mm_storeu_ps(sm + b, _mm_mul_ps(_mm_cvtph_ps(hm), dxv));
+        const __m256 dxv = _mm256_loadu_ps(dx + b);
+        _mm256_storeu_ps(sd + b, _mm256_mul_ps(_mm256_cvtph_ps(hd), dxv));
+        _mm256_storeu_ps(sm + b, _mm256_mul_ps(_mm256_cvtph_ps(hm), dxv));
     }
     for (; b < nb; ++b) {
         sd[b] = half_to_float(row[b].d) * dx[b];
