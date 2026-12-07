@@ -12,6 +12,7 @@ Four independent gates per entry:
   arena/kv    within --mem-tol             allocation sizing
   tok/s       not slower than (1 - tol)x    throughput
   rss_mb      within --rss-tol             end-of-run resident set (paging)
+  paging      loads > 0 when named *paged*  the entry exercises the store
   peak RSS    <= rss_budget_mb             the RAM claim itself, not drift
 
 The first three compare a run against the *recorded baseline*, so they can only
@@ -191,6 +192,9 @@ def main():
         # runs of a dense model because every page is touched at least once, so
         # this is the only number in which a paged store's savings can appear.
         rss_end = max(round(float(r.get("rss_mb", 0.0)), 1) for r in reps)
+        # Store activity, for proving an entry claiming paging actually paged.
+        loads = max(int(r.get("loads", 0) or 0) for r in reps)
+        evictions = max(int(r.get("evictions", 0) or 0) for r in reps)
 
         tol_decode = e.get("decode_tol", defaults["decode_tol"])
         tol_prefill = e.get("prefill_tol", defaults["prefill_tol"])
@@ -206,6 +210,8 @@ def main():
             e["arena_mb"] = round(max(arenas), 1)
             e["kv_mb"] = round(max(kvs), 1)
             e["rss_mb"] = rss_end
+            e["loads"] = loads
+            e["evictions"] = evictions
             e["peak_rss_mb"] = rss_peak
             e["fp"] = sorted(f for f in fps if f)[0] if any(fps) else None
             e["recorded_with"] = args.bench
@@ -278,6 +284,25 @@ def main():
                 failures += 1
                 over_budget.append(name)
 
+        def gate_paging(wants, loads, evictions):
+            """An entry that claims paging must show the store actually loading.
+            --paged on a model with no experts is a no-op that prints 'resident'
+            and compares a run to itself, which reads as coverage but proves
+            nothing. Evictions are only warned about: a cache bigger than the
+            working set legitimately never evicts."""
+            nonlocal failures
+            if not wants:
+                print(f"{name:28} {'paging':9} {'':>10} {loads:10d} {'':>8}  "
+                      f"ok (no paging expected)")
+                return
+            if loads <= 0:
+                print(f"{name:28} {'paging':9} {'>0':>10} {loads:10d} {'':>8}  "
+                      f"FAIL (claims paged, store loaded nothing)")
+                failures += 1
+                return
+            note = "ok" if evictions > 0 else "ok (no evictions: cache fits working set)"
+            print(f"{name:28} {'paging':9} {'>0':>10} {loads:10d} {evictions:8d}  {note}")
+
         def gate_mem(metric, actual, base, tol):
             nonlocal failures
             if base is None:
@@ -301,6 +326,7 @@ def main():
         gate_ceiling("rss_mb", rss_end, e.get("rss_mb"), tol_rss)
         gate_ceiling("peak_rss_mb", rss_peak, e.get("peak_rss_mb"), tol_rss)
         gate_budget(budget, rss_peak)
+        gate_paging(e.get("expect_paging", "paged" in name), loads, evictions)
         gate("decode", decode, e.get("decode_tok_s"), tol_decode)
         gate("prefill", prefill, e.get("prefill_tok_s"), tol_prefill)
         print()
