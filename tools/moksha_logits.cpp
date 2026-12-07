@@ -68,7 +68,7 @@ const char* base_name(const char* path) {
 void usage() {
     std::fprintf(stderr,
                  "usage: moksha_logits --model PATH --ids 1,2,3 [options]\n"
-                 "  --ctx N        context to allocate (default 512)\n"
+        "  --ctx N        context to allocate (default: --len, else 512)\n"
                  "  --threads N    worker threads (default 8)\n"
                  "  --top-k K      logits per position (default 8)\n"
                  "  --len N        repeat --ids cyclically until N tokens (8K prefill)\n"
@@ -83,7 +83,7 @@ int main(int argc, char** argv) {
     const char* model = nullptr;
     const char* ids_arg = nullptr;
     const char* out_path = nullptr;
-    int ctx = 512;
+    int ctx = 0;  // 0 = size it from the prompt
     bool kvq4 = false;
     int threads = 8;
     int topk = 8;
@@ -121,7 +121,7 @@ int main(int argc, char** argv) {
             return 2;
         }
     }
-    if (!model || !ids_arg || topk <= 0 || ctx <= 0 || threads <= 0) {
+    if (!model || !ids_arg || topk <= 0 || ctx < 0 || threads <= 0) {
         usage();
         return 2;
     }
@@ -141,11 +141,22 @@ int main(int argc, char** argv) {
     }
     // --len repeats the seed ids cyclically, so an 8K prefill needs neither an
     // 8K-long command line nor a fixture: both rings see exactly these ids.
+    if (len_arg > 0 && static_cast<size_t>(len_arg) < ids.size()) {
+        std::fprintf(stderr, "error: --len %d is shorter than the %zu seed ids\n",
+                     len_arg, ids.size());
+        return 2;
+    }
     if (len_arg > 0) {
         const std::vector<u32> seed = ids;
         while (ids.size() < static_cast<size_t>(len_arg)) {
             ids.push_back(seed[ids.size() % seed.size()]);
         }
+    }
+    if (ctx == 0) ctx = static_cast<int>(std::max<size_t>(512, ids.size()));
+    if (static_cast<size_t>(ctx) < ids.size()) {
+        std::fprintf(stderr, "error: --ctx %d cannot hold %zu prompt tokens\n",
+                     ctx, ids.size());
+        return 2;
     }
     if (from_arg < 0 || (from_arg > 0 && static_cast<size_t>(from_arg) >= ids.size())) {
         std::fprintf(stderr, "error: --from %d is outside a %zu-token prompt\n", from_arg,
