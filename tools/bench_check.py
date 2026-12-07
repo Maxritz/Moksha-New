@@ -6,11 +6,18 @@ and produced no failing test. Every unit test compares a kernel against our own
 scalar oracle, so it agreed with the broken path. A recorded baseline turns an
 "is this number still the same?" question into an automated red.
 
-Three independent gates per entry:
+Four independent gates per entry:
 
   fp          exact match                  correctness (a kernel change moves it)
   arena/kv    within --mem-tol             allocation sizing
   tok/s       not slower than (1 - tol)x    throughput
+  peak RSS    <= rss_budget_mb             the RAM claim itself, not drift
+
+The first three compare a run against the *recorded baseline*, so they can only
+detect change. The peak-RSS budget compares against the hardware claim declared
+in the baseline file, which is what a "re-baseline to make it green" cannot
+silently move: an entry that no longer fits a 16 GB laptop fails even if the
+recorded peak was updated with it.
 
 Plus a determinism gate applied to each entry's own repetitions: fp, arena_mb
 and kv_mb must be identical across reps of the same configuration. That catches
@@ -138,7 +145,8 @@ def main():
     print("-" * len(header))
 
     failures, skips, checked = 0, 0, 0
-    missing = []   # one line per skipped entry, printed with the verdict
+    missing = []      # one line per skipped entry, printed with the verdict
+    over_budget = []  # entries whose measured peak exceeded the RAM claim
     fps_by_name = {}
     for e in entries:
         name = e.get("name", "?")
@@ -183,6 +191,9 @@ def main():
         tol_prefill = e.get("prefill_tol", defaults["prefill_tol"])
         tol_mem = e.get("mem_tol", defaults["mem_tol"])
         tol_rss = e.get("rss_tol", defaults["rss_tol"])
+        # Absolute ceiling: per-entry override, else the file-level claim, else
+        # none (an entry for a bigger machine can set its own or opt out).
+        budget = e.get("rss_budget_mb", doc.get("rss_budget_mb"))
 
         if args.update:
             e["prefill_tok_s"] = round(prefill, 2)
@@ -242,6 +253,25 @@ def main():
             if not ok:
                 failures += 1
 
+        def gate_budget(limit, actual):
+            """Upper bound from the declared RAM claim, independent of baseline.
+            Negative delta = spare headroom, positive = past the budget."""
+            nonlocal failures
+            if limit is None:
+                print(f"{name:28} {'budget':9} {'(none)':>10} {'':>10} {'':>8}  "
+                      f"ok (no budget declared)")
+                return
+            if not actual:
+                print(f"{name:28} {'budget':9} {limit:10.1f} {'(unmeasured)':>10} {'':>8}  "
+                      f"SKIP (no peak RSS; see the row above)")
+                return
+            ok = actual <= limit
+            print(f"{name:28} {'budget':9} {limit:10.1f} {actual:10.1f} "
+                  f"{pct(actual, limit):+7.1f}%  {'ok' if ok else 'FAIL (over RAM budget)'}")
+            if not ok:
+                failures += 1
+                over_budget.append(name)
+
         def gate_mem(metric, actual, base, tol):
             nonlocal failures
             if base is None:
@@ -263,6 +293,7 @@ def main():
         gate_mem("arena_mb", max(arenas), e.get("arena_mb"), tol_mem)
         gate_mem("kv_mb", max(kvs), e.get("kv_mb"), tol_mem)
         gate_ceiling("peak_rss_mb", rss_peak, e.get("peak_rss_mb"), tol_rss)
+        gate_budget(budget, rss_peak)
         gate("decode", decode, e.get("decode_tok_s"), tol_decode)
         gate("prefill", prefill, e.get("prefill_tok_s"), tol_prefill)
         print()
@@ -332,7 +363,12 @@ def main():
     noun = "entry" if checked == 1 else "entries"
     print(f"{checked} {noun} checked, {skips} skipped, {failures} gate failures")
     if failures:
-        print("FAILED: drift past tolerance (see FAIL rows above)")
+        if over_budget:
+            which = ", ".join(over_budget[:4]) + (" ..." if len(over_budget) > 4 else "")
+            print(f"FAILED: {len(over_budget)} over the declared RAM budget ({which}); "
+                  f"see FAIL rows above")
+        else:
+            print("FAILED: drift past tolerance (see FAIL rows above)")
         return 1
     if skips:
         print(f"PASSED: the {checked} entries that ran did not drift "

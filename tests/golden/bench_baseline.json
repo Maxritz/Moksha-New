@@ -1,11 +1,12 @@
 {
   "version": 1,
-  "note": "Numeric drift baseline for moksha_bench. fp is an exact gate; arena/kv size are near-exact; tok/s uses a loose threshold because single prefill runs on a busy desktop swing ~25%. Regenerate with `make bench-baseline` only for intentional changes (a new kernel, a different thread default). The llama32-1b-q4_0/q4_1 fixtures are built by tools/requant_legacy.py so the legacy 4-bit kernel path is covered.",
+  "note": "Numeric drift baseline for moksha_bench. fp is an exact gate; arena/kv size are near-exact; tok/s uses a loose threshold because single prefill runs on a busy desktop swing ~25%. Regenerate with `make bench-baseline` only for intentional changes (a new kernel, a different thread default). The llama32-1b-q4_0/q4_1 fixtures are built by tools/requant_legacy.py so the legacy 4-bit kernel path is covered. rss_budget_mb is an absolute ceiling, not a drift tolerance: it encodes the README's usable-RAM claim for the 16 GB laptop tier (~11.5-12.0 GB usable, enforced at the 11.5 GB low end = 10967 MiB) so that re-baselining a peak cannot quietly move the design past its target hardware.",
   "defaults": {
     "decode_tol": 0.12,
     "prefill_tol": 0.25,
     "mem_tol": 0.005
   },
+  "rss_budget_mb": 10967,
   "entries": [
     {
       "name": "llama32-1b-q8_0",
