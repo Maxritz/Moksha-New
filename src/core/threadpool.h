@@ -36,6 +36,11 @@ class ThreadPool {
     void run(TaskFn fn, void* ctx, u32 count);
     u32 size() const { return n_; }
 
+    // Print what every thread in the pool is doing right now. Used by the stall
+    // watchdog (MOKSHA_POOL_WDT_MS) and by tests that want a hang to explain
+    // itself instead of wedging the run.
+    void dump_stall() const;
+
   private:
     static constexpr u32 kMaxThreads = 64;
     // Bounded spin before futex sleep. Decode dispatches arrive every
@@ -56,11 +61,27 @@ class ThreadPool {
     std::atomic<u32> remaining_{0};
     std::atomic<bool> stop_{false};
 
-    // Published by the caller before the generation bump (release); read by
-    // workers after observing the new generation (acquire).
-    TaskFn fn_ = nullptr;
-    void* ctx_ = nullptr;
-    u32 count_ = 0;
+    // Per-thread diagnostic state, indexed by worker id (0 = caller).
+    // 0 = parked, 1 = inside a task, 2 = caller waiting for completion.
+    std::atomic<u32> wstate_[kMaxThreads]{};
+    std::atomic<u32> widx_[kMaxThreads]{};
+
+    // Job descriptor, double-buffered by generation parity. A worker resolving
+    // generation g reads slot (g & 1); the caller only rewrites that slot for
+    // g+2, so the worker can never observe the half-written fields of g+1.
+    // A single (fields, job_gen_) pair is NOT enough: the caller writes the
+    // fields before bumping job_gen_, so a worker could read job_gen_ = g,
+    // then read count_ already holding count(g+1), then re-read job_gen_ and
+    // still see g -- a torn snapshot that looks self-consistent. That let a
+    // worker run one index past the end of g and decrement the next
+    // generation's remaining_ (underflow -> its caller waits forever).
+    struct JobSlot {
+        TaskFn fn = nullptr;
+        void* ctx = nullptr;
+        u32 count = 0;
+    };
+    JobSlot slots_[2];
+    std::atomic<u32> job_gen_{0};
 };
 
 }  // namespace moksha

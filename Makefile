@@ -30,7 +30,7 @@ SRCS := $(wildcard src/core/*.cpp) $(wildcard src/pal/*.cpp) $(wildcard src/gguf
         $(wildcard src/moe/*.cpp) $(wildcard src/kv/*.cpp) $(wildcard src/vm/*.cpp) \
         src/moksha_api.cpp
 OBJS := $(patsubst %.cpp,$(BUILD)/%.o,$(SRCS))
-TESTS := test_gguf test_tokenizer test_dequant test_gateA test_gateB test_loop test_evict test_kvcompress test_batch test_kquant test_logits_ref
+TESTS := test_gguf test_tokenizer test_dequant test_gateA test_gateB test_loop test_evict test_kvcompress test_batch test_kquant test_logits_ref test_pool_stress
 
 .PHONY: all test clean bench-check bench-baseline
 all: moksha_cli$(EXEEXT) moksha_bench$(EXEEXT) moksha_logits$(EXEEXT) $(TESTS:%=%$(EXEEXT))
@@ -86,6 +86,8 @@ test_batch$(EXEEXT): tests/test_batch.cpp libmoksha.a
 	$(CXX) $(CXXFLAGS) $(INCLUDES) $< libmoksha.a -o $@ $(LDLIBS)
 test_kquant$(EXEEXT): tests/test_kquant.cpp libmoksha.a
 	$(CXX) $(CXXFLAGS) $(INCLUDES) $< libmoksha.a -o $@ $(LDLIBS)
+test_pool_stress$(EXEEXT): tests/test_pool_stress.cpp libmoksha.a
+	$(CXX) $(CXXFLAGS) $(INCLUDES) $< libmoksha.a -o $@ $(LDLIBS)
 
 test: all
 	./test_gguf$(EXEEXT)
@@ -98,6 +100,7 @@ test: all
 	./test_kvcompress$(EXEEXT)
 	./test_batch$(EXEEXT)
 	./test_kquant$(EXEEXT)
+	./test_pool_stress$(EXEEXT)
 	@./test_logits_ref$(EXEEXT) || [ $$? -eq 77 ]
 
 # Numeric drift gate: re-runs the recorded configurations and fails when tok/s,

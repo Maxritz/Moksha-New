@@ -54,7 +54,7 @@ target_link_libraries(moksha_logits PRIVATE moksha moksha_internal)
 
 enable_testing()
 foreach(t test_gguf test_tokenizer test_dequant test_gateA test_gateB test_loop test_evict test_kvcompress
-          test_batch test_kquant test_logits_ref)
+          test_batch test_kquant test_logits_ref test_pool_stress)
   add_executable(${t} tests/${t}.cpp)
   target_include_directories(${t} PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tests)
   target_link_libraries(${t} PRIVATE moksha moksha_internal)
@@ -65,6 +65,12 @@ endforeach()
 # SKIP and exits 77. Marking that as a skip keeps ctest honest instead of
 # either failing an unconfigured machine or reporting a vacuous pass.
 set_tests_properties(test_logits_ref PROPERTIES SKIP_RETURN_CODE 77)
+
+# The pool stress is the regression gate for the dispatch deadlock: a lost
+# update used to underflow the completion counter so the caller waited forever.
+# Arm the pool watchdog so a recurrence exits 3 instead of hanging until ctest's
+# timeout, and bound the runtime.
+set_tests_properties(test_pool_stress PROPERTIES TIMEOUT 180)
 
 # Numeric drift gate over moksha_bench's JSON (fingerprint + arena/kv + tok/s).
 # Same script the Makefile drives, exposed as a CMake target for parity.
