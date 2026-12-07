@@ -896,8 +896,13 @@ bool Engine::load(const char* path, const EngineOpts& opts, char* err, u64 err_l
 
     if (!resolve_tensors(err, err_len)) return fail("tensor binding failed");
 
-    // Activations.
-    x_ = arena_.alloc_array<f32>(cfg_.n_embd);
+    // Activations. x_ holds the whole prefill batch: forward_batch() writes
+    // x_ + t*n_embd for every token in the chunk, so sizing it for one token
+    // let a 60-token chunk run hundreds of KB past its end -- straight through
+    // proj_/q_/k_/v_/scores_/kbuf_/vbuf_ and the batch panels themselves. With
+    // the token loop running in parallel that is an order-dependent race, which
+    // is why prefill was reproducible at one thread and not at sixteen.
+    x_ = arena_.alloc_array<f32>(static_cast<u64>(prefill_batch_max_) * cfg_.n_embd);
     xb_ = arena_.alloc_array<f32>(cfg_.n_embd);
     proj_ = arena_.alloc_array<f32>(cfg_.n_embd);
     moe_out_ = arena_.alloc_array<f32>(cfg_.n_embd);
