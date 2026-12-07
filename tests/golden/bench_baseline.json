@@ -59,6 +59,40 @@
       "recorded_with": "./build-cmake/moksha_bench.exe"
     },
     {
+      "name": "llama32-1b-q5_0",
+      "model": "C:\\testGGUF\\Llama-3.2-1B-Instruct-q5_0.gguf",
+      "args": [
+        "--threads",
+        "16",
+        "--steps",
+        "4"
+      ],
+      "env": "MOKSHA_BENCH_LLAMA32_Q5_0",
+      "prefill_tok_s": 40.56,
+      "decode_tok_s": 39.08,
+      "arena_mb": 267.5,
+      "kv_mb": 128.0,
+      "fp": "bb5f90a854ce23fe",
+      "recorded_with": "./build-cmake/moksha_bench.exe"
+    },
+    {
+      "name": "llama32-1b-q5_1",
+      "model": "C:\\testGGUF\\Llama-3.2-1B-Instruct-q5_1.gguf",
+      "args": [
+        "--threads",
+        "16",
+        "--steps",
+        "4"
+      ],
+      "env": "MOKSHA_BENCH_LLAMA32_Q5_1",
+      "prefill_tok_s": 38.05,
+      "decode_tok_s": 35.13,
+      "arena_mb": 267.5,
+      "kv_mb": 128.0,
+      "fp": "affbb90777118b64",
+      "recorded_with": "./build-cmake/moksha_bench.exe"
+    },
+    {
       "name": "minicpm5-1b-q8_0",
       "model": "H:\\OLLAMA-Models\\GGUF\\MiniCPM5-1B-Q8_0.gguf",
       "args": [
