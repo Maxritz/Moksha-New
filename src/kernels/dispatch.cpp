@@ -1,5 +1,6 @@
 // MOKSHA — runtime kernel selection (CPUID/Win) with a scalar fallback.
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 
 #include "core/topology.h"
@@ -10,12 +11,12 @@ namespace moksha::kern {
 const KernelTable& table() {
     static KernelTable t;
     static bool init = false;
-    static char isa_buf[192];
+    static char isa_buf[256];
     if (init) return t;
     init = true;
 
     const Topology& topo = topology_detect();
-    for (u32 i = 0; i < 128; ++i) t.gemv[i] = nullptr;
+    for (u32 i = 0; i < 256; ++i) t.gemv[i] = nullptr;
 
     const TensorType types[] = {TensorType::F32,   TensorType::F16,   TensorType::BF16,
                                 TensorType::Q8_0,  TensorType::Q4_0,  TensorType::Q5_0,
@@ -27,6 +28,7 @@ const KernelTable& table() {
 
     t.avx2 = cpu_has(kIsaAvx2) && cpu_has(kIsaFma);
     t.avx_vnni = cpu_has(kIsaAvxVnni);
+    bool ptq1_avx512 = false;
     if (t.avx2) {
         t.gemv[static_cast<u32>(TensorType::F32)] = avx2::gemv_f32;
         t.gemv[static_cast<u32>(TensorType::F16)] = avx2::gemv_f16;
@@ -53,27 +55,48 @@ const KernelTable& table() {
         t.gemv[static_cast<u32>(TensorType::IQ4_XS)] = avx2::gemv_iq4_xs;
         t.gemv[static_cast<u32>(TensorType::NVFP4)] = avx2::gemv_nvfp4;
         t.gemv[static_cast<u32>(TensorType::Q1_0)] = avx2::gemv_q1_0;
+        t.gemv[static_cast<u32>(TensorType::PTQ1_0)] = avx2::gemv_ptq1_0;
+        // AVX-512F path is a non-VNNI PTQ1 specialization; topology_detect has
+        // verified full ZMM/opmask state. MOKSHA_FORCE_AVX2=1 keeps an explicit
+        // baseline override for controlled comparisons and compatibility checks.
+#if !defined(_MSC_VER)
+        if (cpu_has(kIsaAvx512f) && !std::getenv("MOKSHA_FORCE_AVX2")) {
+            t.gemv[static_cast<u32>(TensorType::PTQ1_0)] =
+                std::getenv("MOKSHA_PTQ1_ROW1") ? avx2::gemv_ptq1_0_avx512
+                                                 : avx2::gemv_ptq1_0_avx512_r2;
+            t.ptq1_avx512 = true;
+            t.ptq1_gemv_rows2 = !std::getenv("MOKSHA_PTQ1_ROW1");
+            ptq1_avx512 = true;
+            if (!std::getenv("MOKSHA_PTQ1_TILE2")) t.ptq1_gemm_tile4 = true;
+        }
+#endif
     }
 
     char isa[96];
     isa_string(topo.isa, isa, sizeof(isa));
-    std::snprintf(isa_buf, sizeof(isa_buf), "%s | gemv: %s", isa,
-                  t.avx2 ? "avx2+fma int-dot (f32/f16/bf16/q8_0/q4_0/q4_1/q5_0/q5_1/q4_k/q5_k/"
-                           "q6_k/q2_k/q3_k/iq4_nl/iq4_xs/mxfp4), scalar (iq2/iq3/tq/q2_0)"
-                         : "scalar");
+    const char* gemv_desc = !t.avx2
+                                ? "scalar"
+                                : ptq1_avx512
+                                      ? (t.ptq1_gemm_tile4
+                                           ? (t.ptq1_gemv_rows2
+                                                ? "avx2+fma; PTQ1_0 AVX-512F/FMA row-2 GEMV + tile-4 GEMM (non-VNNI)"
+                                                : "avx2+fma; PTQ1_0 AVX-512F/FMA GEMV + tile-4 GEMM (non-VNNI)")
+                                           : "avx2+fma; PTQ1_0 AVX-512F/FMA tile-2 (non-VNNI)")
+                                      : "avx2+fma int-dot (f32/f16/bf16/q8_0/q4_0/q4_1/q5_0/q5_1/q4_k/q5_k/q6_k/q2_k/q3_k/iq4_nl/iq4_xs/mxfp4/ptq1_0)";
+    std::snprintf(isa_buf, sizeof(isa_buf), "%s | gemv: %s", isa, gemv_desc);
     t.isa = isa_buf;
     return t;
 }
 
 bool has_gemv(TensorType t) {
     const u32 id = static_cast<u32>(t);
-    return id < 128 && table().gemv[id] != nullptr;
+    return id < 256 && table().gemv[id] != nullptr;
 }
 
 void matvec(TensorType t, const void* w, const f32* x, f32* y, u32 rows, u32 cols) {
     const u32 id = static_cast<u32>(t);
     const KernelTable& k = table();
-    if (id < 128 && k.gemv[id]) {
+    if (id < 256 && k.gemv[id]) {
         k.gemv[id](w, x, y, rows, cols);
         return;
     }

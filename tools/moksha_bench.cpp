@@ -39,7 +39,7 @@ u64 fnv1a(u64 h, const void* p, size_t n) {
 int main(int argc, char** argv) {
     const char* model = nullptr;
     const char* prompt_text = "The quick brown fox jumps over the lazy dog.";
-    int threads = 1;
+    int threads = 0;  // 0 = model-aware auto
     bool paged = false;
     bool zero_copy = true;
     int slots = 0;
@@ -126,7 +126,7 @@ int main(int argc, char** argv) {
                 static_cast<double>(topo.mem_available) / (1024.0 * 1024.0 * 1024.0));
 
     moksha::EngineOpts o;
-    o.n_threads = static_cast<u32>(threads > 0 ? threads : 1);
+    o.n_threads = static_cast<u32>(threads > 0 ? threads : 0);
     o.paged = paged;
     o.zero_copy = zero_copy;
     o.slots = static_cast<u32>(slots > 0 ? slots : 0);

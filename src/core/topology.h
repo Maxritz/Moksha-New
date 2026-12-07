@@ -14,7 +14,7 @@ enum : u32 {
     kIsaF16c = 1u << 2,
     kIsaAvxVnni = 1u << 3,
     kIsaBmi2 = 1u << 4,
-    kIsaAvx512f = 1u << 5,  // detected only so we can prove we do not use it
+    kIsaAvx512f = 1u << 5,  // AVX-512F available when OS-managed ZMM state is enabled
 };
 
 struct CoreInfo {

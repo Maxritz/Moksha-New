@@ -90,18 +90,21 @@ void detect_isa(Topology& t) {
         const bool avxvnni = (f7[2] & (1u << 11)) != 0;
         const bool avx512f = (f7[1] & (1u << 16)) != 0;
 
-        // Verify the OS enabled YMM state before advertising any AVX feature.
+        // Verify OS-managed register state before advertising vector features.
         bool ymm_ok = false;
+        bool zmm_ok = false;
         if (osxsave && avx) {
             const u64 xcr0 = xgetbv0();
             ymm_ok = (xcr0 & 0x6) == 0x6;
+            // XMM/YMM + opmask + upper ZMM + ZMM16-31 state.
+            zmm_ok = (xcr0 & 0xE6) == 0xE6;
         }
         if (ymm_ok && avx2) t.isa |= kIsaAvx2;
         if (ymm_ok && fma) t.isa |= kIsaFma;
         if (ymm_ok && f16c) t.isa |= kIsaF16c;
         if (ymm_ok && avxvnni) t.isa |= kIsaAvxVnni;
         if (ymm_ok && bmi2) t.isa |= kIsaBmi2;
-        if (ymm_ok && avx512f) t.isa |= kIsaAvx512f;
+        if (zmm_ok && avx512f) t.isa |= kIsaAvx512f;
     }
 }
 
@@ -200,7 +203,7 @@ const char* isa_string(u32 isa, char* buf, u64 buf_len) {
     struct Ent { u32 bit; const char* name; };
     static const Ent kEnts[] = {
         {kIsaAvx2, "AVX2"}, {kIsaFma, "FMA3"}, {kIsaF16c, "F16C"},
-        {kIsaAvxVnni, "AVX-VNNI"}, {kIsaBmi2, "BMI2"}, {kIsaAvx512f, "AVX-512F(disabled)"},
+        {kIsaAvxVnni, "AVX-VNNI(supported)"}, {kIsaBmi2, "BMI2"}, {kIsaAvx512f, "AVX-512F"},
     };
     u64 used = 0;
     for (const auto& e : kEnts) {

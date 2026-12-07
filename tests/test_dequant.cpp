@@ -110,6 +110,101 @@ void run_case(const char* label, TensorType t, const char* block_hex, const char
     }
 }
 
+void test_ptq1_gemv_dispatch() {
+    auto expected = kern::avx2::gemv_ptq1_0;
+    if (kern::table().ptq1_avx512)
+        expected = kern::table().ptq1_gemv_rows2 ? kern::avx2::gemv_ptq1_0_avx512_r2
+                                                 : kern::avx2::gemv_ptq1_0_avx512;
+    const bool accelerated = !kern::table().avx2 ||
+                             kern::table().gemv[static_cast<u32>(TensorType::PTQ1_0)] == expected;
+    check(accelerated, "PTQ1_0 optimized dispatch installed");
+    constexpr u32 rows = 7, cols = 512;
+    constexpr u32 blocks_per_row = cols / 128;
+    std::vector<block_ptq1_0> weights(rows * blocks_per_row);
+    u32 state = 0x12345678u;
+    auto next = [&]() {
+        state = state * 1664525u + 1013904223u;
+        return static_cast<u8>(state >> 24);
+    };
+    for (auto& block : weights) {
+        for (u8& v : block.qs) v = next();
+        for (u8& v : block.qh) v = next();
+        block.d = float_to_half(0.025f + (next() / 255.0f) * 0.2f);
+    }
+    std::vector<f32> x(cols), reference(rows), actual(rows);
+    for (f32& v : x) v = (static_cast<i32>(next()) - 127) * (1.0f / 127.0f);
+
+    kern::matvec_scalar(TensorType::PTQ1_0, weights.data(), x.data(), reference.data(), rows, cols);
+    kern::matvec(TensorType::PTQ1_0, weights.data(), x.data(), actual.data(), rows, cols);
+    f32 max_error = 0.0f;
+    for (u32 r = 0; r < rows; ++r)
+        max_error = std::max(max_error, std::fabs(reference[r] - actual[r]));
+    char msg[128];
+    std::snprintf(msg, sizeof(msg), "PTQ1_0 GEMV dispatch parity (max error %.3g)", max_error);
+    check(max_error < 2e-4f, msg);
+
+    if (kern::table().ptq1_avx512) {
+        kern::avx2::gemv_ptq1_0_avx512_r2(weights.data(), x.data(), actual.data(), rows, cols);
+        f32 row2_error = 0.0f;
+        for (u32 r = 0; r < rows; ++r)
+            row2_error = std::max(row2_error, std::fabs(reference[r] - actual[r]));
+        std::snprintf(msg, sizeof(msg), "PTQ1_0 AVX-512 row-2 GEMV parity (max error %.3g)",
+                      row2_error);
+        check(row2_error < 2e-4f, msg);
+    }
+
+    if (kern::table().avx2) {
+        constexpr u32 tokens = 3;
+        std::vector<f32> x_batch(static_cast<size_t>(tokens) * cols);
+        std::vector<f32> expected(static_cast<size_t>(tokens) * rows);
+        std::vector<f32> batched(static_cast<size_t>(tokens) * rows, 0.0f);
+        for (f32& v : x_batch) v = (static_cast<i32>(next()) - 127) * (1.0f / 127.0f);
+        for (u32 t = 0; t < tokens; ++t)
+            kern::matvec_scalar(TensorType::PTQ1_0, weights.data(),
+                                x_batch.data() + static_cast<u64>(t) * cols,
+                                expected.data() + static_cast<u64>(t) * rows, rows, cols);
+        const u32 split = 3;
+        kern::avx2::gemm_ptq1_0(weights.data(), x_batch.data(), batched.data(), split, cols,
+                                tokens, 0, rows);
+        kern::avx2::gemm_ptq1_0(weights.data() + static_cast<u64>(split) * blocks_per_row,
+                                x_batch.data(), batched.data(), rows - split, cols, tokens, split,
+                                rows);
+        f32 batch_error = 0.0f;
+        for (size_t i = 0; i < expected.size(); ++i)
+            batch_error = std::max(batch_error, std::fabs(expected[i] - batched[i]));
+        std::snprintf(msg, sizeof(msg), "PTQ1_0 AVX2 batched GEMM parity (max error %.3g)", batch_error);
+        check(batch_error < 2e-4f, msg);
+
+        if (kern::table().ptq1_avx512) {
+            std::fill(batched.begin(), batched.end(), 0.0f);
+            kern::avx2::gemm_ptq1_0_avx512(weights.data(), x_batch.data(), batched.data(), split,
+                                           cols, tokens, 0, rows);
+            kern::avx2::gemm_ptq1_0_avx512(
+                weights.data() + static_cast<u64>(split) * blocks_per_row, x_batch.data(),
+                batched.data(), rows - split, cols, tokens, split, rows);
+            f32 wide_error = 0.0f;
+            for (size_t i = 0; i < expected.size(); ++i)
+                wide_error = std::max(wide_error, std::fabs(expected[i] - batched[i]));
+            std::snprintf(msg, sizeof(msg), "PTQ1_0 AVX-512 batched GEMM parity (max error %.3g)",
+                          wide_error);
+            check(wide_error < 2e-4f, msg);
+
+            std::fill(batched.begin(), batched.end(), 0.0f);
+            kern::avx2::gemm_ptq1_0_avx512_t4(weights.data(), x_batch.data(), batched.data(), split,
+                                              cols, tokens, 0, rows);
+            kern::avx2::gemm_ptq1_0_avx512_t4(
+                weights.data() + static_cast<u64>(split) * blocks_per_row, x_batch.data(),
+                batched.data(), rows - split, cols, tokens, split, rows);
+            f32 tile4_error = 0.0f;
+            for (size_t i = 0; i < expected.size(); ++i)
+                tile4_error = std::max(tile4_error, std::fabs(expected[i] - batched[i]));
+            std::snprintf(msg, sizeof(msg), "PTQ1_0 AVX-512 tile-4 GEMM parity (max error %.3g)",
+                          tile4_error);
+            check(tile4_error < 2e-4f, msg);
+        }
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -117,6 +212,7 @@ int main() {
     run_case("Q6_K", TensorType::Q6_K, kQ6_KBlock, kQ6_KExpect, 210);
     run_case("Q5_K", TensorType::Q5_K, kQ5_KBlock, kQ5_KExpect, 176);
     run_case("Q3_K", TensorType::Q3_K, kQ3_KBlock, kQ3_KExpect, 110);
+    test_ptq1_gemv_dispatch();
 
     if (g_fails) {
         std::printf("test_dequant: FAILED (%d)\n", g_fails);

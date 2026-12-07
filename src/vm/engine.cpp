@@ -2,6 +2,7 @@
 #include "vm/engine.h"
 
 #include <algorithm>
+#include <array>
 #include <functional>
 #include <cmath>
 #include <cstdio>
@@ -42,6 +43,139 @@ struct Prof {
 static Prof g_prof;
 static inline bool prof_on() {
     static const bool v = std::getenv("MOKSHA_PROFILE") != nullptr;
+    return v;
+}
+
+// Deep, opt-in Qwen3.5 function trace. Accumulate by layer and phase instead of
+// emitting per-token log lines, so the trace itself does not flood stderr or
+// distort the measured hot path. MOKSHA_TRACE=1 enables it.
+struct TraceLayer {
+    f64 linear_aux = 0, linear_proj = 0, linear_conv = 0, linear_state = 0, linear_out = 0;
+    f64 full_qg = 0, full_kv = 0, full_rope_store = 0, full_attn = 0, full_gate = 0, full_wo = 0;
+    f64 norm = 0, rotation = 0, residual = 0;
+    f64 ffn_gateup = 0, ffn_act = 0, ffn_down = 0;
+    u32 linear_calls = 0, full_calls = 0, ffn_calls = 0;
+};
+struct TraceMatmul {
+    f64 ptq1_gemv_s = 0, other_gemv_s = 0, ptq1_gemm_s = 0, other_gemm_s = 0;
+    u64 ptq1_gemv_calls = 0, other_gemv_calls = 0, ptq1_gemm_calls = 0, other_gemm_calls = 0;
+    u64 ptq1_gemv_bytes = 0, other_gemv_bytes = 0, ptq1_gemm_bytes = 0, other_gemm_bytes = 0;
+    u64 ptq1_gemm_token_bytes = 0;
+    u64 ptq1_gemv_products = 0, other_gemv_products = 0;
+    u64 ptq1_gemm_products = 0, other_gemm_products = 0;
+};
+struct TraceStage {
+    std::array<TraceLayer, 256> layer{};
+    TraceMatmul matmul{};
+    f64 embedding = 0, final_norm = 0, output_head = 0, wall_s = 0;
+    u64 embedded_tokens = 0, output_calls = 0;
+};
+struct DeepTrace {
+    static constexpr u32 kLayers = 256;
+    TraceStage prefill{}, decode{};
+    static void print_stage(const char* name, const TraceStage& stage) {
+        const TraceMatmul& m = stage.matmul;
+        auto rate = [](u64 n, f64 sec) { return sec > 0 ? n / sec / 1.0e9 : 0.0; };
+        std::fprintf(stderr,
+                     "TRACE CPU stage=%s wall=%.4fs tokens=%llu embed=%.4fs "
+                     "final_norm=%.4fs output_head=%.4fs (%llu calls)\n",
+                     name, stage.wall_s, static_cast<unsigned long long>(stage.embedded_tokens),
+                     stage.embedding, stage.final_norm, stage.output_head,
+                     static_cast<unsigned long long>(stage.output_calls));
+
+        struct Component { const char* name; u64 instances; f64 sec; };
+        std::array<Component, 13> components{};
+        f64 linear_proj_s = 0, linear_state_s = 0, linear_out_s = 0;
+        f64 full_proj_s = 0, full_body_s = 0;
+        f64 ffn_gateup_s = 0, ffn_down_s = 0, ffn_act_s = 0, housekeeping_s = 0;
+        u64 linear_calls = 0, full_calls = 0, ffn_calls = 0, layer_tokens = 0;
+        for (u32 l = 0; l < kLayers; ++l) {
+            const TraceLayer& t = stage.layer[l];
+            linear_proj_s += t.linear_aux + t.linear_proj;
+            linear_state_s += t.linear_conv + t.linear_state;
+            linear_out_s += t.linear_out;
+            full_proj_s += t.full_qg + t.full_kv + t.full_wo;
+            full_body_s += t.full_rope_store + t.full_attn + t.full_gate;
+            ffn_gateup_s += t.ffn_gateup;
+            ffn_down_s += t.ffn_down;
+            ffn_act_s += t.ffn_act;
+            housekeeping_s += t.norm + t.rotation + t.residual;
+            linear_calls += t.linear_calls;
+            full_calls += t.full_calls;
+            ffn_calls += t.ffn_calls;
+            layer_tokens += t.linear_calls + t.full_calls + t.ffn_calls;
+        }
+        const f64 accounted = stage.embedding + stage.final_norm + stage.output_head +
+                              linear_proj_s + linear_state_s + linear_out_s + full_proj_s +
+                              full_body_s + ffn_gateup_s + ffn_down_s + ffn_act_s + housekeeping_s;
+        components = {{{"ffn-gate-up", ffn_calls, ffn_gateup_s},
+                       {"ffn-down", ffn_calls, ffn_down_s},
+                       {"ffn-activation", ffn_calls, ffn_act_s},
+                       {"linear-projections", linear_calls, linear_proj_s},
+                       {"linear-state", linear_calls, linear_state_s},
+                       {"linear-output", linear_calls, linear_out_s},
+                       {"full-attn-projections", full_calls, full_proj_s},
+                       {"full-attn-body", full_calls, full_body_s},
+                       {"norm/rotation/residual", layer_tokens, housekeeping_s},
+                       {"output-head", stage.output_calls, stage.output_head},
+                       {"embedding", stage.embedded_tokens, stage.embedding},
+                       {"final-norm", stage.output_calls ? 1u : 0u, stage.final_norm},
+                       {"unclassified", 0, stage.wall_s - accounted}}};
+        std::sort(components.begin(), components.end(),
+                  [](const Component& a, const Component& b) { return a.sec > b.sec; });
+        std::fprintf(stderr, "TRACE stage=%s component instances %%wall host_ms avg_us\n", name);
+        for (const Component& c : components) {
+            const f64 pct = stage.wall_s > 0 ? 100.0 * c.sec / stage.wall_s : 0.0;
+            const f64 avg_us = c.instances ? c.sec * 1.0e6 / c.instances : 0.0;
+            std::fprintf(stderr, "TRACE   %-23s %6llu %6.1f%% %9.2f %9.2f\n", c.name,
+                         static_cast<unsigned long long>(c.instances), pct, c.sec * 1000.0, avg_us);
+        }
+
+        auto print_kernel = [&](const char* label, u64 calls, u64 weight_bytes, u64 products,
+                                f64 sec) {
+            if (!calls) return;
+            std::fprintf(stderr,
+                         "TRACE stage=%s kernel=%-10s calls=%llu weights=%.1fMiB "
+                         "weight-token-dots=%.3fG host_ms=%.2f avg_us=%.2f equiv_Gdot/s=%.2f\n",
+                         name, label, static_cast<unsigned long long>(calls),
+                         weight_bytes / 1048576.0, products / 1.0e9, sec * 1000.0,
+                         sec * 1.0e6 / calls, rate(products, sec));
+        };
+        print_kernel("PTQ1 GEMV", m.ptq1_gemv_calls, m.ptq1_gemv_bytes,
+                     m.ptq1_gemv_products, m.ptq1_gemv_s);
+        print_kernel("other GEMV", m.other_gemv_calls, m.other_gemv_bytes,
+                     m.other_gemv_products, m.other_gemv_s);
+        print_kernel("PTQ1 GEMM", m.ptq1_gemm_calls, m.ptq1_gemm_bytes,
+                     m.ptq1_gemm_products, m.ptq1_gemm_s);
+        print_kernel("other GEMM", m.other_gemm_calls, m.other_gemm_bytes,
+                     m.other_gemm_products, m.other_gemm_s);
+        for (u32 l = 0; l < kLayers; ++l) {
+            const TraceLayer& t = stage.layer[l];
+            if (!t.linear_calls && !t.full_calls && !t.ffn_calls) continue;
+            std::fprintf(stderr,
+                         "TRACE stage=%s layer=%u linear[%u] aux=%.4f proj=%.4f conv=%.4f "
+                         "state=%.4f out=%.4f | full[%u] qg=%.4f kv=%.4f rope/store=%.4f "
+                         "attn=%.4f gate=%.4f wo=%.4f | norm=%.4f rotation=%.4f "
+                         "residual=%.4f | ffn[%u] gateup=%.4f act=%.4f down=%.4f s\n",
+                         name, l, t.linear_calls, t.linear_aux, t.linear_proj, t.linear_conv,
+                         t.linear_state, t.linear_out, t.full_calls, t.full_qg, t.full_kv,
+                         t.full_rope_store, t.full_attn, t.full_gate, t.full_wo,
+                         t.norm, t.rotation, t.residual, t.ffn_calls, t.ffn_gateup,
+                         t.ffn_act, t.ffn_down);
+        }
+    }
+    ~DeepTrace() {
+        if (!std::getenv("MOKSHA_TRACE")) return;
+        print_stage("prefill", prefill);
+        print_stage("decode", decode);
+    }
+};
+static DeepTrace g_trace;
+static inline TraceStage& trace_stage(bool prefilling) {
+    return prefilling ? g_trace.prefill : g_trace.decode;
+}
+static inline bool trace_on() {
+    static const bool v = std::getenv("MOKSHA_TRACE") != nullptr;
     return v;
 }
 
@@ -163,7 +297,15 @@ void gemm_task(void* raw, u32 idx, u32) {
     const u32 r0 = idx * j->chunk;
     if (r0 >= j->rows) return;
     const u32 nr = std::min(j->chunk, j->rows - r0);
-    if (j->t == TensorType::Q4_K)
+    if (j->t == TensorType::PTQ1_0) {
+        const auto& kt = kern::table();
+        auto fn = kt.ptq1_gemm_tile4 ? kern::avx2::gemm_ptq1_0_avx512_t4
+                  : kt.ptq1_avx512 ? kern::avx2::gemm_ptq1_0_avx512
+                                   : kern::avx2::gemm_ptq1_0;
+        fn(j->w + static_cast<u64>(r0) * j->row_bytes, j->x,
+           j->y, nr, j->cols, j->nt, r0, j->rows);
+    }
+    else if (j->t == TensorType::Q4_K)
         kern::box::matmul_q4_K_batch_rows(j->w + static_cast<u64>(r0) * j->row_bytes, j->x, j->y,
                                           r0, nr, j->cols, j->nt, j->rows);
     else
@@ -471,6 +613,13 @@ bool Engine::load(const char* path, const EngineOpts& opts, char* err, u64 err_l
                     case TensorType::Q2_K: case TensorType::Q3_K: case TensorType::Q4_K:
                     case TensorType::Q5_K: case TensorType::Q6_K: case TensorType::IQ4_XS:
                         nt = std::min<u32>(logical, 32u);
+                        break;
+                    case TensorType::PTQ1_0:
+                        // PTQ1 GEMV is much slower single-threaded; on small
+                        // containers `logical/2` can incorrectly collapse a
+                        // 2-vCPU allocation to one worker. Use at least two,
+                        // but keep the SMT-aware default on larger hosts.
+                        nt = std::min<u32>(logical, std::max<u32>(2u, phys));
                         break;
                     default: break;
                 }
@@ -1559,6 +1708,23 @@ void Engine::gemv(TensorType t, const void* w, const f32* x, f32* y, u32 rows, u
     if (rows == 0 || cols == 0) return;
     const f64 _tg = prof_on() ? now_s() : 0.0;
     const u64 row_bytes = type_row_bytes(t, cols);
+    TraceStage* trace = trace_on() ? &trace_stage(prefilling_) : nullptr;
+    const f64 trace_t = trace ? now_s() : 0.0;
+    auto record_trace = [&]() {
+        if (!trace) return;
+        TraceMatmul& m = trace->matmul;
+        if (t == TensorType::PTQ1_0) {
+            m.ptq1_gemv_s += now_s() - trace_t;
+            ++m.ptq1_gemv_calls;
+            m.ptq1_gemv_bytes += static_cast<u64>(rows) * row_bytes;
+            m.ptq1_gemv_products += static_cast<u64>(rows) * cols;
+        } else {
+            m.other_gemv_s += now_s() - trace_t;
+            ++m.other_gemv_calls;
+            m.other_gemv_bytes += static_cast<u64>(rows) * row_bytes;
+            m.other_gemv_products += static_cast<u64>(rows) * cols;
+        }
+    };
     const u64 work = static_cast<u64>(rows) * cols;
     // Integer-dot path: quantize the activation ONCE here; every thread task
     // reuses it via gemv_q instead of re-quantizing the same vector.
@@ -1573,6 +1739,7 @@ void Engine::gemv(TensorType t, const void* w, const f32* x, f32* y, u32 rows, u
             kern::box::gemv_q(t, w, xq_.data(), xsums_.data(), y, rows, cols);
         else
             kern::matvec(t, w, x, y, rows, cols);
+        record_trace();
         if (prof_on()) g_prof.dec_gemv += now_s() - _tg;
         return;
     }
@@ -1590,11 +1757,17 @@ void Engine::gemv(TensorType t, const void* w, const f32* x, f32* y, u32 rows, u
     }
     // Scale fan-out with work as well as pool width so small dense GEMVs do
     // not pay for excessive task dispatch; retain shared activation quantization.
-    const u32 want = std::min<u32>(pool_.size() * 4,
+    // PTQ1 GEMV is a uniform streaming kernel: one contiguous row range per
+    // worker keeps each worker's activation/LUT data hot and avoids repeated
+    // short task hand-offs. Other quantized kernels retain extra chunks for
+    // balancing their uneven per-row decode cost.
+    const u32 max_tasks = t == TensorType::PTQ1_0 ? pool_.size() : pool_.size() * 4;
+    const u32 want = std::min<u32>(max_tasks,
                                    std::max<u32>(1, static_cast<u32>(work >> 15)));
     job.chunk = std::max<u32>(1, (rows + want - 1) / want);
     const u32 tasks = (rows + job.chunk - 1) / job.chunk;
     pool_.run(gemv_task, &job, tasks);
+    record_trace();
     if (prof_on()) g_prof.dec_gemv += now_s() - _tg;
 }
 
@@ -1667,14 +1840,49 @@ void Engine::gemm(TensorType t, const void* w, const f32* x, f32* y, u32 rows, u
                   u32 nt) {
     if (nt == 0 || rows == 0 || cols == 0) return;
     if (nt == 1) { gemv(t, w, x, y, rows, cols); return; }
-    if (t == TensorType::Q8_0 || t == TensorType::Q4_K) {
+    TraceStage* trace = trace_on() ? &trace_stage(prefilling_) : nullptr;
+    const f64 trace_t = trace ? now_s() : 0.0;
+    const u64 row_bytes_trace = type_row_bytes(t, cols);
+    auto record_gemm_trace = [&]() {
+        if (!trace) return;
+        TraceMatmul& m = trace->matmul;
+        if (t == TensorType::PTQ1_0) {
+            m.ptq1_gemm_s += now_s() - trace_t;
+            ++m.ptq1_gemm_calls;
+            m.ptq1_gemm_bytes += static_cast<u64>(rows) * row_bytes_trace;
+            m.ptq1_gemm_token_bytes += static_cast<u64>(rows) * row_bytes_trace * nt;
+            m.ptq1_gemm_products += static_cast<u64>(rows) * cols * nt;
+        } else {
+            m.other_gemm_s += now_s() - trace_t;
+            ++m.other_gemm_calls;
+            m.other_gemm_bytes += static_cast<u64>(rows) * row_bytes_trace;
+            m.other_gemm_products += static_cast<u64>(rows) * cols * nt;
+        }
+    };
+    if (t == TensorType::PTQ1_0 && !kern::table().avx2) {
+        for (u32 i = 0; i < nt; ++i)
+            gemv(t, w, x + static_cast<u64>(i) * cols,
+                 y + static_cast<u64>(i) * rows, rows, cols);
+        return;
+    }
+    if (t == TensorType::Q8_0 || t == TensorType::Q4_K || t == TensorType::PTQ1_0) {
         const u64 row_bytes = type_row_bytes(t, cols);
         const u64 work = static_cast<u64>(rows) * cols * nt;
         if (pool_.size() <= 1 || work < (1ull << 17)) {
-            if (t == TensorType::Q4_K)
+            if (t == TensorType::PTQ1_0) {
+                const auto& kt = kern::table();
+                if (kt.ptq1_gemm_tile4)
+                    kern::avx2::gemm_ptq1_0_avx512_t4(w, x, y, rows, cols, nt, 0, rows);
+                else if (kt.ptq1_avx512)
+                    kern::avx2::gemm_ptq1_0_avx512(w, x, y, rows, cols, nt, 0, rows);
+                else
+                    kern::avx2::gemm_ptq1_0(w, x, y, rows, cols, nt, 0, rows);
+            }
+            else if (t == TensorType::Q4_K)
                 kern::box::matmul_q4_K_batch(w, x, y, rows, cols, nt);
             else
                 kern::box::matmul_q8_0_batch(w, x, y, rows, cols, nt);
+            record_gemm_trace();
             return;
         }
         GemmJob job;
@@ -1690,6 +1898,7 @@ void Engine::gemm(TensorType t, const void* w, const f32* x, f32* y, u32 rows, u
         job.chunk = std::max<u32>(1, (rows + want - 1) / want);
         const u32 tasks = (rows + job.chunk - 1) / job.chunk;
         pool_.run(gemm_task, &job, tasks);
+        record_gemm_trace();
         return;
     }
     // Fallback: per-token.
@@ -1820,9 +2029,15 @@ bool Engine::moe(u32 layer, const f32* xin) {
     // Dense decoder (llama/mistral-style, or leading_dense MLA layers): one SwiGLU FFN, no routing.
     if (!cfg_.n_expert || L.has_dense_ffn) {
         const u32 ff = L.ffn_up.rows;
+        TraceLayer* trace = trace_on() && cfg_.is_qwen35 && layer < DeepTrace::kLayers
+                                ? &trace_stage(prefilling_).layer[layer]
+                                : nullptr;
+        if (trace) ++trace->ffn_calls;
+        f64 phase_t = trace ? now_s() : 0.0;
         gemv(L.ffn_up.t, L.ffn_up.p, xin, uu_, ff, cfg_.n_embd);
+        if (L.ffn_gate.p) gemv(L.ffn_gate.t, L.ffn_gate.p, xin, gu_, ff, cfg_.n_embd);
+        if (trace) { trace->ffn_gateup += now_s() - phase_t; phase_t = now_s(); }
         if (L.ffn_gate.p) {
-            gemv(L.ffn_gate.t, L.ffn_gate.p, xin, gu_, ff, cfg_.n_embd);
             kern::swiglu(act_, gu_, uu_, ff);
         } else {
             // nemotron_h: relu² activation (no gate)
@@ -1843,6 +2058,7 @@ bool Engine::moe(u32 layer, const f32* xin) {
         if (L.ffn_sub_norm)
             kern::rmsnorm(act_, act_, L.ffn_sub_norm, ff, cfg_.rms_eps);
         if (has_hadamard_) fwht_transform(act_, ff);  // folded ffn_down input
+        if (trace) { trace->ffn_act += now_s() - phase_t; phase_t = now_s(); }
         // ARD Track A (Phase 3, opt-in MOKSHA_ARD_SPARSE=1): ReLU² FFNs are ~89%
         // exact-zero at the down-input. Build the nonzero list once and run a
         // sparse down GEMV that skips ~89% of the weight blocks. Exact (zeros
@@ -1860,6 +2076,7 @@ bool Engine::moe(u32 layer, const f32* xin) {
         } else {
             gemv(L.ffn_down.t, L.ffn_down.p, act_, down_, cfg_.n_embd, ff);
         }
+        if (trace) trace->ffn_down += now_s() - phase_t;
         probe_dense_down(layer, pos_, L.ffn_down.t, L.ffn_down.p, act_, down_, cfg_.n_embd, ff);
         kern::vec_add(x_, down_, cfg_.n_embd);
         route_counts_[layer] = 0;
@@ -2309,6 +2526,9 @@ void Engine::qwen35_full_attn(u32 l, u32 kv_slot, u32 pos) {
     const u32 hd = cfg_.n_head_dim;
     const u32 nh = cfg_.n_head, nkv = cfg_.n_head_kv;
     const u32 qdim = nh * hd;
+    TraceLayer* trace = trace_on() && l < DeepTrace::kLayers ? &trace_stage(prefilling_).layer[l] : nullptr;
+    if (trace) ++trace->full_calls;
+    f64 phase_t = trace ? now_s() : 0.0;
     if (has_hadamard_) fwht_transform(xb_, cfg_.n_embd);
     // Fused Q+gate projection, interleaved per head: [q0|g0|q1|g1|...].
     gemv(L.wq.t, L.wq.p, xb_, qg_full_, 2u * qdim, cfg_.n_embd);
@@ -2318,6 +2538,7 @@ void Engine::qwen35_full_attn(u32 l, u32 kv_slot, u32 pos) {
         kern::vec_copy(dst, qh, hd);
         if (L.q_norm) kern::rmsnorm(dst, dst, L.q_norm, hd, cfg_.rms_eps);
     }
+    if (trace) { trace->full_qg += now_s() - phase_t; phase_t = now_s(); }
     gemv(L.wk.t, L.wk.p, xb_, k_, nkv * hd, cfg_.n_embd);
     if (L.k_norm) {
         for (u32 h = 0; h < nkv; ++h)
@@ -2325,10 +2546,13 @@ void Engine::qwen35_full_attn(u32 l, u32 kv_slot, u32 pos) {
                           hd, cfg_.rms_eps);
     }
     gemv(L.wv.t, L.wv.p, xb_, v_, nkv * hd, cfg_.n_embd);
+    if (trace) { trace->full_kv += now_s() - phase_t; phase_t = now_s(); }
     qwen35_rope_partial(q_, nh, hd, cfg_.n_rot, pos, cfg_.rope_theta);
     qwen35_rope_partial(k_, nkv, hd, cfg_.n_rot, pos, cfg_.rope_theta);
     kv_.store(kv_slot, pos, k_, v_);
+    if (trace) { trace->full_rope_store += now_s() - phase_t; phase_t = now_s(); }
     attention(kv_slot, pos, nullptr);
+    if (trace) { trace->full_attn += now_s() - phase_t; phase_t = now_s(); }
     // sigmoid gate, interleaved per head (gate follows each query head).
     for (u32 h = 0; h < nh; ++h) {
         const f32* g = qg_full_ + static_cast<u64>(h) * 2u * hd + hd;
@@ -2339,7 +2563,9 @@ void Engine::qwen35_full_attn(u32 l, u32 kv_slot, u32 pos) {
         const u32 qdim2 = nh * hd;
         fwht_transform(attn_, qdim2);  // folded attn_output input
     }
+    if (trace) { trace->full_gate += now_s() - phase_t; phase_t = now_s(); }
     gemv(L.wo.t, L.wo.p, attn_, proj_, cfg_.n_embd, qdim);
+    if (trace) trace->full_wo += now_s() - phase_t;
 }
 
 // Gated DeltaNet (linear attention) layer.
@@ -2351,16 +2577,37 @@ void Engine::qwen35_linear(u32 l) {
     const u32 key_dim = nk * hd;
     const u32 value_dim = cfg_.ssm_d_inner;
     const u32 conv_dim = 2u * key_dim + value_dim;
-    const u32 dconv = cfg_.ssm_d_conv;
-    const f32 eps = cfg_.rms_eps;
+    TraceLayer* trace = trace_on() && l < DeepTrace::kLayers ? &trace_stage(prefilling_).layer[l] : nullptr;
+    if (trace) ++trace->linear_calls;
+    f64 phase_t = trace ? now_s() : 0.0;
 
     // ssm_beta/ssm_alpha are plain F32 projections and are not folded, so they
     // read the primal residual before xb_ is rotated for the folded qkv/gate.
     gemv(L.ssm_beta.t, L.ssm_beta.p, xb_, ssm_beta_, nv, cfg_.n_embd);
     gemv(L.ssm_alpha.t, L.ssm_alpha.p, xb_, ssm_alpha_, nv, cfg_.n_embd);
+    if (trace) { trace->linear_aux += now_s() - phase_t; phase_t = now_s(); }
     if (has_hadamard_) fwht_transform(xb_, cfg_.n_embd);  // folded attn_qkv/gate input
     gemv(L.wqkv.t, L.wqkv.p, xb_, ssm_qkv_, conv_dim, cfg_.n_embd);      // raw qkv
     gemv(L.wqkv_gate.t, L.wqkv_gate.p, xb_, ssm_z_, value_dim, cfg_.n_embd);
+    if (trace) { trace->linear_proj += now_s() - phase_t; phase_t = now_s(); }
+    qwen35_linear_post(l);
+}
+
+// Continue a Qwen3.5 recurrent layer after beta/alpha/qkv/z projections are
+// ready in the engine scratch. Prefill batches those projections, then invokes
+// this stateful tail token-by-token in causal order.
+void Engine::qwen35_linear_post(u32 l) {
+    Layer& L = layers_[l];
+    const u32 hd = cfg_.ssm_d_state;
+    const u32 nk = cfg_.ssm_n_group;
+    const u32 nv = cfg_.ssm_dt_rank;
+    const u32 key_dim = nk * hd;
+    const u32 value_dim = cfg_.ssm_d_inner;
+    const u32 conv_dim = 2u * key_dim + value_dim;
+    const u32 dconv = cfg_.ssm_d_conv;
+    const f32 eps = cfg_.rms_eps;
+    TraceLayer* trace = trace_on() && l < DeepTrace::kLayers ? &trace_stage(prefilling_).layer[l] : nullptr;
+    f64 phase_t = trace ? now_s() : 0.0;
     for (u32 h = 0; h < nv; ++h) {
         const f32 b = ssm_beta_[h];
         ssm_beta_[h] = 1.0f / (1.0f + std::exp(-b));                      // sigmoid(beta)
@@ -2392,6 +2639,7 @@ void Engine::qwen35_linear(u32 l) {
         qwen35_l2norm(q + static_cast<u64>(h) * hd, hd, eps);
         qwen35_l2norm(k + static_cast<u64>(h) * hd, hd, eps);
     }
+    if (trace) { trace->linear_conv += now_s() - phase_t; phase_t = now_s(); }
 
     // Gated delta rule per v-head. State S is stored transposed: M[j*hd+i]=S[i][j].
     // V heads are tiled (v-head h uses k-head h % nk) to match the GGUF layout.
@@ -2415,6 +2663,7 @@ void Engine::qwen35_linear(u32 l) {
         for (u32 j = 0; j < hd; ++j)
             oh[j] = scale * kern::dot_f32(M + static_cast<u64>(j) * hd, qh, hd);
     }
+    if (trace) { trace->linear_state += now_s() - phase_t; phase_t = now_s(); }
 
     // Gated RMSNorm: normalize per v-head with ssm_norm, multiply by SiLU(z).
     for (u32 h = 0; h < nv; ++h) {
@@ -2427,6 +2676,7 @@ void Engine::qwen35_linear(u32 l) {
         fwht_transform(ssm_o_, value_dim);  // folded ssm_out input
     }
     gemv(L.ssm_out.t, L.ssm_out.p, ssm_o_, proj_, cfg_.n_embd, value_dim);
+    if (trace) trace->linear_out += now_s() - phase_t;
 }
 
 // prism.hadamard: blockwise normalized Walsh-Hadamard + explicit sign flips on
@@ -2485,27 +2735,42 @@ void Engine::fwht_inverse(f32* x, u32 n) {
 
 bool Engine::forward_qwen35(u32 token, u32 pos) {
     if (token >= cfg_.n_vocab || pos >= n_ctx_) return false;
+    const f64 embed_t = trace_on() ? now_s() : 0.0;
     const u8* row =
         static_cast<const u8*>(tok_embd_.p) + static_cast<u64>(token) * tok_embd_.row_bytes();
     kern::dequant_row(tok_embd_.t, row, x_, cfg_.n_embd);
     if (has_hadamard_) fwht_inverse(x_, cfg_.n_embd);  // tied embedding: restore primal basis
+    if (trace_on()) { trace_stage(prefilling_).embedding += now_s() - embed_t; ++trace_stage(prefilling_).embedded_tokens; }
 
     for (u32 l = 0; l < cfg_.n_layer; ++l) {
         Layer& L = layers_[l];
+        TraceLayer* trace = trace_on() && l < DeepTrace::kLayers ? &trace_stage(prefilling_).layer[l] : nullptr;
+        f64 phase_t = trace ? now_s() : 0.0;
         kern::rmsnorm(xb_, x_, L.attn_norm, cfg_.n_embd, cfg_.rms_eps);
+        if (trace) { trace->norm += now_s() - phase_t; phase_t = now_s(); }
         if (((l + 1) % cfg_.full_attn_interval) != 0)
             qwen35_linear(l);
         else
             qwen35_full_attn(l, l, pos);
+        if (trace) phase_t = now_s();
         kern::vec_add(x_, proj_, cfg_.n_embd);
+        if (trace) { trace->residual += now_s() - phase_t; phase_t = now_s(); }
         kern::rmsnorm(xb_, x_, L.ffn_norm, cfg_.n_embd, cfg_.rms_eps);
+        if (trace) { trace->norm += now_s() - phase_t; phase_t = now_s(); }
         if (has_hadamard_) fwht_transform(xb_, cfg_.n_embd);
+        if (trace) { trace->rotation += now_s() - phase_t; phase_t = now_s(); }
         if (!moe(l, xb_)) return false;   // dense SwiGLU FFN
     }
 
+    const f64 final_t = trace_on() ? now_s() : 0.0;
     kern::rmsnorm(xb_, x_, out_norm_, cfg_.n_embd, cfg_.rms_eps);
+    if (trace_on()) trace_stage(prefilling_).final_norm += now_s() - final_t;
     if (has_hadamard_ && out_tied_) fwht_transform(xb_, cfg_.n_embd);  // tied output head: rotate
-    if (want_logits_) gemv(out_w_.t, out_w_.p, xb_, logits_, cfg_.n_vocab, cfg_.n_embd);
+    if (want_logits_) {
+        const f64 head_t = trace_on() ? now_s() : 0.0;
+        gemv(out_w_.t, out_w_.p, xb_, logits_, cfg_.n_vocab, cfg_.n_embd);
+        if (trace_on()) { trace_stage(prefilling_).output_head += now_s() - head_t; ++trace_stage(prefilling_).output_calls; }
+    }
     ++stats_.tokens;
     ++pos_;
     return true;
@@ -2930,12 +3195,169 @@ void Engine::attention_batch(u32 kv_slot, u32 pos0, u32 nt, const f32* sinks) {
     pool_.run(attn_batch_task, &c, nt * nkv);
 }
 
+// Qwen3.5 has recurrent DeltaNet layers, so attention state must advance in
+// token order. Keep that stateful portion sequential per layer, but gather the
+// layer's residuals and run its large dense SwiGLU FFN as batched GEMMs. This
+// reuses each PTQ1 weight block across two prompt tokens and cuts prefill weight
+// traffic substantially without changing recurrent-state semantics.
+bool Engine::forward_qwen35_batch(const u32* ids, u32 nt, u32 pos0) {
+    if (cfg_.n_expert != 0 || nt == 0 || nt > prefill_batch_max_ ||
+        pos0 + nt > n_ctx_ || !bx_ || !bxb_ || !bgu_ || !buu_ || !bact_ || !bdown_ ||
+        cfg_.ssm_dt_rank > q_dim_ || cfg_.ssm_dt_rank > kv_dim_)
+        return false;
+    const f64 embed_t = trace_on() ? now_s() : 0.0;
+    for (u32 t = 0; t < nt; ++t) {
+        if (ids[t] >= cfg_.n_vocab) return false;
+        const u8* row = static_cast<const u8*>(tok_embd_.p) +
+                        static_cast<u64>(ids[t]) * tok_embd_.row_bytes();
+        f32* xt = bx_ + static_cast<u64>(t) * cfg_.n_embd;
+        kern::dequant_row(tok_embd_.t, row, xt, cfg_.n_embd);
+        if (has_hadamard_) fwht_inverse(xt, cfg_.n_embd);
+    }
+    if (trace_on()) {
+        trace_stage(prefilling_).embedding += now_s() - embed_t;
+        trace_stage(prefilling_).embedded_tokens += nt;
+    }
+
+    for (u32 l = 0; l < cfg_.n_layer; ++l) {
+        Layer& L = layers_[l];
+        TraceLayer* trace = trace_on() && l < DeepTrace::kLayers ? &trace_stage(prefilling_).layer[l] : nullptr;
+        if (trace) trace->ffn_calls += nt;
+        if (l + 1 < cfg_.n_layer) prefetch_layer(l + 1);
+        const bool recurrent = ((l + 1) % cfg_.full_attn_interval) != 0;
+        if (recurrent) {
+            // The recurrent tail is causal, but its input projections are not:
+            // batch both PTQ1 matrices across the prompt before advancing state.
+            if (trace) trace->linear_calls += nt;
+            f64 proj_t = 0.0;
+            for (u32 t = 0; t < nt; ++t) {
+                f32* xt = bx_ + static_cast<u64>(t) * cfg_.n_embd;
+                std::memcpy(x_, xt, static_cast<size_t>(cfg_.n_embd) * sizeof(f32));
+                f64 phase_t = trace ? now_s() : 0.0;
+                kern::rmsnorm(xb_, x_, L.attn_norm, cfg_.n_embd, cfg_.rms_eps);
+                if (trace) { trace->norm += now_s() - phase_t; phase_t = now_s(); }
+                gemv(L.ssm_beta.t, L.ssm_beta.p, xb_, ssm_beta_, cfg_.ssm_dt_rank, cfg_.n_embd);
+                gemv(L.ssm_alpha.t, L.ssm_alpha.p, xb_, ssm_alpha_, cfg_.ssm_dt_rank, cfg_.n_embd);
+                if (trace) trace->linear_aux += now_s() - phase_t;
+                std::memcpy(bq_ + static_cast<u64>(t) * q_dim_, ssm_beta_,
+                            static_cast<size_t>(cfg_.ssm_dt_rank) * sizeof(f32));
+                std::memcpy(bk_ + static_cast<u64>(t) * kv_dim_, ssm_alpha_,
+                            static_cast<size_t>(cfg_.ssm_dt_rank) * sizeof(f32));
+                const f64 rotation_t = trace ? now_s() : 0.0;
+                if (has_hadamard_) fwht_transform(xb_, cfg_.n_embd);
+                if (trace) trace->rotation += now_s() - rotation_t;
+                std::memcpy(bxb_ + static_cast<u64>(t) * cfg_.n_embd, xb_,
+                            static_cast<size_t>(cfg_.n_embd) * sizeof(f32));
+            }
+            const u32 conv_dim = 2u * cfg_.ssm_n_group * cfg_.ssm_d_state + cfg_.ssm_d_inner;
+            if (trace) proj_t = now_s();
+            gemm(L.wqkv.t, L.wqkv.p, bxb_, bgu_, conv_dim, cfg_.n_embd, nt);
+            gemm(L.wqkv_gate.t, L.wqkv_gate.p, bxb_, buu_, cfg_.ssm_d_inner,
+                 cfg_.n_embd, nt);
+            if (trace) trace->linear_proj += now_s() - proj_t;
+
+            for (u32 t = 0; t < nt; ++t) {
+                f32* xt = bx_ + static_cast<u64>(t) * cfg_.n_embd;
+                std::memcpy(x_, xt, static_cast<size_t>(cfg_.n_embd) * sizeof(f32));
+                std::memcpy(ssm_beta_, bq_ + static_cast<u64>(t) * q_dim_,
+                            static_cast<size_t>(cfg_.ssm_dt_rank) * sizeof(f32));
+                std::memcpy(ssm_alpha_, bk_ + static_cast<u64>(t) * kv_dim_,
+                            static_cast<size_t>(cfg_.ssm_dt_rank) * sizeof(f32));
+                std::memcpy(ssm_qkv_, bgu_ + static_cast<u64>(t) * conv_dim,
+                            static_cast<size_t>(conv_dim) * sizeof(f32));
+                std::memcpy(ssm_z_, buu_ + static_cast<u64>(t) * cfg_.ssm_d_inner,
+                            static_cast<size_t>(cfg_.ssm_d_inner) * sizeof(f32));
+                qwen35_linear_post(l);
+                const f64 residual_t = trace ? now_s() : 0.0;
+                kern::vec_add(x_, proj_, cfg_.n_embd);
+                if (trace) trace->residual += now_s() - residual_t;
+                std::memcpy(xt, x_, static_cast<size_t>(cfg_.n_embd) * sizeof(f32));
+                f32* ffn_in = bxb_ + static_cast<u64>(t) * cfg_.n_embd;
+                f64 phase_t = trace ? now_s() : 0.0;
+                kern::rmsnorm(ffn_in, x_, L.ffn_norm, cfg_.n_embd, cfg_.rms_eps);
+                if (trace) { trace->norm += now_s() - phase_t; phase_t = now_s(); }
+                if (has_hadamard_) fwht_transform(ffn_in, cfg_.n_embd);
+                if (trace) trace->rotation += now_s() - phase_t;
+            }
+        } else {
+            // Full-attention layers require K/V to be stored and consumed in
+            // sequence order; keep these few layers on the single-token path.
+            for (u32 t = 0; t < nt; ++t) {
+                f32* xt = bx_ + static_cast<u64>(t) * cfg_.n_embd;
+                std::memcpy(x_, xt, static_cast<size_t>(cfg_.n_embd) * sizeof(f32));
+                f64 phase_t = trace ? now_s() : 0.0;
+                kern::rmsnorm(xb_, x_, L.attn_norm, cfg_.n_embd, cfg_.rms_eps);
+                if (trace) { trace->norm += now_s() - phase_t; phase_t = now_s(); }
+                qwen35_full_attn(l, l, pos0 + t);
+                if (trace) phase_t = now_s();
+                kern::vec_add(x_, proj_, cfg_.n_embd);
+                if (trace) { trace->residual += now_s() - phase_t; phase_t = now_s(); }
+                std::memcpy(xt, x_, static_cast<size_t>(cfg_.n_embd) * sizeof(f32));
+                f32* ffn_in = bxb_ + static_cast<u64>(t) * cfg_.n_embd;
+                kern::rmsnorm(ffn_in, x_, L.ffn_norm, cfg_.n_embd, cfg_.rms_eps);
+                if (trace) { trace->norm += now_s() - phase_t; phase_t = now_s(); }
+                if (has_hadamard_) fwht_transform(ffn_in, cfg_.n_embd);
+                if (trace) trace->rotation += now_s() - phase_t;
+            }
+        }
+
+        const u32 ff = L.ffn_up.rows;
+        f64 ffn_t = trace ? now_s() : 0.0;
+        gemm(L.ffn_up.t, L.ffn_up.p, bxb_, buu_, ff, cfg_.n_embd, nt);
+        if (L.ffn_gate.p)
+            gemm(L.ffn_gate.t, L.ffn_gate.p, bxb_, bgu_, ff, cfg_.n_embd, nt);
+        if (trace) { trace->ffn_gateup += now_s() - ffn_t; ffn_t = now_s(); }
+        for (u32 t = 0; t < nt; ++t) {
+            f32* act = bact_ + static_cast<u64>(t) * ff;
+            f32* up = buu_ + static_cast<u64>(t) * ff;
+            if (L.ffn_gate.p) {
+                kern::swiglu(act, bgu_ + static_cast<u64>(t) * ff, up, ff);
+            } else {
+                for (u32 i = 0; i < ff; ++i) {
+                    const f32 v = up[i];
+                    act[i] = v > 0.0f ? v * v : 0.0f;
+                }
+            }
+            if (L.ffn_sub_norm) kern::rmsnorm(act, act, L.ffn_sub_norm, ff, cfg_.rms_eps);
+            if (has_hadamard_) fwht_transform(act, ff);
+        }
+        if (trace) { trace->ffn_act += now_s() - ffn_t; ffn_t = now_s(); }
+        gemm(L.ffn_down.t, L.ffn_down.p, bact_, bdown_, cfg_.n_embd, ff, nt);
+        if (trace) { trace->ffn_down += now_s() - ffn_t; ffn_t = now_s(); }
+        for (u32 t = 0; t < nt; ++t) {
+            f32* down = bdown_ + static_cast<u64>(t) * cfg_.n_embd;
+            f32* xt = bx_ + static_cast<u64>(t) * cfg_.n_embd;
+            probe_dense_down(l, pos0 + t, L.ffn_down.t, L.ffn_down.p,
+                             bact_ + static_cast<u64>(t) * ff, down, cfg_.n_embd, ff);
+            const f64 residual_t = trace ? now_s() : 0.0;
+            kern::vec_add(xt, down, cfg_.n_embd);
+            if (trace) trace->residual += now_s() - residual_t;
+        }
+    }
+
+    const u32 last = nt - 1;
+    std::memcpy(x_, bx_ + static_cast<u64>(last) * cfg_.n_embd,
+                static_cast<size_t>(cfg_.n_embd) * sizeof(f32));
+    const f64 final_t = trace_on() ? now_s() : 0.0;
+    kern::rmsnorm(xb_, x_, out_norm_, cfg_.n_embd, cfg_.rms_eps);
+    if (trace_on()) trace_stage(prefilling_).final_norm += now_s() - final_t;
+    if (has_hadamard_ && out_tied_) fwht_transform(xb_, cfg_.n_embd);
+    if (want_logits_) {
+        const f64 head_t = trace_on() ? now_s() : 0.0;
+        gemv(out_w_.t, out_w_.p, xb_, logits_, cfg_.n_vocab, cfg_.n_embd);
+        if (trace_on()) { trace_stage(prefilling_).output_head += now_s() - head_t; ++trace_stage(prefilling_).output_calls; }
+    }
+    stats_.tokens += nt;
+    pos_ += nt;
+    return true;
+}
+
 // Batched prefill for the standard dense decoder. Processes nt tokens together:
 // batched QKV/wo GEMM, per-token rope+store, batched attention, dense FFN.
 // Returns false for archs/layers without a batch path (caller falls back).
 bool Engine::forward_batch(const u32* ids, u32 nt, u32 pos0) {
-    if (cfg_.is_mla || cfg_.is_gemma4 || cfg_.is_qwen35 || cfg_.is_nemotron_h ||
-        cfg_.is_qwen4exp)
+    if (cfg_.is_qwen35) return forward_qwen35_batch(ids, nt, pos0);
+    if (cfg_.is_mla || cfg_.is_gemma4 || cfg_.is_nemotron_h || cfg_.is_qwen4exp)
         return false;  // no batch path yet
     if (nt == 0 || nt > prefill_batch_max_ || pos0 + nt > n_ctx_) return false;
     const u32 hd = cfg_.n_head_dim;
@@ -3120,7 +3542,9 @@ bool Engine::eval(u32 token, u32 pos) {
     const f64 t0 = now_s();
     decoding_ = true;
     const bool ok = forward(token, pos);
-    stats_.decode_s += now_s() - t0;
+    const f64 elapsed = now_s() - t0;
+    stats_.decode_s += elapsed;
+    if (trace_on()) trace_stage(false).wall_s += elapsed;
     return ok;
 }
 
@@ -3170,7 +3594,9 @@ bool Engine::prefill(const u32* ids, u32 n, char* err, u64 err_len) {
     // Settle the prompt's experts into the ring once (the "10 second" step):
     // decode then round-robins resident experts and only the cold tail hits disk.
     if (opts_.warm) warm_experts();
-    stats_.prefill_s += now_s() - t0;
+    const f64 elapsed = now_s() - t0;
+    stats_.prefill_s += elapsed;
+    if (trace_on()) trace_stage(true).wall_s += elapsed;
     telemetry().event("prefill", "tokens", static_cast<f64>(n));
     return true;
 }
