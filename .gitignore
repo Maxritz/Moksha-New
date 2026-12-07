@@ -43,3 +43,6 @@ compile_commands.json
 Thumbs.db
 test_loop
 test_evict
+
+# Python bytecode (tools/*.py import each other)
+__pycache__/
