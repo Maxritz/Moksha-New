@@ -2,6 +2,8 @@
 #ifndef MOKSHA_VM_ENGINE_H
 #define MOKSHA_VM_ENGINE_H
 
+#include <vector>
+
 #include "core/arena.h"
 #include "core/threadpool.h"
 #include "gguf/arch_registry.h"
@@ -278,6 +280,15 @@ class Engine {
     f32* uu_ = nullptr;
     f32* act_ = nullptr;
     f32* down_ = nullptr;
+    // Pre-quantized activation scratch for the integer-dot GEMV path: the
+    // activation is quantized ONCE per GEMV and every thread task reuses it
+    // (quantizing per task would repeat the same 16us scalar pass 64x).
+    std::vector<block_q8_0> xq_;
+    std::vector<i32> xsums_;
+    // Per-expert quantized inputs for the fused down-projection (each expert
+    // has its own activation): expert e lives at offset e * (cols/32).
+    std::vector<block_q8_0> xq2_;
+    std::vector<i32> xsums2_;
     // Fused-expert GEMV buffers (per-expert slices): all k routed experts run as
     // one parallel job so their page faults / cache misses overlap.
     f32* gu2_ = nullptr;    // [kMaxRoute * n_max_ff_]

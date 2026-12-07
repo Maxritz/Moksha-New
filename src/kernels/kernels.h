@@ -54,12 +54,36 @@ void gemv_nvfp4_sparse(const void* w, const f32* x, f32* y, u32 rows, u32 cols,
 void gemv_q1_0(const void* w, const f32* x, f32* y, u32 rows, u32 cols);
 }  // namespace avx2
 
-// zen3_box — the CPU "translation box": madd lowering for Q8_0/Q4_0 on AVX2
-// (no VNNI). Same signature as the avx2 kernels; dispatch prefers these.
+// zen3_box — the CPU "translation box": AVX2 integer-dot (vpmaddubsw /
+// vpmaddwd) lowerings for every K-quant + legacy Q4_1/Q5_0/Q5_1. Zen3 has no
+// AVX-VNNI (vpdpbusd), so the int8 dot is emulated with the AVX2 madd pair:
+// weights stay unsigned (nibbles / biased codes, max 63) so the pairwise sums
+// can never saturate int16, activations are quantized once to Q8_0, and the
+// zero-point correction is a single scalar FMA per sub-block. Same signature
+// as the avx2 kernels; dispatch prefers these where they exist.
 namespace box {
 void gemv_q8_0(const void* w, const f32* x, f32* y, u32 rows, u32 cols);
 void gemv_q4_0(const void* w, const f32* x, f32* y, u32 rows, u32 cols);
 void gemv_q4_K(const void* w, const f32* x, f32* y, u32 rows, u32 cols);
+void gemv_q4_1(const void* w, const f32* x, f32* y, u32 rows, u32 cols);
+void gemv_q5_0(const void* w, const f32* x, f32* y, u32 rows, u32 cols);
+void gemv_q5_1(const void* w, const f32* x, f32* y, u32 rows, u32 cols);
+void gemv_q5_K(const void* w, const f32* x, f32* y, u32 rows, u32 cols);
+void gemv_q6_K(const void* w, const f32* x, f32* y, u32 rows, u32 cols);
+void gemv_q2_K(const void* w, const f32* x, f32* y, u32 rows, u32 cols);
+void gemv_q3_K(const void* w, const f32* x, f32* y, u32 rows, u32 cols);
+
+// Pre-quantized integer GEMV: the caller quantizes the activation ONCE with
+// quantize_q8_0_sums() and every row-chunk (thread task) reuses it. This is
+// the decode path: without it each thread task re-quantizes the same vector
+// (64 tasks x 16us of scalar lrintf per GEMV on a 16-core Zen3).
+// xq holds cols/32 Q8_0 blocks, sums16 holds cols/16 int32 sub-block sums.
+// Returns false when the type has no integer lowering or cols is misaligned
+// (caller must fall back to matvec / scalar).
+bool supports_q(TensorType t);
+void quantize_q8_0_sums(const f32* x, block_q8_0* out, i32* sums16, u32 n);
+bool gemv_q(TensorType t, const void* w, const block_q8_0* xq, const i32* sums16,
+            f32* y, u32 rows, u32 cols);
 void matmul_q4_K_batch(const void* w, const f32* x, f32* y, u32 rows, u32 cols,
                        u32 n_tokens);
 void matmul_q4_K_batch_rows(const void* w, const f32* x, f32* y, u32 row0, u32 rown,

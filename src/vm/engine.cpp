@@ -121,6 +121,10 @@ struct GemvJob {
     u32 cols = 0;
     u32 chunk = 1;
     u64 row_bytes = 0;
+    // Pre-quantized activation (integer-dot path): set when the caller has
+    // already quantized x once, so tasks must not re-quantize it.
+    const block_q8_0* xq = nullptr;
+    const i32* xsums = nullptr;
 };
 
 void gemv_task(void* raw, u32 idx, u32) {
@@ -128,8 +132,12 @@ void gemv_task(void* raw, u32 idx, u32) {
     const u32 r0 = idx * j->chunk;
     if (r0 >= j->rows) return;
     const u32 nr = std::min(j->chunk, j->rows - r0);
-    kern::matvec(j->t, j->w + static_cast<u64>(r0) * j->row_bytes, j->x, j->y + r0, nr,
-                 j->cols);
+    const u8* wc = j->w + static_cast<u64>(r0) * j->row_bytes;
+    if (j->xq) {
+        kern::box::gemv_q(j->t, wc, j->xq, j->xsums, j->y + r0, nr, j->cols);
+        return;
+    }
+    kern::matvec(j->t, wc, j->x, j->y + r0, nr, j->cols);
 }
 
 // Parallel-for over nt tokens: spreads the per-token work (rope/norm/swiglu)
@@ -179,6 +187,8 @@ struct GateUpJob {
     u32 cols = 0;
     u32 chunk = 1;
     u64 rb = 0;
+    const block_q8_0* xq = nullptr;  // shared pre-quantized x (or nullptr)
+    const i32* xsums = nullptr;
 };
 
 void gate_up_task(void* raw, u32 idx, u32) {
@@ -187,6 +197,13 @@ void gate_up_task(void* raw, u32 idx, u32) {
     const u32 r0 = (idx / j->k) * j->chunk;
     if (r0 >= j->rows) return;
     const u32 nr = std::min(j->chunk, j->rows - r0);
+    if (j->xq) {
+        kern::box::gemv_q(j->tg, j->wg[e] + static_cast<u64>(r0) * j->rb, j->xq, j->xsums,
+                          j->gu[e] + r0, nr, j->cols);
+        kern::box::gemv_q(j->tu, j->wu[e] + static_cast<u64>(r0) * j->rb, j->xq, j->xsums,
+                          j->uu[e] + r0, nr, j->cols);
+        return;
+    }
     kern::matvec(j->tg, j->wg[e] + static_cast<u64>(r0) * j->rb, j->x, j->gu[e] + r0, nr, j->cols);
     kern::matvec(j->tu, j->wu[e] + static_cast<u64>(r0) * j->rb, j->x, j->uu[e] + r0, nr, j->cols);
 }
@@ -201,6 +218,9 @@ struct DownJob {
     u32 cols = 0;
     u32 chunk = 1;
     u64 rb = 0;
+    // Per-expert pre-quantized inputs (or nullptr): expert e at e * (cols/32).
+    const block_q8_0* xq2 = nullptr;
+    const i32* xsums2 = nullptr;
 };
 
 void down_task(void* raw, u32 idx, u32) {
@@ -209,6 +229,14 @@ void down_task(void* raw, u32 idx, u32) {
     const u32 r0 = (idx / j->k) * j->chunk;
     if (r0 >= j->rows) return;
     const u32 nr = std::min(j->chunk, j->rows - r0);
+    if (j->xq2) {
+        const u32 nb = j->cols / QK;
+        kern::box::gemv_q(j->td, j->wd[e] + static_cast<u64>(r0) * j->rb,
+                          j->xq2 + static_cast<u64>(e) * nb,
+                          j->xsums2 + static_cast<u64>(e) * (j->cols / 16),
+                          j->y[e] + r0, nr, j->cols);
+        return;
+    }
     kern::matvec(j->td, j->wd[e] + static_cast<u64>(r0) * j->rb, j->x[e], j->y[e] + r0, nr,
                  j->cols);
 }
@@ -1500,13 +1528,40 @@ void Engine::prefetch_layer(u32 l) {
 #endif
 }
 
+// True when the integer-dot path can serve this GEMV (quantize + gemv_q).
+// K-quants need super-block alignment; legacy Q4_0/Q4_1/Q5_0/Q5_1 need 32.
+bool qpath(TensorType t, u32 cols) {
+    if (!kern::box::supports_q(t) || cols % QK != 0) return false;
+    switch (t) {
+        case TensorType::Q4_K:
+        case TensorType::Q5_K:
+        case TensorType::Q6_K:
+        case TensorType::Q2_K:
+        case TensorType::Q3_K:
+            return cols % QK_K == 0;
+        default:
+            return true;
+    }
+}
+
 void Engine::gemv(TensorType t, const void* w, const f32* x, f32* y, u32 rows, u32 cols) {
     if (rows == 0 || cols == 0) return;
     const f64 _tg = prof_on() ? now_s() : 0.0;
     const u64 row_bytes = type_row_bytes(t, cols);
     const u64 work = static_cast<u64>(rows) * cols;
+    // Integer-dot path: quantize the activation ONCE here; every thread task
+    // reuses it via gemv_q instead of re-quantizing the same vector.
+    const bool use_q = qpath(t, cols);
+    if (use_q) {
+        xq_.resize(cols / QK);
+        xsums_.resize(cols / 16);
+        kern::box::quantize_q8_0_sums(x, xq_.data(), xsums_.data(), cols);
+    }
     if (pool_.size() <= 1 || work < 1ull << 17 || row_bytes == 0) {
-        kern::matvec(t, w, x, y, rows, cols);
+        if (use_q)
+            kern::box::gemv_q(t, w, xq_.data(), xsums_.data(), y, rows, cols);
+        else
+            kern::matvec(t, w, x, y, rows, cols);
         if (prof_on()) g_prof.dec_gemv += now_s() - _tg;
         return;
     }
@@ -1518,11 +1573,12 @@ void Engine::gemv(TensorType t, const void* w, const f32* x, f32* y, u32 rows, u
     job.rows = rows;
     job.cols = cols;
     job.row_bytes = row_bytes;
-    // Fan-out scales with work, not just pool width: a small dense GEMV
-    // (e.g. 1024x1024) fanned out to pool*4=64 tasks pays 64 mutex grabs +
-    // a notify_all/yield per GEMV, ~120 GEMVs/token -> the pool overhead
-    // dominates and small models regress past ~4 threads. Give each task a
-    // minimum slice of work so tiny GEMVs stay low-fan-out.
+    if (use_q) {
+        job.xq = xq_.data();
+        job.xsums = xsums_.data();
+    }
+    // Scale fan-out with work as well as pool width so small dense GEMVs do
+    // not pay for excessive task dispatch; retain shared activation quantization.
     const u32 want = std::min<u32>(pool_.size() * 4,
                                    std::max<u32>(1, static_cast<u32>(work >> 15)));
     job.chunk = std::max<u32>(1, (rows + want - 1) / want);
@@ -1572,10 +1628,22 @@ void Engine::gemv_gate_up(TensorType tg, TensorType tu, const u8* const* wg,
     const u64 rb = type_row_bytes(tg, cols);
     const u32 chunk = std::max<u32>(1, rows / (pool_.size() ? pool_.size() : 1));
     const u32 tasks = k * ((rows + chunk - 1) / chunk);
+    // Gate and up share the input: one quantize serves all k experts.
+    const bool use_q = qpath(tg, cols) && qpath(tu, cols);
+    if (use_q) {
+        xq_.resize(cols / QK);
+        xsums_.resize(cols / 16);
+        kern::box::quantize_q8_0_sums(x, xq_.data(), xsums_.data(), cols);
+    }
     if (pool_.size() <= 1 || static_cast<u64>(k) * rows * cols < (1ull << 17)) {
         for (u32 e = 0; e < k; ++e) {
-            kern::matvec(tg, wg[e], x, gu[e], rows, cols);
-            kern::matvec(tu, wu[e], x, uu[e], rows, cols);
+            if (use_q) {
+                kern::box::gemv_q(tg, wg[e], xq_.data(), xsums_.data(), gu[e], rows, cols);
+                kern::box::gemv_q(tu, wu[e], xq_.data(), xsums_.data(), uu[e], rows, cols);
+            } else {
+                kern::matvec(tg, wg[e], x, gu[e], rows, cols);
+                kern::matvec(tu, wu[e], x, uu[e], rows, cols);
+            }
         }
         return;
     }
@@ -1592,6 +1660,10 @@ void Engine::gemv_gate_up(TensorType tg, TensorType tu, const u8* const* wg,
     job.cols = cols;
     job.chunk = chunk;
     job.rb = rb;
+    if (use_q) {
+        job.xq = xq_.data();
+        job.xsums = xsums_.data();
+    }
     pool_.run(gate_up_task, &job, tasks);
 }
 
@@ -1601,8 +1673,25 @@ void Engine::gemv_down(TensorType td, const u8* const* wd, const f32* const* x, 
     const u64 rb = type_row_bytes(td, cols);
     const u32 chunk = std::max<u32>(1, rows / (pool_.size() ? pool_.size() : 1));
     const u32 tasks = k * ((rows + chunk - 1) / chunk);
+    // Each expert has its own activation: quantize each once (k quantizes, not
+    // one per thread task), then fan out over the row chunks.
+    const bool use_q = qpath(td, cols);
+    const u32 nb = cols / QK, ns = cols / 16;
+    if (use_q) {
+        xq2_.resize(static_cast<u64>(k) * nb);
+        xsums2_.resize(static_cast<u64>(k) * ns);
+        for (u32 e = 0; e < k; ++e)
+            kern::box::quantize_q8_0_sums(x[e], xq2_.data() + static_cast<u64>(e) * nb,
+                                          xsums2_.data() + static_cast<u64>(e) * ns, cols);
+    }
     if (pool_.size() <= 1 || static_cast<u64>(k) * rows * cols < (1ull << 17)) {
-        for (u32 e = 0; e < k; ++e) kern::matvec(td, wd[e], x[e], y[e], rows, cols);
+        for (u32 e = 0; e < k; ++e) {
+            if (use_q)
+                kern::box::gemv_q(td, wd[e], xq2_.data() + static_cast<u64>(e) * nb,
+                                  xsums2_.data() + static_cast<u64>(e) * ns, y[e], rows, cols);
+            else
+                kern::matvec(td, wd[e], x[e], y[e], rows, cols);
+        }
         return;
     }
     DownJob job;
@@ -1615,6 +1704,10 @@ void Engine::gemv_down(TensorType td, const u8* const* wd, const f32* const* x, 
     job.cols = cols;
     job.chunk = chunk;
     job.rb = rb;
+    if (use_q) {
+        job.xq2 = xq2_.data();
+        job.xsums2 = xsums2_.data();
+    }
     pool_.run(down_task, &job, tasks);
 }
 
