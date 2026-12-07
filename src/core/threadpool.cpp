@@ -28,6 +28,17 @@ struct TaskScope {
     ~TaskScope() { t_in_task = prev_; }
 };
 
+// A completion decrement that observes 0 means the count was under-run: a task
+// was accounted twice, or one generation's task was counted against the next.
+// The caller's wait can then never finish, so turn that into an immediate, loud
+// failure at the decrement instead of a hang that only a timeout reveals.
+[[noreturn]] inline void on_underflow(u32 id) {
+    std::fprintf(stderr, "[pool-underflow] thread=%u: remaining_ went below zero", id);
+    std::fputc(10, stderr);
+    std::fflush(stderr);
+    std::_Exit(4);
+}
+
 inline u32 gen_of(u64 state) { return static_cast<u32>(state >> 32); }
 inline u32 idx_of(u64 state) { return static_cast<u32>(state); }
 
@@ -141,9 +152,13 @@ void ThreadPool::loop(u32 id) {
                 fn(ctx, idx, id);
             }
             wstate_[id].store(0, std::memory_order_release);
-            if (remaining_.fetch_sub(1, std::memory_order_acq_rel) == 1) {
-                std::lock_guard<std::mutex> lk(m_);
-                done_cv_.notify_all();
+            {
+                const u32 prev = remaining_.fetch_sub(1, std::memory_order_acq_rel);
+                if (prev == 0) on_underflow(id);
+                if (prev == 1) {
+                    std::lock_guard<std::mutex> lk(m_);
+                    done_cv_.notify_all();
+                }
             }
         }
     }
@@ -183,7 +198,11 @@ void ThreadPool::run(TaskFn fn, void* ctx, u32 count) {
             if (idx >= count) break;
             if (!state_.compare_exchange_weak(c, c + 1, std::memory_order_relaxed)) continue;
             fn(ctx, idx, 0);
-            if (remaining_.fetch_sub(1, std::memory_order_acq_rel) == 1) break;
+            {
+                const u32 prev = remaining_.fetch_sub(1, std::memory_order_acq_rel);
+                if (prev == 0) on_underflow(0);
+                if (prev == 1) break;
+            }
         }
     }
 
