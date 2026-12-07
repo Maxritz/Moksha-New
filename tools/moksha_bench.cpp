@@ -51,6 +51,7 @@ int main(int argc, char** argv) {
     moksha::EvictPolicy evict = moksha::EvictPolicy::Lfu;
     bool kv_compressed = false;
     int ctx_tokens = 0;
+    int ctx = 0;   // fitted context override; 0 = fit from the model and RAM
     const char* dense_probe_path = nullptr;
     int dense_probe_every = 1;
 
@@ -74,6 +75,9 @@ int main(int argc, char** argv) {
             if (v) slots = std::atoi(v);
         } else if (std::strcmp(k, "--kvq4") == 0) {
             kv_compressed = true;
+        } else if (std::strcmp(k, "--ctx") == 0) {
+            const char* v = val();
+            if (v) ctx = std::atoi(v);
         } else if (std::strcmp(k, "--ctx-tokens") == 0) {
             const char* v = val();
             if (v) ctx_tokens = std::atoi(v);
@@ -136,6 +140,7 @@ int main(int argc, char** argv) {
     o.loop_begin = static_cast<u32>(loop_begin > 0 ? loop_begin : 0);
     o.loop_end = static_cast<u32>(loop_end > 0 ? loop_end : 0);
     o.kv_compressed = kv_compressed;
+    o.n_ctx = static_cast<moksha::u32>(ctx > 0 ? ctx : 0);
     o.dense_probe_path = dense_probe_path;
     o.dense_probe_every = static_cast<u32>(dense_probe_every > 0 ? dense_probe_every : 1);
 
@@ -209,8 +214,8 @@ int main(int argc, char** argv) {
                 (unsigned long long)st.hits.load(), (unsigned long long)st.misses.load(),
                 (unsigned long long)st.evictions.load(),
                 (unsigned long long)st.protected_evictions.load());
-    std::printf("geometry   loops %u (span %u..%u) | kv slots %u\n", e.loops(), e.loop_begin(),
-                e.loop_end(), e.kv_slots());
+    std::printf("geometry   loops %u (span %u..%u) | kv slots %u | ctx %u\n",
+                e.loops(), e.loop_begin(), e.loop_end(), e.kv_slots(), e.n_ctx());
     const moksha::EngineStats& es = e.stats();
     const double reuse = es.reuse_slots ? 100.0 * static_cast<double>(es.reuse_hits) /
                                               static_cast<double>(es.reuse_slots)

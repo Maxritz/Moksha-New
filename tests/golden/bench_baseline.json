@@ -172,14 +172,36 @@
         "4"
       ],
       "env": "MOKSHA_BENCH_GIGABATEM_7B",
-      "prefill_tok_s": 10.6,
-      "decode_tok_s": 4.81,
+      "prefill_tok_s": 11.21,
+      "decode_tok_s": 4.61,
       "arena_mb": 1043.8,
       "kv_mb": 512.0,
       "fp": "703ad002250a4457",
       "recorded_with": "./build-cmake/moksha_bench.exe",
-      "peak_rss_mb": 8242.4,
+      "peak_rss_mb": 8242.3,
       "rss_mb": 8242.3
+    },
+    {
+      "name": "gigabatem-7b-q8_0-ctx8k",
+      "model": "H:\\OLLAMA-Models\\GGUF\\GIGABATEMAN-7B.Q8_0.gguf",
+      "args": [
+        "--threads",
+        "16",
+        "--steps",
+        "4",
+        "--ctx",
+        "8192"
+      ],
+      "env": "MOKSHA_BENCH_GIGABATEM_7B",
+      "recorded_with": "./build-cmake/moksha_bench.exe",
+      "same_fp_as": "gigabatem-7b-q8_0",
+      "prefill_tok_s": 11.05,
+      "decode_tok_s": 4.64,
+      "arena_mb": 2069.1,
+      "kv_mb": 1024.0,
+      "rss_mb": 9266.6,
+      "peak_rss_mb": 9266.6,
+      "fp": "703ad002250a4457"
     },
     {
       "name": "kquant-q4_k_m",
@@ -214,13 +236,13 @@
         "32"
       ],
       "env": "MOKSHA_BENCH_GIGABATEM_7B",
-      "prefill_tok_s": 11.42,
-      "decode_tok_s": 4.78,
+      "prefill_tok_s": 11.14,
+      "decode_tok_s": 4.67,
       "arena_mb": 1043.8,
       "kv_mb": 512.0,
       "fp": "703ad002250a4457",
       "recorded_with": "./build-cmake/moksha_bench.exe",
-      "peak_rss_mb": 8242.4,
+      "peak_rss_mb": 8242.3,
       "same_fp_as": "gigabatem-7b-q8_0",
       "rss_mb": 8242.3
     },
