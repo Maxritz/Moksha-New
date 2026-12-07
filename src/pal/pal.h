@@ -45,6 +45,14 @@ u64 mem_available_bytes();
 // arena's self-accounting: it includes mapped model pages that were actually
 // touched, KV growth and allocator overhead -- i.e. what the RAM budget the
 // whole design depends on actually has to hold.
+// Current resident set of the process, in bytes. Read at the end of a run this
+// is the footprint the process is actually still holding, as opposed to the
+// high-water mark: a paged store returns pages, and only this number shows it.
+u64 rss_bytes();
+
+// Peak (high-water mark) resident set, in bytes: everything the run ever had
+// resident at once. Identical for resident and paged runs when every page is
+// touched, which is why rss_bytes() exists alongside it.
 u64 peak_rss_bytes();
 
 // CPU ----------------------------------------------------------------------

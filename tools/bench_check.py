@@ -11,6 +11,7 @@ Four independent gates per entry:
   fp          exact match                  correctness (a kernel change moves it)
   arena/kv    within --mem-tol             allocation sizing
   tok/s       not slower than (1 - tol)x    throughput
+  rss_mb      within --rss-tol             end-of-run resident set (paging)
   peak RSS    <= rss_budget_mb             the RAM claim itself, not drift
 
 The first three compare a run against the *recorded baseline*, so they can only
@@ -186,6 +187,10 @@ def main():
         # Worst case over reps. Not part of the determinism check below: a
         # high-water mark can legitimately move by a page between reps.
         rss_peak = max(round(float(r.get("peak_rss_mb", 0.0)), 1) for r in reps)
+        # End-of-run resident set. Peak RSS is identical for resident and paged
+        # runs of a dense model because every page is touched at least once, so
+        # this is the only number in which a paged store's savings can appear.
+        rss_end = max(round(float(r.get("rss_mb", 0.0)), 1) for r in reps)
 
         tol_decode = e.get("decode_tol", defaults["decode_tol"])
         tol_prefill = e.get("prefill_tol", defaults["prefill_tol"])
@@ -200,6 +205,7 @@ def main():
             e["decode_tok_s"] = round(decode, 2)
             e["arena_mb"] = round(max(arenas), 1)
             e["kv_mb"] = round(max(kvs), 1)
+            e["rss_mb"] = rss_end
             e["peak_rss_mb"] = rss_peak
             e["fp"] = sorted(f for f in fps if f)[0] if any(fps) else None
             e["recorded_with"] = args.bench
@@ -292,6 +298,7 @@ def main():
         gate("fp", next(iter(fps)), e.get("fp"), 0.0, exact=True)
         gate_mem("arena_mb", max(arenas), e.get("arena_mb"), tol_mem)
         gate_mem("kv_mb", max(kvs), e.get("kv_mb"), tol_mem)
+        gate_ceiling("rss_mb", rss_end, e.get("rss_mb"), tol_rss)
         gate_ceiling("peak_rss_mb", rss_peak, e.get("peak_rss_mb"), tol_rss)
         gate_budget(budget, rss_peak)
         gate("decode", decode, e.get("decode_tok_s"), tol_decode)

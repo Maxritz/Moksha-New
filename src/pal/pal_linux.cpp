@@ -141,22 +141,28 @@ u64 mem_available_bytes() {
     return kb * 1024ull;
 }
 
-u64 peak_rss_bytes() {
-    // VmHWM is the kernel's high-water mark for the resident set, so reading it
-    // once at the end reports the peak of the whole run.
+namespace {
+// One "Key: <n> kB" line from /proc/self/status, in bytes; 0 if absent.
+u64 proc_status_bytes(const char* key) {
     FILE* f = ::fopen("/proc/self/status", "r");
     if (!f) return 0;
+    const size_t klen = ::strlen(key);
     char line[256];
     u64 kb = 0;
     while (::fgets(line, sizeof(line), f)) {
-        if (::strncmp(line, "VmHWM:", 6) == 0) {
-            ::sscanf(line + 6, "%llu", reinterpret_cast<unsigned long long*>(&kb));
+        if (::strncmp(line, key, klen) == 0) {
+            ::sscanf(line + klen, "%llu", reinterpret_cast<unsigned long long*>(&kb));
             break;
         }
     }
     ::fclose(f);
     return kb * 1024ull;
 }
+}  // namespace
+
+// VmRSS is what is resident right now, VmHWM the high-water mark.
+u64 rss_bytes() { return proc_status_bytes("VmRSS:"); }
+u64 peak_rss_bytes() { return proc_status_bytes("VmHWM:"); }
 
 void cpu_relax() {
 #if defined(__x86_64__) || defined(__i386__)

@@ -153,13 +153,25 @@ u64 mem_total_bytes() {
     return static_cast<u64>(ms.ullTotalPhys);
 }
 
+namespace {
+bool process_memory(PROCESS_MEMORY_COUNTERS& pmc) {
+    pmc = {};
+    return GetProcessMemoryInfo(GetCurrentProcess(), &pmc, sizeof(pmc)) != 0;
+}
+}  // namespace
+
+// Working set, not private bytes: mapped model pages that are still resident
+// count either way, which is the point -- they are RAM whether or not the arena
+// allocated them. WorkingSetSize is what is held now, PeakWorkingSetSize the
+// high-water mark.
+u64 rss_bytes() {
+    PROCESS_MEMORY_COUNTERS pmc;
+    return process_memory(pmc) ? static_cast<u64>(pmc.WorkingSetSize) : 0;
+}
+
 u64 peak_rss_bytes() {
-    PROCESS_MEMORY_COUNTERS pmc = {};
-    if (!GetProcessMemoryInfo(GetCurrentProcess(), &pmc, sizeof(pmc))) return 0;
-    // Working set, not private bytes: mapped read-only model pages count, which
-    // is the point -- they are resident RAM whether or not the arena allocated
-    // them.
-    return static_cast<u64>(pmc.PeakWorkingSetSize);
+    PROCESS_MEMORY_COUNTERS pmc;
+    return process_memory(pmc) ? static_cast<u64>(pmc.PeakWorkingSetSize) : 0;
 }
 
 u64 mem_available_bytes() {

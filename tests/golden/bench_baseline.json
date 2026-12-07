@@ -24,7 +24,8 @@
       "kv_mb": 128.0,
       "fp": "68b12a3db3a9e2a7",
       "recorded_with": "./build-cmake/moksha_bench.exe",
-      "peak_rss_mb": 1548.9
+      "peak_rss_mb": 1548.9,
+      "rss_mb": 1548.9
     },
     {
       "name": "llama32-1b-q4_0",
@@ -42,7 +43,8 @@
       "kv_mb": 128.0,
       "fp": "7b501ed8053cf326",
       "recorded_with": "./build-cmake/moksha_bench.exe",
-      "peak_rss_mb": 959.9
+      "peak_rss_mb": 959.9,
+      "rss_mb": 959.9
     },
     {
       "name": "llama32-1b-q4_0-t1",
@@ -61,7 +63,8 @@
       "kv_mb": 128.0,
       "peak_rss_mb": 958.3,
       "fp": "7b501ed8053cf326",
-      "recorded_with": "./build-cmake/moksha_bench.exe"
+      "recorded_with": "./build-cmake/moksha_bench.exe",
+      "rss_mb": 958.3
     },
     {
       "name": "llama32-1b-q4_0-t4",
@@ -80,7 +83,8 @@
       "kv_mb": 128.0,
       "peak_rss_mb": 959.0,
       "fp": "7b501ed8053cf326",
-      "recorded_with": "./build-cmake/moksha_bench.exe"
+      "recorded_with": "./build-cmake/moksha_bench.exe",
+      "rss_mb": 959.0
     },
     {
       "name": "llama32-1b-q4_1",
@@ -98,7 +102,8 @@
       "kv_mb": 128.0,
       "fp": "bb81f1e4800332ca",
       "recorded_with": "./build-cmake/moksha_bench.exe",
-      "peak_rss_mb": 1033.5
+      "peak_rss_mb": 1033.5,
+      "rss_mb": 1033.5
     },
     {
       "name": "llama32-1b-q5_0",
@@ -116,7 +121,8 @@
       "kv_mb": 128.0,
       "fp": "bb5f90a854ce23fe",
       "recorded_with": "./build-cmake/moksha_bench.exe",
-      "peak_rss_mb": 1107.4
+      "peak_rss_mb": 1107.4,
+      "rss_mb": 1107.1
     },
     {
       "name": "llama32-1b-q5_1",
@@ -134,7 +140,8 @@
       "kv_mb": 128.0,
       "fp": "affbb90777118b64",
       "recorded_with": "./build-cmake/moksha_bench.exe",
-      "peak_rss_mb": 1180.8
+      "peak_rss_mb": 1180.8,
+      "rss_mb": 1180.8
     },
     {
       "name": "minicpm5-1b-q8_0",
@@ -152,7 +159,8 @@
       "kv_mb": 96.0,
       "fp": "ac5b1547d15df2af",
       "recorded_with": "./build-cmake/moksha_bench.exe",
-      "peak_rss_mb": 1107.5
+      "peak_rss_mb": 1107.5,
+      "rss_mb": 1107.5
     },
     {
       "name": "gigabatem-7b-q8_0",
@@ -170,7 +178,8 @@
       "kv_mb": 512.0,
       "fp": "703ad002250a4457",
       "recorded_with": "./build-cmake/moksha_bench.exe",
-      "peak_rss_mb": 8242.4
+      "peak_rss_mb": 8242.4,
+      "rss_mb": 8242.3
     },
     {
       "name": "kquant-q4_k_m",
@@ -188,7 +197,8 @@
       "kv_mb": 112.0,
       "fp": "da4ac52a11587f35",
       "recorded_with": "./build-cmake/moksha_bench.exe",
-      "peak_rss_mb": 1189.8
+      "peak_rss_mb": 1189.8,
+      "rss_mb": 1189.8
     },
     {
       "name": "gigabatem-7b-q8_0-paged",
@@ -211,7 +221,8 @@
       "fp": "703ad002250a4457",
       "recorded_with": "./build-cmake/moksha_bench.exe",
       "peak_rss_mb": 8242.4,
-      "same_fp_as": "gigabatem-7b-q8_0"
+      "same_fp_as": "gigabatem-7b-q8_0",
+      "rss_mb": 8242.3
     },
     {
       "name": "tiny-moe-q8_0",
@@ -230,7 +241,8 @@
       "fp": "060059810248d0e0",
       "recorded_with": "./build-cmake/moksha_bench.exe",
       "decode_tol": 0.3,
-      "peak_rss_mb": 297.3
+      "peak_rss_mb": 297.3,
+      "rss_mb": 297.2
     },
     {
       "name": "tiny-moe-q8_0-paged",
@@ -254,7 +266,8 @@
       "recorded_with": "./build-cmake/moksha_bench.exe",
       "decode_tol": 0.3,
       "peak_rss_mb": 298.1,
-      "same_fp_as": "tiny-moe-q8_0"
+      "same_fp_as": "tiny-moe-q8_0",
+      "rss_mb": 298.0
     },
     {
       "name": "tiny-moe-q8_0-t1",
@@ -273,7 +286,8 @@
       "kv_mb": 72.0,
       "peak_rss_mb": 296.2,
       "fp": "060059810248d0e0",
-      "recorded_with": "./build-cmake/moksha_bench.exe"
+      "recorded_with": "./build-cmake/moksha_bench.exe",
+      "rss_mb": 296.2
     },
     {
       "name": "tiny-moe-q8_0-paged-s8",
@@ -296,7 +310,8 @@
       "kv_mb": 72.0,
       "peak_rss_mb": 221.6,
       "fp": "060059810248d0e0",
-      "recorded_with": "./build-cmake/moksha_bench.exe"
+      "recorded_with": "./build-cmake/moksha_bench.exe",
+      "rss_mb": 221.5
     },
     {
       "name": "tinyllama-moe-q2_k",
@@ -314,7 +329,8 @@
       "kv_mb": 44.0,
       "fp": "4550db0b12a064b0",
       "recorded_with": "./build-cmake/moksha_bench.exe",
-      "peak_rss_mb": 1253.2
+      "peak_rss_mb": 1253.2,
+      "rss_mb": 1253.3
     }
   ]
 }
