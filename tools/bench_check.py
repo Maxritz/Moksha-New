@@ -203,6 +203,7 @@ def main():
         # Absolute ceiling: per-entry override, else the file-level claim, else
         # none (an entry for a bigger machine can set its own or opt out).
         budget = e.get("rss_budget_mb", doc.get("rss_budget_mb"))
+        budget_waived = "rss_budget_mb" in e and e["rss_budget_mb"] is None
 
         if args.update:
             e["prefill_tok_s"] = round(prefill, 2)
@@ -216,12 +217,27 @@ def main():
             e["fp"] = sorted(f for f in fps if f)[0] if any(fps) else None
             e["recorded_with"] = args.bench
             det_ok = len(fps) == 1 and len(arenas) == 1 and len(kvs) == 1
-            if not det_ok:
-                # Never bake a nondeterministic reading into the baseline.
+            over = budget is not None and rss_peak > budget
+            wants_paging = e.get("expect_paging", "paged" in name)
+            no_page = wants_paging and loads <= 0
+            if over:
+                over_budget.append(name)
+            # Never bake a reading into the baseline that the gate would reject
+            # on the next run: that is how a claim gets quietly redefined.
+            if not det_ok or over or no_page:
                 failures += 1
+            if not det_ok:
+                status = "FAIL (nondeterministic across reps)"
+            elif over:
+                status = (f"FAIL (over RAM budget {budget:.0f} MiB "
+                          f"by {rss_peak - budget:.0f})")
+            elif no_page:
+                status = "FAIL (claims paged, store loaded nothing)"
+            else:
+                status = "updated"
             print(f"{name:28} {'record':9} {'':>10} "
                   f"{prefill:10.2f} {'':>8}  "
-                  f"{'updated' if det_ok else 'FAIL (nondeterministic across reps)'} "
+                  f"{status} "
                   f"(fp {e.get('fp')}, arena {e.get('arena_mb')}, kv {e.get('kv_mb')}, "
                   f"rss {e.get('peak_rss_mb')})")
             continue
@@ -265,13 +281,13 @@ def main():
             if not ok:
                 failures += 1
 
-        def gate_budget(limit, actual):
+        def gate_budget(limit, actual, waived=False):
             """Upper bound from the declared RAM claim, independent of baseline.
             Negative delta = spare headroom, positive = past the budget."""
             nonlocal failures
             if limit is None:
-                print(f"{name:28} {'budget':9} {'(none)':>10} {'':>10} {'':>8}  "
-                      f"ok (no budget declared)")
+                why = "waived for this entry" if waived else "no budget declared"
+                print(f"{name:28} {'budget':9} {'(none)':>10} {'':>10} {'':>8}  ok ({why})")
                 return
             if not actual:
                 print(f"{name:28} {'budget':9} {limit:10.1f} {'(unmeasured)':>10} {'':>8}  "
@@ -325,7 +341,7 @@ def main():
         gate_mem("kv_mb", max(kvs), e.get("kv_mb"), tol_mem)
         gate_ceiling("rss_mb", rss_end, e.get("rss_mb"), tol_rss)
         gate_ceiling("peak_rss_mb", rss_peak, e.get("peak_rss_mb"), tol_rss)
-        gate_budget(budget, rss_peak)
+        gate_budget(budget, rss_peak, budget_waived)
         gate_paging(e.get("expect_paging", "paged" in name), loads, evictions)
         gate("decode", decode, e.get("decode_tok_s"), tol_decode)
         gate("prefill", prefill, e.get("prefill_tok_s"), tol_prefill)
@@ -375,7 +391,8 @@ def main():
 
     if args.update:
         if failures:
-            print(f"baseline NOT written: {failures} entries were nondeterministic or unreadable")
+            print(f"baseline NOT written: {failures} entries were nondeterministic, "
+                  f"over the RAM budget, or not doing what their name claims")
             return 1
         # Entries are updated in place, so keep the full list: writing the
         # --only subset back would silently drop every other entry.
