@@ -45,6 +45,35 @@ static inline bool prof_on() {
     return v;
 }
 
+// ARD Phase 1 (MOKSHA_ARD=1): exact-zero density of the dense FFN down-input
+// (`act_`). This is Gate A1 (useful zero density) measured BEFORE any selective
+// execution — the spec's Gate 3 requires physical omission, and row-major W_down
+// still streams every block, so this only tells us whether the opportunity
+// exists at all (it can only pay on the compute-bound small model).
+struct ArdProf {
+    u64 down_elems = 0, down_zeros = 0;
+    u64 gate_elems = 0, gate_zeros = 0;
+    u64 ffn_calls = 0;
+    ~ArdProf() {
+        if (std::getenv("MOKSHA_ARD"))
+            std::fprintf(stderr,
+                         "ARD ffn_calls=%llu down zeros=%llu/%llu (%.2f%%) | "
+                         "gate zeros=%llu/%llu (%.2f%%)\n",
+                         static_cast<unsigned long long>(ffn_calls),
+                         static_cast<unsigned long long>(down_zeros),
+                         static_cast<unsigned long long>(down_elems),
+                         down_elems ? 100.0 * down_zeros / down_elems : 0.0,
+                         static_cast<unsigned long long>(gate_zeros),
+                         static_cast<unsigned long long>(gate_elems),
+                         gate_elems ? 100.0 * gate_zeros / gate_elems : 0.0);
+    }
+};
+static ArdProf g_ard;
+static inline bool ard_on() {
+    static const bool v = std::getenv("MOKSHA_ARD") != nullptr;
+    return v;
+}
+
 // Minimal reader for the Kraken expert-popularity sidecar
 // (`<model>.krakenexperts.json`): per layer, the experts in descending mass.
 static void parse_sidecar(const char* path, u32 n_layer, u32 n_hot, u32* out) {
@@ -442,6 +471,13 @@ bool Engine::load(const char* path, const EngineOpts& opts, char* err, u64 err_l
             }
         }
     }
+    // Small dense models are pool-overhead-bound, not compute/bandwidth-bound:
+    // every token fires ~n_layer*5 small GEMVs, and each pool_.run() pays a
+    // notify_all (wakes all workers) + yield. Measured Qwen3.5-0.8B (n_embd
+    // 1024): decode 4t 25.7 / 8t 24.1 / 16t 22.4, prefill 4t 31.4 / 16t 26.6.
+    // Past ~8 threads the per-GEMV wakeup cost dominates the tiny GEMVs, so cap
+    // the pool for small dense models regardless of the requested --threads.
+    if (dense && cfg_.n_embd <= 1024u) nt = std::min<u32>(nt, 8u);
     pool_.init(nt);
     // Build the kernel table (topology probe, ISA dispatch) now rather than on
     // the first matvec, so the decode path performs no one-time allocation.
@@ -718,6 +754,8 @@ bool Engine::load(const char* path, const EngineOpts& opts, char* err, u64 err_l
     gu_ = arena_.alloc_array<f32>(n_max_ff_);
     uu_ = arena_.alloc_array<f32>(n_max_ff_);
     act_ = arena_.alloc_array<f32>(n_max_ff_);
+    nz_idx_ = arena_.alloc_array<u32>(n_max_ff_);  // ARD Track A sparse down-input
+    nz_val_ = arena_.alloc_array<f32>(n_max_ff_);
     if (!dense) {
         gu2_ = arena_.alloc_array<f32>(static_cast<u64>(kMaxRoute) * n_max_ff_);
         uu2_ = arena_.alloc_array<f32>(static_cast<u64>(kMaxRoute) * n_max_ff_);
@@ -1539,7 +1577,10 @@ void Engine::gemv(TensorType t, const void* w, const f32* x, f32* y, u32 rows, u
         job.xq = xq_.data();
         job.xsums = xsums_.data();
     }
-    const u32 want = pool_.size() * 4;
+    // Scale fan-out with work as well as pool width so small dense GEMVs do
+    // not pay for excessive task dispatch; retain shared activation quantization.
+    const u32 want = std::min<u32>(pool_.size() * 4,
+                                   std::max<u32>(1, static_cast<u32>(work >> 15)));
     job.chunk = std::max<u32>(1, (rows + want - 1) / want);
     const u32 tasks = (rows + job.chunk - 1) / job.chunk;
     pool_.run(gemv_task, &job, tasks);
@@ -1711,10 +1752,38 @@ bool Engine::moe(u32 layer, const f32* xin) {
             // nemotron_h: relu² activation (no gate)
             for (u32 i = 0; i < ff; ++i) { const f32 v = uu_[i]; act_[i] = v > 0.0f ? v * v : 0.0f; }
         }
+        // ARD Phase 1 (Gate A1): exact-zero density of the down-input, measured
+        // fused with activation production (no separate scan in the hot path
+        // unless MOKSHA_ARD is set).
+        if (ard_on()) {
+            ++g_ard.ffn_calls;
+            g_ard.down_elems += ff;
+            for (u32 i = 0; i < ff; ++i) if (act_[i] == 0.0f) ++g_ard.down_zeros;
+            if (L.ffn_gate.p) {
+                g_ard.gate_elems += ff;
+                for (u32 i = 0; i < ff; ++i) if (gu_[i] == 0.0f) ++g_ard.gate_zeros;
+            }
+        }
         if (L.ffn_sub_norm)
             kern::rmsnorm(act_, act_, L.ffn_sub_norm, ff, cfg_.rms_eps);
         if (has_hadamard_) fwht_transform(act_, ff);  // folded ffn_down input
-        gemv(L.ffn_down.t, L.ffn_down.p, act_, down_, cfg_.n_embd, ff);
+        // ARD Track A (Phase 3, opt-in MOKSHA_ARD_SPARSE=1): ReLU² FFNs are ~89%
+        // exact-zero at the down-input. Build the nonzero list once and run a
+        // sparse down GEMV that skips ~89% of the weight blocks. Exact (zeros
+        // contribute exactly 0), so greedy parity is preserved. Only for NVFP4
+        // down weights (the sparse kernel's type); other types fall through.
+        static const bool ard_sparse = [] { const char* e = std::getenv("MOKSHA_ARD_SPARSE"); return e && *e; }();
+        if (ard_sparse && !L.ffn_gate.p && L.ffn_down.t == TensorType::NVFP4 && !has_hadamard_) {
+            u32 nnz = 0;
+            for (u32 i = 0; i < ff; ++i) {
+                const f32 v = act_[i];
+                if (v != 0.0f) { nz_idx_[nnz] = i; nz_val_[nnz] = v; ++nnz; }
+            }
+            kern::avx2::gemv_nvfp4_sparse(L.ffn_down.p, act_, down_, cfg_.n_embd, ff,
+                                          nz_idx_, nz_val_, nnz);
+        } else {
+            gemv(L.ffn_down.t, L.ffn_down.p, act_, down_, cfg_.n_embd, ff);
+        }
         kern::vec_add(x_, down_, cfg_.n_embd);
         route_counts_[layer] = 0;
         return true;

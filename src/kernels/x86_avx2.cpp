@@ -236,20 +236,22 @@ MOKSHA_AVX2 void gemv_q6_K(const void* w, const f32* x, f32* y, u32 rows, u32 co
     const __m128i m0f = _mm_set1_epi8(0x0F);
     const __m128i m3 = _mm_set1_epi8(0x03);
     const __m256i sub32 = _mm256_set1_epi32(32);
-    f32 tmp[QK_K];
+    // Fused dequant+FMA: 4 accumulators, no tmp[] store/reload round-trip.
     for (u32 r = 0; r < rows; ++r) {
         const block_q6_K* row = W + static_cast<u64>(r) * nb;
-        __m256 acc = _mm256_setzero_ps();
+        __m256 a0 = _mm256_setzero_ps(), a1 = _mm256_setzero_ps();
+        __m256 a2 = _mm256_setzero_ps(), a3 = _mm256_setzero_ps();
         for (u32 b = 0; b < nb; ++b) {
             const f32 d = half_to_float(row[b].d);
             const u8* ql0 = row[b].ql;
             const u8* qh0 = row[b].qh;
             const i8* sc0 = row[b].scales;
+            const f32* xb = x + static_cast<u64>(b) * QK_K;
             for (u32 half = 0; half < 2; ++half) {
                 const u8* ql = ql0 + half * 64;
                 const u8* qh = qh0 + half * 32;
                 const i8* sc = sc0 + half * 8;
-                f32* yh = tmp + half * 128;
+                const f32* xh = xb + half * 128;
                 for (u32 l = 0; l < 32; l += 8) {
                     const u32 is = l / 16;
                     const __m128i qlA = _mm_loadl_epi64(reinterpret_cast<const __m128i*>(ql + l));
@@ -267,17 +269,14 @@ MOKSHA_AVX2 void gemv_q6_K(const void* w, const f32* x, f32* y, u32 rows, u32 co
                     const __m256 f2 = _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_sub_epi32(_mm256_cvtepu8_epi32(q2), sub32)), _mm256_set1_ps(d * f32(sc[is + 2])));
                     const __m256 f3 = _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_sub_epi32(_mm256_cvtepu8_epi32(q3), sub32)), _mm256_set1_ps(d * f32(sc[is + 4])));
                     const __m256 f4 = _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_sub_epi32(_mm256_cvtepu8_epi32(q4), sub32)), _mm256_set1_ps(d * f32(sc[is + 6])));
-                    _mm256_storeu_ps(yh + l, f1);
-                    _mm256_storeu_ps(yh + l + 32, f2);
-                    _mm256_storeu_ps(yh + l + 64, f3);
-                    _mm256_storeu_ps(yh + l + 96, f4);
+                    a0 = _mm256_fmadd_ps(f1, _mm256_loadu_ps(xh + l), a0);
+                    a1 = _mm256_fmadd_ps(f2, _mm256_loadu_ps(xh + l + 32), a1);
+                    a2 = _mm256_fmadd_ps(f3, _mm256_loadu_ps(xh + l + 64), a2);
+                    a3 = _mm256_fmadd_ps(f4, _mm256_loadu_ps(xh + l + 96), a3);
                 }
             }
-            const f32* xb = x + static_cast<u64>(b) * QK_K;
-            for (u32 i = 0; i < QK_K; i += 8)
-                acc = _mm256_fmadd_ps(_mm256_loadu_ps(tmp + i), _mm256_loadu_ps(xb + i), acc);
         }
-        y[r] = hsum256(acc);
+        y[r] = hsum256(_mm256_add_ps(_mm256_add_ps(a0, a1), _mm256_add_ps(a2, a3)));
     }
 }
 
@@ -534,6 +533,47 @@ MOKSHA_AVX2 void gemv_nvfp4(const void* w, const f32* x, f32* y, u32 rows, u32 c
             }
         }
         y[r] = hsum256(acc);
+    }
+}
+
+// ARD Track A: sparse NVFP4 GEMV. For each weight row, only the listed nonzero
+// down-input entries contribute. With ~89% exact zeros (ReLU² FFN) this skips
+// ~89% of the weight-block loads and FMAs. Scalar over the nonzero list (the
+// list is small) — the win is fewer bytes, not SIMD width.
+MOKSHA_AVX2 void gemv_nvfp4_sparse(const void* w, const f32* x, f32* y, u32 rows, u32 cols,
+                                   const u32* nz_idx, const f32* nz_val, u32 nnz) {
+    (void)x;
+    const block_nvfp4* W = static_cast<const block_nvfp4*>(w);
+    const u32 nb = cols / QK_NVFP4;
+    for (u32 r = 0; r < rows; ++r) {
+        const block_nvfp4* row = W + static_cast<u64>(r) * nb;
+        // Four partial sums: a single scalar chain serialises on add latency.
+        f32 a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+        u32 k = 0;
+        for (; k + 4 <= nnz; k += 4) {
+            const u32 i0 = nz_idx[k], i1 = nz_idx[k + 1], i2 = nz_idx[k + 2], i3 = nz_idx[k + 3];
+            const u32 b0 = i0 >> 6, b1 = i1 >> 6, b2 = i2 >> 6, b3 = i3 >> 6;
+            const u32 l0 = i0 & 63, l1 = i1 & 63, l2 = i2 & 63, l3 = i3 & 63;
+            const u32 p0 = l0 & 15, p1 = l1 & 15, p2 = l2 & 15, p3 = l3 & 15;
+            const u32 y0 = (l0 >> 4) * 8 + (p0 & 7), y1 = (l1 >> 4) * 8 + (p1 & 7);
+            const u32 y2 = (l2 >> 4) * 8 + (p2 & 7), y3 = (l3 >> 4) * 8 + (p3 & 7);
+            const u32 n0 = (p0 & 8) ? (row[b0].qs[y0] >> 4) : (row[b0].qs[y0] & 15);
+            const u32 n1 = (p1 & 8) ? (row[b1].qs[y1] >> 4) : (row[b1].qs[y1] & 15);
+            const u32 n2 = (p2 & 8) ? (row[b2].qs[y2] >> 4) : (row[b2].qs[y2] & 15);
+            const u32 n3 = (p3 & 8) ? (row[b3].qs[y3] >> 4) : (row[b3].qs[y3] & 15);
+            a0 += kFp4Values[n0] * ue4m3_to_fp32(row[b0].d[l0 >> 4]) * nz_val[k];
+            a1 += kFp4Values[n1] * ue4m3_to_fp32(row[b1].d[l1 >> 4]) * nz_val[k + 1];
+            a2 += kFp4Values[n2] * ue4m3_to_fp32(row[b2].d[l2 >> 4]) * nz_val[k + 2];
+            a3 += kFp4Values[n3] * ue4m3_to_fp32(row[b3].d[l3 >> 4]) * nz_val[k + 3];
+        }
+        for (; k < nnz; ++k) {
+            const u32 i = nz_idx[k];
+            const u32 b = i >> 6, lane = i & 63, pos = lane & 15;
+            const u32 byte = (lane >> 4) * 8 + (pos & 7);
+            const u32 nib = (pos & 8) ? (row[b].qs[byte] >> 4) : (row[b].qs[byte] & 15);
+            a0 += kFp4Values[nib] * ue4m3_to_fp32(row[b].d[lane >> 4]) * nz_val[k];
+        }
+        y[r] = (a0 + a1) + (a2 + a3);
     }
 }
 
