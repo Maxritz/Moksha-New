@@ -131,6 +131,7 @@ def main():
     print("-" * len(header))
 
     failures, skips, checked = 0, 0, 0
+    fps_by_name = {}
     for e in entries:
         name = e.get("name", "?")
         model, env_key = resolve_model(e)
@@ -160,6 +161,8 @@ def main():
         fps = {r.get("fp") for r in reps}
         arenas = {round(float(r.get("arena_mb", 0.0)), 1) for r in reps}
         kvs = {round(float(r.get("kv_mb", 0.0)), 1) for r in reps}
+        # Only an unambiguous fingerprint can be compared across entries.
+        fps_by_name[name] = list(fps)[0] if len(fps) == 1 and list(fps)[0] else None
         # Not in the determinism set: a high-water mark can legitimately move by
         # a page between reps, unlike fp/arena/kv.
         rsses = {round(float(r.get("peak_rss_mb", 0.0)), 1) for r in reps}
@@ -251,6 +254,33 @@ def main():
         gate("decode", decode, e.get("decode_tok_s"), tol_decode)
         gate("prefill", prefill, e.get("prefill_tok_s"), tol_prefill)
         print()
+
+    # Cross-entry invariants --------------------------------------------------
+    # The architecture promises bit-identical logits for the same weights across
+    # paging and thread counts. Two separately recorded baselines only *imply*
+    # that: if paged diverged from resident, the drift gate would print "fp
+    # CHANGED" and the obvious fix would be to re-baseline, blessing the
+    # divergence. Declared pairs are asserted here instead.
+    print("invariants (same_fp_as)")
+    pairs = 0
+    for e in entries:
+        want = e.get("same_fp_as")
+        if not want:
+            continue
+        name = e.get("name", "?")
+        mine = fps_by_name.get(name)
+        ref = fps_by_name.get(want)
+        if mine is None or ref is None:
+            print(f"  {name:26} -> {want:26} SKIP (both sides must run)")
+            continue
+        pairs += 1
+        ok = mine == ref
+        print(f"  {name:26} -> {want:26} {'ok' if ok else 'FAIL (fp differs)'}  {mine} vs {ref}")
+        if not ok:
+            failures += 1
+    if not pairs:
+        print("  (no declared pair ran together; a full run asserts all of them)")
+    print()
 
     if args.update:
         if failures:

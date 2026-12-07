@@ -35,13 +35,51 @@
         "4"
       ],
       "env": "MOKSHA_BENCH_LLAMA32_Q4_0",
-      "prefill_tok_s": 57.11,
-      "decode_tok_s": 48.79,
+      "prefill_tok_s": 58.63,
+      "decode_tok_s": 48.15,
       "arena_mb": 267.5,
       "kv_mb": 128.0,
       "fp": "7b501ed8053cf326",
       "recorded_with": "./build-cmake/moksha_bench.exe",
       "peak_rss_mb": 959.9
+    },
+    {
+      "name": "llama32-1b-q4_0-t1",
+      "model": "C:\\testGGUF\\Llama-3.2-1B-Instruct-q4_0.gguf",
+      "args": [
+        "--threads",
+        "1",
+        "--steps",
+        "4"
+      ],
+      "env": "MOKSHA_BENCH_LLAMA32_Q4_0_T1",
+      "same_fp_as": "llama32-1b-q4_0",
+      "prefill_tok_s": 21.46,
+      "decode_tok_s": 17.94,
+      "arena_mb": 266.3,
+      "kv_mb": 128.0,
+      "peak_rss_mb": 958.3,
+      "fp": "7b501ed8053cf326",
+      "recorded_with": "./build-cmake/moksha_bench.exe"
+    },
+    {
+      "name": "llama32-1b-q4_0-t4",
+      "model": "C:\\testGGUF\\Llama-3.2-1B-Instruct-q4_0.gguf",
+      "args": [
+        "--threads",
+        "4",
+        "--steps",
+        "4"
+      ],
+      "env": "MOKSHA_BENCH_LLAMA32_Q4_0_T4",
+      "same_fp_as": "llama32-1b-q4_0",
+      "prefill_tok_s": 58.93,
+      "decode_tok_s": 43.31,
+      "arena_mb": 266.5,
+      "kv_mb": 128.0,
+      "peak_rss_mb": 959.0,
+      "fp": "7b501ed8053cf326",
+      "recorded_with": "./build-cmake/moksha_bench.exe"
     },
     {
       "name": "llama32-1b-q4_1",
@@ -171,7 +209,8 @@
       "kv_mb": 512.0,
       "fp": "703ad002250a4457",
       "recorded_with": "./build-cmake/moksha_bench.exe",
-      "peak_rss_mb": 8242.4
+      "peak_rss_mb": 8242.4,
+      "same_fp_as": "gigabatem-7b-q8_0"
     },
     {
       "name": "tiny-moe-q8_0",
@@ -183,14 +222,14 @@
         "4"
       ],
       "env": "MOKSHA_BENCH_TINY_MOE",
-      "prefill_tok_s": 161.66,
-      "decode_tok_s": 227.8,
+      "prefill_tok_s": 162.92,
+      "decode_tok_s": 228.65,
       "arena_mb": 147.8,
       "kv_mb": 72.0,
       "fp": "060059810248d0e0",
       "recorded_with": "./build-cmake/moksha_bench.exe",
       "decode_tol": 0.3,
-      "peak_rss_mb": 297.2
+      "peak_rss_mb": 297.3
     },
     {
       "name": "tiny-moe-q8_0-paged",
@@ -206,14 +245,57 @@
         "24"
       ],
       "env": "MOKSHA_BENCH_TINY_MOE",
-      "prefill_tok_s": 167.37,
-      "decode_tok_s": 255.21,
+      "prefill_tok_s": 169.23,
+      "decode_tok_s": 248.82,
       "arena_mb": 262.6,
       "kv_mb": 72.0,
       "fp": "060059810248d0e0",
       "recorded_with": "./build-cmake/moksha_bench.exe",
       "decode_tol": 0.3,
-      "peak_rss_mb": 298.1
+      "peak_rss_mb": 298.1,
+      "same_fp_as": "tiny-moe-q8_0"
+    },
+    {
+      "name": "tiny-moe-q8_0-t1",
+      "model": "C:\\testGGUF\\Tiny-Moe.Q8_0.gguf",
+      "args": [
+        "--threads",
+        "1",
+        "--steps",
+        "4"
+      ],
+      "env": "MOKSHA_BENCH_TINY_MOE_T1",
+      "same_fp_as": "tiny-moe-q8_0",
+      "prefill_tok_s": 84.94,
+      "decode_tok_s": 100.89,
+      "arena_mb": 147.6,
+      "kv_mb": 72.0,
+      "peak_rss_mb": 296.2,
+      "fp": "060059810248d0e0",
+      "recorded_with": "./build-cmake/moksha_bench.exe"
+    },
+    {
+      "name": "tiny-moe-q8_0-paged-s8",
+      "model": "C:\\testGGUF\\Tiny-Moe.Q8_0.gguf",
+      "args": [
+        "--threads",
+        "16",
+        "--steps",
+        "4",
+        "--paged",
+        "--copy",
+        "--slots",
+        "8"
+      ],
+      "env": "MOKSHA_BENCH_TINY_MOE_PAGED_S8",
+      "same_fp_as": "tiny-moe-q8_0",
+      "prefill_tok_s": 42.16,
+      "decode_tok_s": 43.74,
+      "arena_mb": 186.1,
+      "kv_mb": 72.0,
+      "peak_rss_mb": 221.6,
+      "fp": "060059810248d0e0",
+      "recorded_with": "./build-cmake/moksha_bench.exe"
     },
     {
       "name": "tinyllama-moe-q2_k",
