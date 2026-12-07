@@ -65,3 +65,20 @@ endforeach()
 # SKIP and exits 77. Marking that as a skip keeps ctest honest instead of
 # either failing an unconfigured machine or reporting a vacuous pass.
 set_tests_properties(test_logits_ref PROPERTIES SKIP_RETURN_CODE 77)
+
+# Numeric drift gate over moksha_bench's JSON (fingerprint + arena/kv + tok/s).
+# Same script the Makefile drives, exposed as a CMake target for parity.
+find_package(Python3 COMPONENTS Interpreter QUIET)
+if(Python3_Interpreter_FOUND)
+  set(MOKSHA_BENCH_BASELINE ${CMAKE_CURRENT_SOURCE_DIR}/tests/golden/bench_baseline.json)
+  add_custom_target(bench-check
+    COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tools/bench_check.py
+            --baseline ${MOKSHA_BENCH_BASELINE} --bench $<TARGET_FILE:moksha_bench> --reps 2
+    DEPENDS moksha_bench USES_TERMINAL
+    COMMENT "Checking moksha_bench against the recorded numeric baseline")
+  add_custom_target(bench-baseline
+    COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tools/bench_check.py
+            --baseline ${MOKSHA_BENCH_BASELINE} --bench $<TARGET_FILE:moksha_bench> --update --reps 2
+    DEPENDS moksha_bench USES_TERMINAL
+    COMMENT "Re-recording the moksha_bench numeric baseline")
+endif()

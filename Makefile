@@ -1,6 +1,8 @@
 # MOKSHA — direct single-command build (g++/clang++ on Linux, MinGW on Windows).
 CXX ?= g++
 CXXFLAGS ?= -O2 -std=c++20 -Wall -Wextra -Wno-unused-parameter -D_WIN32_WINNT=0x0A00
+PYTHON ?= python
+BENCH_BASELINE := tests/golden/bench_baseline.json
 # Header dependency tracking is mandatory: struct layout changes must rebuild
 # every translation unit that embeds the type (a stale mix corrupts the heap).
 DEPFLAGS := -MMD -MP
@@ -30,7 +32,7 @@ SRCS := $(wildcard src/core/*.cpp) $(wildcard src/pal/*.cpp) $(wildcard src/gguf
 OBJS := $(patsubst %.cpp,$(BUILD)/%.o,$(SRCS))
 TESTS := test_gguf test_tokenizer test_dequant test_gateA test_gateB test_loop test_evict test_kvcompress test_batch test_kquant test_logits_ref
 
-.PHONY: all test clean
+.PHONY: all test clean bench-check bench-baseline
 all: moksha_cli$(EXEEXT) moksha_bench$(EXEEXT) moksha_logits$(EXEEXT) $(TESTS:%=%$(EXEEXT))
 
 $(BUILD)/%.o: %.cpp
@@ -97,6 +99,17 @@ test: all
 	./test_batch$(EXEEXT)
 	./test_kquant$(EXEEXT)
 	@./test_logits_ref$(EXEEXT) || [ $$? -eq 77 ]
+
+# Numeric drift gate: re-runs the recorded configurations and fails when tok/s,
+# arena/kv sizing or the logits fingerprint moves past tolerance.
+bench-check: moksha_bench$(EXEEXT)
+	$(PYTHON) tools/bench_check.py --baseline $(BENCH_BASELINE) \
+		--bench ./moksha_bench$(EXEEXT) --reps 2
+
+# Re-record the baseline from the current binary (intentional changes only).
+bench-baseline: moksha_bench$(EXEEXT)
+	$(PYTHON) tools/bench_check.py --baseline $(BENCH_BASELINE) \
+		--bench ./moksha_bench$(EXEEXT) --update --reps 2
 
 clean:
 	rm -rf $(BUILD) libmoksha.a moksha_cli$(EXEEXT) moksha_bench$(EXEEXT) moksha_logits$(EXEEXT) \

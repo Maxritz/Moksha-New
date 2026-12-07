@@ -1,0 +1,246 @@
+#!/usr/bin/env python3
+"""Check moksha_bench's JSON output against a checked-in numeric baseline.
+
+Why this exists: the q4_0/q5_0 block-scale bug was a 24-160% numerical error
+and produced no failing test. Every unit test compares a kernel against our own
+scalar oracle, so it agreed with the broken path. A recorded baseline turns an
+"is this number still the same?" question into an automated red.
+
+Three independent gates per entry:
+
+  fp          exact match                  correctness (a kernel change moves it)
+  arena/kv    within --mem-tol             allocation sizing
+  tok/s       not slower than (1 - tol)x    throughput
+
+Plus a determinism gate applied to each entry's own repetitions: fp, arena_mb
+and kv_mb must be identical across reps of the same configuration. That catches
+nondeterminism (e.g. a race in the paged store) without needing a second engine.
+
+Throughput tolerances are deliberately loose because prefill on a busy desktop
+measurably swings by ~25% between single runs; use --reps and compare medians.
+Fingerprints are the primary gate and have no tolerance at all.
+
+Usage:
+  python tools/bench_check.py --baseline tests/golden/bench_baseline.json \
+      --bench ./build-cmake/moksha_bench.exe [--reps 2] [--update]
+
+  --update re-records every entry from the current binary.
+
+Exit codes: 0 all pass (skips allowed), 1 drift found, 2 usage/setup error.
+"""
+
+import argparse
+import json
+import os
+import statistics
+import subprocess
+import sys
+
+DEFAULTS = {
+    "decode_tol": 0.12,
+    "prefill_tol": 0.25,
+    "mem_tol": 0.005,
+}
+
+
+def resolve_model(entry):
+    """Model path, with an env override so the baseline is not machine-locked."""
+    env_key = entry.get("env")
+    if env_key:
+        v = os.environ.get(env_key)
+        if v:
+            return v, env_key
+    return entry.get("model", ""), None
+
+
+def run_once(bench, model, args, timeout):
+    cmd = [bench, "--model", model] + list(args)
+    try:
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+    except subprocess.TimeoutExpired:
+        return None, f"timed out after {timeout}s"
+    except OSError as exc:
+        return None, f"cannot run {bench}: {exc}"
+    # The bench prints one JSON object as its last line; take the last one that
+    # parses and carries the fields we gate on.
+    for line in reversed((proc.stdout or "").splitlines()):
+        line = line.strip()
+        if not line.startswith("{"):
+            continue
+        try:
+            obj = json.loads(line)
+        except ValueError:
+            continue
+        if "prefill_tok_s" in obj:
+            return obj, None
+    tail = ((proc.stderr or "").strip().splitlines() or ["(no stderr)"])[-1]
+    return None, f"no bench JSON on stdout (exit {proc.returncode}): {tail}"
+
+
+def pct(actual, base):
+    if not base:
+        return 0.0
+    return 100.0 * (actual - base) / base
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--baseline", required=True)
+    ap.add_argument("--bench", required=True)
+    ap.add_argument("--reps", type=int, default=2)
+    # A hung run must surface as a red test in bounded time, not an infinite wait:
+    # we have observed a rare all-workers-asleep deadlock at high thread counts.
+    ap.add_argument("--timeout", type=int, default=240)
+    ap.add_argument("--update", action="store_true")
+    ap.add_argument("--decode-tol", type=float, default=None)
+    ap.add_argument("--prefill-tol", type=float, default=None)
+    ap.add_argument("--mem-tol", type=float, default=None)
+    ap.add_argument("--only", default=None, help="substring filter on entry name")
+    args = ap.parse_args()
+
+    if not os.path.isfile(args.baseline):
+        sys.exit(f"error: baseline not found: {args.baseline}")
+    with open(args.baseline, encoding="utf-8") as f:
+        doc = json.load(f)
+
+    defaults = dict(DEFAULTS)
+    defaults.update(doc.get("defaults") or {})
+    if args.decode_tol is not None:
+        defaults["decode_tol"] = args.decode_tol
+    if args.prefill_tol is not None:
+        defaults["prefill_tol"] = args.prefill_tol
+    if args.mem_tol is not None:
+        defaults["mem_tol"] = args.mem_tol
+
+    entries = doc.get("entries") or []
+    if args.only:
+        entries = [e for e in entries if args.only in e.get("name", "")]
+
+    print(f"baseline {args.baseline}  ({len(entries)} entries, {args.reps} reps)")
+    print(f"tolerances: decode {100*defaults['decode_tol']:.0f}%  "
+          f"prefill {100*defaults['prefill_tol']:.0f}%  mem {100*defaults['mem_tol']:.1f}%")
+    print()
+    header = f"{'entry':28} {'metric':9} {'baseline':>10} {'actual':>10} {'delta':>8}  result"
+    print(header)
+    print("-" * len(header))
+
+    failures, skips, checked = 0, 0, 0
+    for e in entries:
+        name = e.get("name", "?")
+        model, env_key = resolve_model(e)
+        if not model or not os.path.isfile(model):
+            print(f"{name:28} {'-':9} {'':>10} {'':>10} {'':>8}  SKIP (model missing)")
+            if env_key:
+                print(f"{'':28} set {env_key} or edit the entry's model path")
+            skips += 1
+            continue
+
+        reps = []
+        err = None
+        for _ in range(max(1, args.reps)):
+            obj, err = run_once(args.bench, model, e.get("args", []), args.timeout)
+            if err:
+                break
+            reps.append(obj)
+        if err:
+            print(f"{name:28} {'-':9} {'':>10} {'':>10} {'':>8}  FAIL ({err})")
+            failures += 1
+            continue
+        checked += 1
+
+        # Best-of-reps for throughput; fp/arena/kv must be identical across reps.
+        prefill = max(r["prefill_tok_s"] for r in reps)
+        decode = max(r["decode_tok_s"] for r in reps)
+        fps = {r.get("fp") for r in reps}
+        arenas = {round(float(r.get("arena_mb", 0.0)), 1) for r in reps}
+        kvs = {round(float(r.get("kv_mb", 0.0)), 1) for r in reps}
+
+        tol_decode = e.get("decode_tol", defaults["decode_tol"])
+        tol_prefill = e.get("prefill_tol", defaults["prefill_tol"])
+        tol_mem = e.get("mem_tol", defaults["mem_tol"])
+
+        if args.update:
+            e["prefill_tok_s"] = round(prefill, 2)
+            e["decode_tok_s"] = round(decode, 2)
+            e["arena_mb"] = round(max(arenas), 1)
+            e["kv_mb"] = round(max(kvs), 1)
+            e["fp"] = sorted(f for f in fps if f)[0] if any(fps) else None
+            e["recorded_with"] = args.bench
+            det_ok = len(fps) == 1 and len(arenas) == 1 and len(kvs) == 1
+            if not det_ok:
+                # Never bake a nondeterministic reading into the baseline.
+                failures += 1
+            print(f"{name:28} {'record':9} {'':>10} "
+                  f"{prefill:10.2f} {'':>8}  "
+                  f"{'updated' if det_ok else 'FAIL (nondeterministic across reps)'} "
+                  f"(fp {e.get('fp')}, arena {e.get('arena_mb')}, kv {e.get('kv_mb')})")
+            continue
+
+        def gate(metric, actual, base, tol, exact=False):
+            nonlocal failures
+            if base is None:
+                print(f"{name:28} {metric:9} {'(none)':>10} {str(actual):>10} {'':>8}  ok (unrecorded)")
+                return
+            if actual is None:
+                print(f"{name:28} {metric:9} {str(base):>10} {'(missing)':>10} {'':>8}  FAIL")
+                failures += 1
+                return
+            if exact:
+                # Fingerprints are opaque strings: no tolerance, no delta.
+                ok = str(actual) == str(base)
+                a_s, b_s, shown = str(actual), str(base), ("" if ok else "CHANGED")
+            else:
+                ok = actual >= base * (1.0 - tol)
+                a_s, b_s = f"{actual:.2f}", f"{base:.2f}"
+                shown = f"{pct(actual, base):+7.1f}%"
+            print(f"{name:28} {metric:9} {b_s:>10} {a_s:>10} {shown:>8}  "
+                  f"{'ok' if ok else 'FAIL'}")
+            if not ok:
+                failures += 1
+
+        def gate_mem(metric, actual, base, tol):
+            nonlocal failures
+            if base is None:
+                return
+            ok = abs(actual - base) <= max(tol * abs(base), 0.05)
+            print(f"{name:28} {metric:9} {base:10.1f} {actual:10.1f} "
+                  f"{pct(actual, base):+7.2f}%  {'ok' if ok else 'FAIL'}")
+            if not ok:
+                failures += 1
+
+        # Determinism across reps of this very run.
+        det_ok = len(fps) == 1 and len(arenas) == 1 and len(kvs) == 1
+        print(f"{name:28} {'determ':9} {'':>10} {'':>10} {'':>8}  "
+              f"{'ok' if det_ok else 'FAIL (fp/arena/kv differ across reps)'}")
+        if not det_ok:
+            failures += 1
+
+        gate("fp", next(iter(fps)), e.get("fp"), 0.0, exact=True)
+        gate_mem("arena_mb", max(arenas), e.get("arena_mb"), tol_mem)
+        gate_mem("kv_mb", max(kvs), e.get("kv_mb"), tol_mem)
+        gate("decode", decode, e.get("decode_tok_s"), tol_decode)
+        gate("prefill", prefill, e.get("prefill_tok_s"), tol_prefill)
+        print()
+
+    if args.update:
+        if failures:
+            print(f"baseline NOT written: {failures} entries were nondeterministic or unreadable")
+            return 1
+        doc["entries"] = entries
+        with open(args.baseline, "w", encoding="utf-8", newline="\n") as f:
+            json.dump(doc, f, indent=2)
+            f.write("\n")
+        print(f"baseline updated: {args.baseline} ({checked} entries recorded, {skips} skipped)")
+        return 0
+
+    print()
+    print(f"{checked} entries checked, {skips} skipped, {failures} gate failures")
+    if failures:
+        print("FAILED: drift past tolerance (see FAIL rows above)")
+        return 1
+    print("PASSED: no drift past tolerance")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

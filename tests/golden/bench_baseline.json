@@ -1,0 +1,157 @@
+{
+  "version": 1,
+  "note": "Numeric drift baseline for moksha_bench. fp is an exact gate; arena/kv size are near-exact; tok/s uses a loose threshold because single prefill runs on a busy desktop swing ~25%. Regenerate with `make bench-baseline` only for intentional changes (a new kernel, a different thread default).",
+  "defaults": {
+    "decode_tol": 0.12,
+    "prefill_tol": 0.25,
+    "mem_tol": 0.005
+  },
+  "entries": [
+    {
+      "name": "llama32-1b-q8_0",
+      "model": "H:\\OLLAMA-Models\\GGUF\\Llama-3.2-1B-Instruct-Q8_0.gguf",
+      "args": [
+        "--threads",
+        "16",
+        "--steps",
+        "4"
+      ],
+      "env": "MOKSHA_BENCH_LLAMA32_1B",
+      "prefill_tok_s": 54.09,
+      "decode_tok_s": 27.49,
+      "arena_mb": 267.5,
+      "kv_mb": 128.0,
+      "fp": "68b12a3db3a9e2a7",
+      "recorded_with": "./build-cmake/moksha_bench.exe"
+    },
+    {
+      "name": "minicpm5-1b-q8_0",
+      "model": "H:\\OLLAMA-Models\\GGUF\\MiniCPM5-1B-Q8_0.gguf",
+      "args": [
+        "--threads",
+        "16",
+        "--steps",
+        "4"
+      ],
+      "env": "MOKSHA_BENCH_MINICPM5_1B",
+      "prefill_tok_s": 63.38,
+      "decode_tok_s": 37.84,
+      "arena_mb": 201.2,
+      "kv_mb": 96.0,
+      "fp": "ac5b1547d15df2af",
+      "recorded_with": "./build-cmake/moksha_bench.exe"
+    },
+    {
+      "name": "gigabatem-7b-q8_0",
+      "model": "H:\\OLLAMA-Models\\GGUF\\GIGABATEMAN-7B.Q8_0.gguf",
+      "args": [
+        "--threads",
+        "16",
+        "--steps",
+        "4"
+      ],
+      "env": "MOKSHA_BENCH_GIGABATEM_7B",
+      "prefill_tok_s": 11.19,
+      "decode_tok_s": 4.54,
+      "arena_mb": 1043.8,
+      "kv_mb": 512.0,
+      "fp": "703ad002250a4457",
+      "recorded_with": "./build-cmake/moksha_bench.exe"
+    },
+    {
+      "name": "kquant-q4_k_m",
+      "model": "G:\\More-models\\smolcode-coder-cpp-1.5b-q4_k_m.gguf",
+      "args": [
+        "--threads",
+        "16",
+        "--steps",
+        "4"
+      ],
+      "env": "MOKSHA_BENCH_KQUANT_Q4KM",
+      "prefill_tok_s": 46.02,
+      "decode_tok_s": 34.16,
+      "arena_mb": 236.1,
+      "kv_mb": 112.0,
+      "fp": "da4ac52a11587f35",
+      "recorded_with": "./build-cmake/moksha_bench.exe"
+    },
+    {
+      "name": "gigabatem-7b-q8_0-paged",
+      "model": "H:\\OLLAMA-Models\\GGUF\\GIGABATEMAN-7B.Q8_0.gguf",
+      "args": [
+        "--threads",
+        "16",
+        "--steps",
+        "4",
+        "--paged",
+        "--copy",
+        "--slots",
+        "32"
+      ],
+      "env": "MOKSHA_BENCH_GIGABATEM_7B",
+      "prefill_tok_s": 11.53,
+      "decode_tok_s": 4.56,
+      "arena_mb": 1043.8,
+      "kv_mb": 512.0,
+      "fp": "703ad002250a4457",
+      "recorded_with": "./build-cmake/moksha_bench.exe"
+    },
+    {
+      "name": "tiny-moe-q8_0",
+      "model": "C:\\testGGUF\\Tiny-Moe.Q8_0.gguf",
+      "args": [
+        "--threads",
+        "16",
+        "--steps",
+        "4"
+      ],
+      "env": "MOKSHA_BENCH_TINY_MOE",
+      "prefill_tok_s": 181.43,
+      "decode_tok_s": 254.95,
+      "arena_mb": 147.8,
+      "kv_mb": 72.0,
+      "fp": "060059810248d0e0",
+      "recorded_with": "./build-cmake/moksha_bench.exe",
+      "decode_tol": 0.3
+    },
+    {
+      "name": "tiny-moe-q8_0-paged",
+      "model": "C:\\testGGUF\\Tiny-Moe.Q8_0.gguf",
+      "args": [
+        "--threads",
+        "16",
+        "--steps",
+        "4",
+        "--paged",
+        "--copy",
+        "--slots",
+        "24"
+      ],
+      "env": "MOKSHA_BENCH_TINY_MOE",
+      "prefill_tok_s": 177.67,
+      "decode_tok_s": 269.85,
+      "arena_mb": 262.6,
+      "kv_mb": 72.0,
+      "fp": "060059810248d0e0",
+      "recorded_with": "./build-cmake/moksha_bench.exe",
+      "decode_tol": 0.3
+    },
+    {
+      "name": "tinyllama-moe-q2_k",
+      "model": "C:\\testGGUF\\TinyLLama-4x1.1B-MoE-Q2_K.gguf",
+      "args": [
+        "--threads",
+        "16",
+        "--steps",
+        "4"
+      ],
+      "env": "MOKSHA_BENCH_TINYLLAMA_Q2K",
+      "prefill_tok_s": 24.67,
+      "decode_tok_s": 29.0,
+      "arena_mb": 98.2,
+      "kv_mb": 44.0,
+      "fp": "4550db0b12a064b0",
+      "recorded_with": "./build-cmake/moksha_bench.exe"
+    }
+  ]
+}
