@@ -154,8 +154,7 @@ u64 mem_total_bytes() {
 }
 
 u64 peak_rss_bytes() {
-    PROCESS_MEMORY_COUNTERS pmc;
-    std::memset(&pmc, 0, sizeof(pmc));
+    PROCESS_MEMORY_COUNTERS pmc = {};
     if (!GetProcessMemoryInfo(GetCurrentProcess(), &pmc, sizeof(pmc))) return 0;
     // Working set, not private bytes: mapped read-only model pages count, which
     // is the point -- they are resident RAM whether or not the arena allocated

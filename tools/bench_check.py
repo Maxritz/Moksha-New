@@ -163,9 +163,9 @@ def main():
         kvs = {round(float(r.get("kv_mb", 0.0)), 1) for r in reps}
         # Only an unambiguous fingerprint can be compared across entries.
         fps_by_name[name] = list(fps)[0] if len(fps) == 1 and list(fps)[0] else None
-        # Not in the determinism set: a high-water mark can legitimately move by
-        # a page between reps, unlike fp/arena/kv.
-        rsses = {round(float(r.get("peak_rss_mb", 0.0)), 1) for r in reps}
+        # Worst case over reps. Not part of the determinism check below: a
+        # high-water mark can legitimately move by a page between reps.
+        rss_peak = max(round(float(r.get("peak_rss_mb", 0.0)), 1) for r in reps)
 
         tol_decode = e.get("decode_tol", defaults["decode_tol"])
         tol_prefill = e.get("prefill_tol", defaults["prefill_tol"])
@@ -177,7 +177,7 @@ def main():
             e["decode_tok_s"] = round(decode, 2)
             e["arena_mb"] = round(max(arenas), 1)
             e["kv_mb"] = round(max(kvs), 1)
-            e["peak_rss_mb"] = round(max(rsses), 1)
+            e["peak_rss_mb"] = rss_peak
             e["fp"] = sorted(f for f in fps if f)[0] if any(fps) else None
             e["recorded_with"] = args.bench
             det_ok = len(fps) == 1 and len(arenas) == 1 and len(kvs) == 1
@@ -250,7 +250,7 @@ def main():
         gate("fp", next(iter(fps)), e.get("fp"), 0.0, exact=True)
         gate_mem("arena_mb", max(arenas), e.get("arena_mb"), tol_mem)
         gate_mem("kv_mb", max(kvs), e.get("kv_mb"), tol_mem)
-        gate_ceiling("peak_rss_mb", max(rsses), e.get("peak_rss_mb"), tol_rss)
+        gate_ceiling("peak_rss_mb", rss_peak, e.get("peak_rss_mb"), tol_rss)
         gate("decode", decode, e.get("decode_tok_s"), tol_decode)
         gate("prefill", prefill, e.get("prefill_tok_s"), tol_prefill)
         print()

@@ -5,7 +5,6 @@
 
 #include <errno.h>
 #include <fcntl.h>
-#include <stdlib.h>
 #include <stdio.h>
 #include <string.h>
 #include <sys/mman.h>
@@ -143,19 +142,19 @@ u64 mem_available_bytes() {
 }
 
 u64 peak_rss_bytes() {
-    // VmHWM is the kernel's high-water mark for the resident set, so a single
-    // read at the end of a run reports the peak of the whole run.
-    FILE* f = std::fopen("/proc/self/status", "r");
+    // VmHWM is the kernel's high-water mark for the resident set, so reading it
+    // once at the end reports the peak of the whole run.
+    FILE* f = ::fopen("/proc/self/status", "r");
     if (!f) return 0;
     char line[256];
     u64 kb = 0;
-    while (std::fgets(line, sizeof(line), f)) {
-        if (std::strncmp(line, "VmHWM:", 6) == 0) {
-            kb = std::strtoull(line + 6, nullptr, 10);
+    while (::fgets(line, sizeof(line), f)) {
+        if (::strncmp(line, "VmHWM:", 6) == 0) {
+            ::sscanf(line + 6, "%llu", reinterpret_cast<unsigned long long*>(&kb));
             break;
         }
     }
-    std::fclose(f);
+    ::fclose(f);
     return kb * 1024ull;
 }
 
