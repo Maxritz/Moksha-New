@@ -2,6 +2,7 @@
 #ifndef MOKSHA_VM_ENGINE_H
 #define MOKSHA_VM_ENGINE_H
 
+#include <cstdio>
 #include <vector>
 
 #include "core/arena.h"
@@ -44,6 +45,10 @@ struct EngineOpts {
     // runs on the resident hot set; only the cold tail touches disk. Cache-only:
     // it changes which slots are populated, never what a forward pass computes.
     bool warm = false;
+    // Opt-in Gate-0 dense FFN probe. Writes per-layer down-projection activation
+    // sparsity, Q4_K panel coverage and masked-output error to CSV. Empty = off.
+    const char* dense_probe_path = nullptr;
+    u32 dense_probe_every = 1;  // sample every N token positions
     // Ceiling (GiB) for the warm ring. Stingy: the ring is sized to the predicted
     // hot set (sidecar popularity), capped by this. 0 = no cap beyond free RAM.
     u32 warm_gb = 12;
@@ -212,7 +217,9 @@ class Engine {
                    u32 rows, u32 cols);
     void attention(u32 kv_slot, u32 pos, const f32* sinks);
     void attention_batch(u32 kv_slot, u32 pos0, u32 nt, const f32* sinks);
-    bool forward_batch_dense_ffn(const Layer& L, u32 nt);
+    bool forward_batch_dense_ffn(const Layer& L, u32 layer, u32 nt, u32 pos0);
+    void probe_dense_down(u32 layer, u32 position, TensorType type, const void* weights,
+                          const f32* input, const f32* dense_output, u32 rows, u32 cols);
     void attention_gemma4(u32 kv_slot, u32 pos, u32 hd, u32 nkv, u32 swa);
     void rope_gemma4(f32* v, u32 n_head, u32 hd, u32 pos, u32 l);
     bool moe(u32 layer, const f32* x);
@@ -256,6 +263,7 @@ class Engine {
     u8* dec_map_ = nullptr;
     u32 dec_count_ = 0;
     bool decoding_ = false;
+    FILE* dense_probe_fp_ = nullptr;
     u32 n_rot_swa_ = 0;
     f32 rope_theta_swa_ = 0.0f;
     LogicalCache logical_;
