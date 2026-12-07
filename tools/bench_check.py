@@ -115,6 +115,8 @@ def main():
     ap.add_argument("--prefill-tol", type=float, default=None)
     ap.add_argument("--mem-tol", type=float, default=None)
     ap.add_argument("--only", default=None, help="substring filter on entry name")
+    ap.add_argument("--profile", default="short", choices=["short", "long"],
+                    help="which entries to run; 'long' is the real 8K-prefill path")
     args = ap.parse_args()
 
     if not os.path.isfile(args.baseline):
@@ -134,8 +136,11 @@ def main():
     entries = doc.get("entries") or []
     if args.only:
         entries = [e for e in entries if args.only in e.get("name", "")]
+    # Profiles keep the slow long-context path out of every ordinary run without
+    # making it a thing that is never run at all.
+    entries = [e for e in entries if e.get("profile", "short") == args.profile]
     if not entries:
-        sys.exit(f"error: no baseline entry matches {args.only!r}")
+        sys.exit(f"error: no {args.profile} profile entry matches {args.only!r}")
 
     print(f"baseline {args.baseline}  ({len(entries)} entries, {args.reps} reps)")
     print(f"tolerances: decode {100*defaults['decode_tol']:.0f}%  "
@@ -167,7 +172,9 @@ def main():
         reps = []
         err = None
         for _ in range(max(1, args.reps)):
-            obj, err = run_once(args.bench, model, e.get("args", []), args.timeout)
+            # A real 8K prefill takes minutes, so an entry may raise its own limit.
+            obj, err = run_once(args.bench, model, e.get("args", []),
+                                e.get("timeout_s", args.timeout))
             if err:
                 break
             reps.append(obj)
@@ -181,6 +188,7 @@ def main():
         prefill = max(r["prefill_tok_s"] for r in reps)
         decode = max(r["decode_tok_s"] for r in reps)
         fps = {r.get("fp") for r in reps}
+        fpns = {r.get("fpn") for r in reps}
         arenas = {round(float(r.get("arena_mb", 0.0)), 1) for r in reps}
         kvs = {round(float(r.get("kv_mb", 0.0)), 1) for r in reps}
         # Only an unambiguous fingerprint can be compared across entries.
@@ -215,6 +223,7 @@ def main():
             e["evictions"] = evictions
             e["peak_rss_mb"] = rss_peak
             e["fp"] = sorted(f for f in fps if f)[0] if any(fps) else None
+            e["fpn"] = sorted(f for f in fpns if f)[0] if any(fpns) else None
             e["recorded_with"] = args.bench
             det_ok = len(fps) == 1 and len(arenas) == 1 and len(kvs) == 1
             over = budget is not None and rss_peak > budget
@@ -337,6 +346,8 @@ def main():
             failures += 1
 
         gate("fp", next(iter(fps)), e.get("fp"), 0.0, exact=True)
+        # The numeric fingerprint: which numbers moved, not just that a bit did.
+        gate("fpn", next(iter(fpns)), e.get("fpn"), 0.0, exact=True)
         gate_mem("arena_mb", max(arenas), e.get("arena_mb"), tol_mem)
         gate_mem("kv_mb", max(kvs), e.get("kv_mb"), tol_mem)
         gate_ceiling("rss_mb", rss_end, e.get("rss_mb"), tol_rss)

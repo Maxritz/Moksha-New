@@ -71,6 +71,8 @@ void usage() {
                  "  --ctx N        context to allocate (default 512)\n"
                  "  --threads N    worker threads (default 8)\n"
                  "  --top-k K      logits per position (default 8)\n"
+                 "  --len N        repeat --ids cyclically until N tokens (8K prefill)\n"
+                 "  --from N       only dump positions >= N; the prefix is batched\n"
                  "  --kvq4         store KV in the Q4_0 ring (7.1x smaller)\n"
                  "  --out FILE     write here instead of stdout\n");
 }
@@ -85,6 +87,8 @@ int main(int argc, char** argv) {
     bool kvq4 = false;
     int threads = 8;
     int topk = 8;
+    int len_arg = 0;
+    int from_arg = 0;
 
     for (int i = 1; i < argc; ++i) {
         const char* k = argv[i];
@@ -103,6 +107,12 @@ int main(int argc, char** argv) {
             if (v) threads = std::atoi(v);
         } else if (std::strcmp(k, "--kvq4") == 0) {
             kvq4 = true;
+        } else if (std::strcmp(k, "--len") == 0) {
+            const char* v = val();
+            if (v) len_arg = std::atoi(v);
+        } else if (std::strcmp(k, "--from") == 0) {
+            const char* v = val();
+            if (v) from_arg = std::atoi(v);
         } else if (std::strcmp(k, "--top-k") == 0) {
             const char* v = val();
             if (v) topk = std::atoi(v);
@@ -127,6 +137,19 @@ int main(int argc, char** argv) {
     }
     if (ids.size() < 2) {
         std::fprintf(stderr, "error: --ids needs at least 2 token ids\n");
+        return 2;
+    }
+    // --len repeats the seed ids cyclically, so an 8K prefill needs neither an
+    // 8K-long command line nor a fixture: both rings see exactly these ids.
+    if (len_arg > 0) {
+        const std::vector<u32> seed = ids;
+        while (ids.size() < static_cast<size_t>(len_arg)) {
+            ids.push_back(seed[ids.size() % seed.size()]);
+        }
+    }
+    if (from_arg < 0 || (from_arg > 0 && static_cast<size_t>(from_arg) >= ids.size())) {
+        std::fprintf(stderr, "error: --from %d is outside a %zu-token prompt\n", from_arg,
+                     ids.size());
         return 2;
     }
 
@@ -164,9 +187,15 @@ int main(int argc, char** argv) {
     std::fprintf(out, "n_vocab %u\n", nv);
     std::fprintf(out, "ctx %d\n", ctx);
     std::fprintf(out, "topk %d\n", topk);
-    std::fprintf(out, "prompt_ids");
-    for (u32 id : ids) std::fprintf(out, " %u", id);
-    std::fprintf(out, "\n");
+    if (ids.size() > 64) {
+        std::fprintf(out, "prompt_len %zu\nprompt_ids", ids.size());
+        for (size_t k = 0; k < 16; ++k) std::fprintf(out, " %u", ids[k]);
+        std::fprintf(out, " ...\n");
+    } else {
+        std::fprintf(out, "prompt_ids");
+        for (u32 id : ids) std::fprintf(out, " %u", id);
+        std::fprintf(out, "\n");
+    }
 
     auto dump_pos = [&](u32 pos) -> bool {
         const f32* lg = engine.logits();
@@ -186,10 +215,14 @@ int main(int argc, char** argv) {
     // Feed one token at a time so every position's distribution is captured.
     // prefill() only leaves logits for the LAST token of a batch, and eval()
     // keeps want_logits_ set, so this walks position by position.
-    bool ok = engine.prefill(ids.data(), 1, err, sizeof(err));
+    // The prefix goes through prefill() as one batch. Feeding 8K tokens one at a
+    // time attends over the same positions but costs several times the wall
+    // clock, and only the tail needs its distribution captured.
+    const u32 first = static_cast<u32>(from_arg > 0 ? from_arg : 1);
+    bool ok = engine.prefill(ids.data(), first, err, sizeof(err));
     if (!ok) std::fprintf(stderr, "prefill failed: %s\n", err);
-    if (ok) ok = dump_pos(0);
-    for (u32 i = 1; ok && i < static_cast<u32>(ids.size()); ++i) {
+    if (ok && from_arg == 0) ok = dump_pos(0);
+    for (u32 i = first; ok && i < static_cast<u32>(ids.size()); ++i) {
         if (!engine.eval(ids[i], engine.position())) {
             std::fprintf(stderr, "eval failed at position %u\n", i);
             ok = false;
@@ -200,6 +233,6 @@ int main(int argc, char** argv) {
 
     if (out != stdout) std::fclose(out);
     if (!ok) return 1;
-    std::printf("wrote %zu positions x %d logits\n", ids.size(), topk);
+    std::printf("wrote %zu positions x %d logits\n", ids.size() - first, topk);
     return 0;
 }

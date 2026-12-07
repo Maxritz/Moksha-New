@@ -35,6 +35,50 @@ u64 fnv1a(u64 h, const void* p, size_t n) {
     return h;
 }
 
+// Numeric fingerprint: the top-k (token id, logprob rounded to 1e-4) at the same
+// steps the raw logits hash covers. The raw hash answers "did any bit move" --
+// the strict question a same_fp_as invariant asks. This one answers the useful
+// question when something did move: whether the numbers that decide the next
+// token moved, and by how much. Being logprob-based it is also invariant to a
+// constant shift of the logit vector, which a legal reduction reordering can
+// produce without changing a single probability.
+u64 fpn_step(u64 h, const f32* lg, u32 nv, u32 k) {
+    if (nv == 0 || k == 0) return h;
+    if (k > 16) k = 16;
+    f32 mx = lg[0];
+    for (u32 i = 1; i < nv; ++i) {
+        if (lg[i] > mx) mx = lg[i];
+    }
+    f64 s = 0.0;
+    for (u32 i = 0; i < nv; ++i) s += std::exp(static_cast<f64>(lg[i] - mx));
+    const f64 lse = static_cast<f64>(mx) + std::log(s);
+    // The k largest by value; k is tiny next to the vocabulary, so clarity beats
+    // the extra pass here.
+    u32 ids[16];
+    u32 got = 0;
+    for (u32 j = 0; j < k; ++j) {
+        u32 best = 0;
+        bool found = false;
+        for (u32 i = 0; i < nv; ++i) {
+            bool taken = false;
+            for (u32 p = 0; p < got; ++p) {
+                if (ids[p] == i) { taken = true; break; }
+            }
+            if (taken) continue;
+            if (!found || lg[i] > lg[best]) { best = i; found = true; }
+        }
+        if (!found) break;
+        ids[got++] = best;
+    }
+    for (u32 j = 0; j < got; ++j) {
+        const long long q = static_cast<long long>(
+            std::llround((static_cast<f64>(lg[ids[j]]) - lse) * 1e4));
+        h = fnv1a(h, &ids[j], sizeof(u32));
+        h = fnv1a(h, &q, sizeof(q));
+    }
+    return h;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -186,7 +230,9 @@ int main(int argc, char** argv) {
     const f64 prefill_s = moksha::now_s() - t0;
 
     u64 fp = 1469598103934665603ull;
+    u64 fpn = 1469598103934665603ull;
     fp = fnv1a(fp, e.logits(), sizeof(f32) * e.vocab());
+    fpn = fpn_step(fpn, e.logits(), e.vocab(), 8);
     const f64 t1 = moksha::now_s();
     int decoded = 0;
     std::vector<moksha::u32> picked;
@@ -197,6 +243,7 @@ int main(int argc, char** argv) {
         picked.push_back(next);
         if (!e.eval(next, e.position())) break;
         fp = fnv1a(fp, e.logits(), sizeof(f32) * e.vocab());
+        fpn = fpn_step(fpn, e.logits(), e.vocab(), 8);
         ++decoded;
     }
     const f64 decode_s = moksha::now_s() - t1;
@@ -240,18 +287,20 @@ int main(int argc, char** argv) {
                 static_cast<double>(e.stats().arena_bytes) / (1024.0 * 1024.0),
                 static_cast<double>(e.stats().kv_bytes) / (1024.0 * 1024.0), rss_mb,
                 peak_rss_mb);
-    std::printf("fingerprint %016llx | tokens", (unsigned long long)fp);
+    std::printf("fingerprint %016llx | fpnum %016llx | tokens",
+                (unsigned long long)fp, (unsigned long long)fpn);
     for (moksha::u32 t : picked) std::printf(" %u", t);
     std::printf("\n");
     std::printf(
         "{\"kind\":\"m0\",\"prefill_tok_s\":%.2f,\"decode_tok_s\":%.2f,\"arena_mb\":%.1f,"
-        "\"kv_mb\":%.1f,\"loads\":%llu,\"bytes\":%llu,\"fp\":\"%016llx\",\"misses\":%llu,"
+        "\"kv_mb\":%.1f,\"loads\":%llu,\"bytes\":%llu,\"fp\":\"%016llx\",\"fpn\":\"%016llx\",\"misses\":%llu,"
         "\"evictions\":%llu,\"rss_mb\":%.1f,\"peak_rss_mb\":%.1f}\n",
         n / (prefill_s > 0 ? prefill_s : 1.0), decoded / (decode_s > 0 ? decode_s : 1.0),
         static_cast<double>(e.stats().arena_bytes) / (1024.0 * 1024.0),
         static_cast<double>(e.stats().kv_bytes) / (1024.0 * 1024.0),
         (unsigned long long)st.loads.load(), (unsigned long long)st.bytes_read.load(),
-        (unsigned long long)fp, (unsigned long long)st.misses.load(),
+        (unsigned long long)fp, (unsigned long long)fpn,
+        (unsigned long long)st.misses.load(),
         (unsigned long long)st.evictions.load(), rss_mb, peak_rss_mb);
     return 0;
 }
