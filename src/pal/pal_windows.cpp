@@ -9,6 +9,8 @@
 #include <sys/stat.h>
 #include <windows.h>
 
+#include <psapi.h>  // after windows.h: it relies on WINBOOL/DWORD from there
+
 #include <cstring>
 
 namespace moksha::pal {
@@ -149,6 +151,16 @@ u64 mem_total_bytes() {
     ms.dwLength = sizeof(ms);
     if (!GlobalMemoryStatusEx(&ms)) return 0;
     return static_cast<u64>(ms.ullTotalPhys);
+}
+
+u64 peak_rss_bytes() {
+    PROCESS_MEMORY_COUNTERS pmc;
+    std::memset(&pmc, 0, sizeof(pmc));
+    if (!GetProcessMemoryInfo(GetCurrentProcess(), &pmc, sizeof(pmc))) return 0;
+    // Working set, not private bytes: mapped read-only model pages count, which
+    // is the point -- they are resident RAM whether or not the arena allocated
+    // them.
+    return static_cast<u64>(pmc.PeakWorkingSetSize);
 }
 
 u64 mem_available_bytes() {

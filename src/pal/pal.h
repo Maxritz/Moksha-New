@@ -40,6 +40,13 @@ bool advise_supported();
 u64 mem_total_bytes();
 u64 mem_available_bytes();
 
+// Peak resident set size of this process (high-water mark since start), in
+// bytes; 0 if the platform cannot report it. This is the OS's view, not an
+// arena's self-accounting: it includes mapped model pages that were actually
+// touched, KV growth and allocator overhead -- i.e. what the RAM budget the
+// whole design depends on actually has to hold.
+u64 peak_rss_bytes();
+
 // CPU ----------------------------------------------------------------------
 void cpu_relax();
 void sleep_us(u32 us);

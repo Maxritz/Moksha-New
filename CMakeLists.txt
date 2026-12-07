@@ -19,6 +19,11 @@ add_library(moksha STATIC ${MOKSHA_SRC})
 target_include_directories(moksha PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
 target_link_libraries(moksha PUBLIC Threads::Threads)
 
+# peak_rss_bytes() calls GetProcessMemoryInfo, which lives in psapi.
+if(WIN32)
+  target_link_libraries(moksha PUBLIC psapi)
+endif()
+
 # Internal headers are shared with the in-tree tools and tests only; external
 # consumers of the library see include/ (the C ABI) alone.
 add_library(moksha_internal INTERFACE)

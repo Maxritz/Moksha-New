@@ -6,6 +6,7 @@
 
 #include "core/telemetry.h"
 #include "core/topology.h"
+#include "pal/pal.h"
 #include "vm/engine.h"
 
 using moksha::f32;
@@ -222,18 +223,23 @@ int main(int argc, char** argv) {
                 reuse, (unsigned long long)es.reuse_hits, (unsigned long long)es.reuse_slots,
                 look, (unsigned long long)es.lookahead_hits,
                 (unsigned long long)es.lookahead_slots);
+    const double peak_rss_mb =
+        static_cast<double>(moksha::pal::peak_rss_bytes()) / (1024.0 * 1024.0);
+    std::printf("memory     arena %.1f MiB | kv %.1f MiB | peak rss %.1f MiB (process)\n",
+                static_cast<double>(e.stats().arena_bytes) / (1024.0 * 1024.0),
+                static_cast<double>(e.stats().kv_bytes) / (1024.0 * 1024.0), peak_rss_mb);
     std::printf("fingerprint %016llx | tokens", (unsigned long long)fp);
     for (moksha::u32 t : picked) std::printf(" %u", t);
     std::printf("\n");
     std::printf(
         "{\"kind\":\"m0\",\"prefill_tok_s\":%.2f,\"decode_tok_s\":%.2f,\"arena_mb\":%.1f,"
         "\"kv_mb\":%.1f,\"loads\":%llu,\"bytes\":%llu,\"fp\":\"%016llx\",\"misses\":%llu,"
-        "\"evictions\":%llu}\n",
+        "\"evictions\":%llu,\"peak_rss_mb\":%.1f}\n",
         n / (prefill_s > 0 ? prefill_s : 1.0), decoded / (decode_s > 0 ? decode_s : 1.0),
         static_cast<double>(e.stats().arena_bytes) / (1024.0 * 1024.0),
         static_cast<double>(e.stats().kv_bytes) / (1024.0 * 1024.0),
         (unsigned long long)st.loads.load(), (unsigned long long)st.bytes_read.load(),
         (unsigned long long)fp, (unsigned long long)st.misses.load(),
-        (unsigned long long)st.evictions.load());
+        (unsigned long long)st.evictions.load(), peak_rss_mb);
     return 0;
 }

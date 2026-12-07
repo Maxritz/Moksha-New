@@ -40,6 +40,11 @@ DEFAULTS = {
     "decode_tol": 0.12,
     "prefill_tol": 0.25,
     "mem_tol": 0.005,
+    # Peak process RSS is a high-water mark and measures within ~0.1% run to
+    # run, so this is ~30x the observed noise. It gates a ceiling, not a floor:
+    # memory shrinking is always fine, growing past the recorded peak is what
+    # breaks the RAM budget the design depends on.
+    "rss_tol": 0.02,
 }
 
 
@@ -118,7 +123,8 @@ def main():
 
     print(f"baseline {args.baseline}  ({len(entries)} entries, {args.reps} reps)")
     print(f"tolerances: decode {100*defaults['decode_tol']:.0f}%  "
-          f"prefill {100*defaults['prefill_tol']:.0f}%  mem {100*defaults['mem_tol']:.1f}%")
+          f"prefill {100*defaults['prefill_tol']:.0f}%  mem {100*defaults['mem_tol']:.1f}%  "
+          f"rss ceiling +{100*defaults['rss_tol']:.0f}%")
     print()
     header = f"{'entry':28} {'metric':9} {'baseline':>10} {'actual':>10} {'delta':>8}  result"
     print(header)
@@ -154,16 +160,21 @@ def main():
         fps = {r.get("fp") for r in reps}
         arenas = {round(float(r.get("arena_mb", 0.0)), 1) for r in reps}
         kvs = {round(float(r.get("kv_mb", 0.0)), 1) for r in reps}
+        # Not in the determinism set: a high-water mark can legitimately move by
+        # a page between reps, unlike fp/arena/kv.
+        rsses = {round(float(r.get("peak_rss_mb", 0.0)), 1) for r in reps}
 
         tol_decode = e.get("decode_tol", defaults["decode_tol"])
         tol_prefill = e.get("prefill_tol", defaults["prefill_tol"])
         tol_mem = e.get("mem_tol", defaults["mem_tol"])
+        tol_rss = e.get("rss_tol", defaults["rss_tol"])
 
         if args.update:
             e["prefill_tok_s"] = round(prefill, 2)
             e["decode_tok_s"] = round(decode, 2)
             e["arena_mb"] = round(max(arenas), 1)
             e["kv_mb"] = round(max(kvs), 1)
+            e["peak_rss_mb"] = round(max(rsses), 1)
             e["fp"] = sorted(f for f in fps if f)[0] if any(fps) else None
             e["recorded_with"] = args.bench
             det_ok = len(fps) == 1 and len(arenas) == 1 and len(kvs) == 1
@@ -173,7 +184,8 @@ def main():
             print(f"{name:28} {'record':9} {'':>10} "
                   f"{prefill:10.2f} {'':>8}  "
                   f"{'updated' if det_ok else 'FAIL (nondeterministic across reps)'} "
-                  f"(fp {e.get('fp')}, arena {e.get('arena_mb')}, kv {e.get('kv_mb')})")
+                  f"(fp {e.get('fp')}, arena {e.get('arena_mb')}, kv {e.get('kv_mb')}, "
+                  f"rss {e.get('peak_rss_mb')})")
             continue
 
         def gate(metric, actual, base, tol, exact=False):
@@ -198,6 +210,23 @@ def main():
             if not ok:
                 failures += 1
 
+        def gate_ceiling(metric, actual, base, tol):
+            """Upper bound only: shrinking is fine, growth past the recorded peak
+            by more than tol breaks the RAM budget this engine is built around."""
+            nonlocal failures
+            if base is None:
+                print(f"{name:28} {metric:9} {'(none)':>10} {actual:10.1f} {'':>8}  ok (unrecorded)")
+                return
+            if not actual:
+                print(f"{name:28} {metric:9} {base:10.1f} {'(missing)':>10} {'':>8}  FAIL")
+                failures += 1
+                return
+            ok = actual <= base * (1.0 + tol)
+            print(f"{name:28} {metric:9} {base:10.1f} {actual:10.1f} "
+                  f"{pct(actual, base):+7.2f}%  {'ok' if ok else 'FAIL (over ceiling)'}")
+            if not ok:
+                failures += 1
+
         def gate_mem(metric, actual, base, tol):
             nonlocal failures
             if base is None:
@@ -218,6 +247,7 @@ def main():
         gate("fp", next(iter(fps)), e.get("fp"), 0.0, exact=True)
         gate_mem("arena_mb", max(arenas), e.get("arena_mb"), tol_mem)
         gate_mem("kv_mb", max(kvs), e.get("kv_mb"), tol_mem)
+        gate_ceiling("peak_rss_mb", max(rsses), e.get("peak_rss_mb"), tol_rss)
         gate("decode", decode, e.get("decode_tok_s"), tol_decode)
         gate("prefill", prefill, e.get("prefill_tok_s"), tol_prefill)
         print()

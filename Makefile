@@ -22,7 +22,7 @@ ifeq ($(OS),Windows_NT)
 endif
 ifdef MOKSHA_WINDOWS
   EXEEXT := .exe
-  LDLIBS += -static
+  LDLIBS += -static -lpsapi
 endif
 
 SRCS := $(wildcard src/core/*.cpp) $(wildcard src/pal/*.cpp) $(wildcard src/gguf/*.cpp) \
