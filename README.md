@@ -10,7 +10,7 @@ Zero Python. Zero `ggml` / `llama.cpp` / PyTorch / ONNX Runtime code. Zero AVX-5
 
 | Target Tier | Baseline Silicon & Instruction Set | Usable RAM Budget | Storage & GPU Path |
 |---|---|---|---|
-| **<16 GB Laptops** *(Windows 11 / Linux)* | **Intel Core Ultra 5 135H** (Meteor Lake) & **235U** (Arrow Lake): Hybrid P + E + LPE cores, **AVX2 + FMA3 + F16C + 256-bit AVX-VNNI (`vpdpbusd`) + BMI2** *(strictly NO AVX-512, NO AMX)* | ~11.5–12.0 GB *(on 16 GB system)* | PCIe Gen4 NVMe (`io_uring` / Win32 `IoRing`) + UMA Zero-Copy **Intel Arc Xe-LPG / Xe-LPG+** (Vulkan 1.3) |
+| **<16 GB Laptops** *(Windows 11 / Linux)* | **Intel Core Ultra 5 135H** (Meteor Lake) & **235U** (Arrow Lake): Hybrid P + E + LPE cores, **AVX2 + FMA3 + F16C + BMI2** *(strictly NO AVX-512, NO AMX; AVX-VNNI is detected but never required)*. Also runs on **AMD Zen3** (AVX2+FMA3+F16C+BMI2, no VNNI) via the integer-dot kernels in `src/kernels/zen3_box.cpp` | ~11.5–12.0 GB *(on 16 GB system)* | PCIe Gen4 NVMe (`io_uring` / Win32 `IoRing`) + UMA Zero-Copy **Intel Arc Xe-LPG / Xe-LPG+** (Vulkan 1.3) |
 | **<12 GB Phones** *(Android / Linux ARM64)* | **ARMv8.2-A** NEON + `dotprod` (`sdot`/`udot`) + `fp16` + `vtbl` LUT baseline; runtime dispatch to **ARMv8.6/v9 `i8mm`** (`smmla`/`ummla`) | ~6.5–7.0 GB *(12 GB phone)* / ~3.0–3.5 GB *(8 GB phone)* | UFS 3.1 / 4.0 (`preadv` / `io_uring` + `POSIX_FADV_DONTNEED`) + UMA **Adreno / Immortalis / Mali** (Vulkan 1.3) |
 
 ---
@@ -18,15 +18,15 @@ Zero Python. Zero `ggml` / `llama.cpp` / PyTorch / ONNX Runtime code. Zero AVX-5
 ## Core Architectural Breakthroughs (Synthesized from `arxiv-ML-Techs`)
 
 1. **Dual-Regime Zero-Double-Buffering Expert Streaming (`Strata` + `SSD-LLaMA` + `Kraken-x` lessons):**
-   - **Regime A (Zero-Copy Mapped + `STRATA_IO_PREFETCH` Lookahead-2):** When the expert pool fits within ~1.35× free RAM, executes quantized `AVX-VNNI`/`NEON` kernels directly in-place over mapped GGUF pages warmed by 8 async `MADV_WILLNEED` threads — **zero `WARM` copy buffer, zero `memcpy`, 100% of free RAM holds unique experts**.
+   - **Regime A (Zero-Copy Mapped + `STRATA_IO_PREFETCH` Lookahead-2):** When the expert pool fits within ~1.35× free RAM, executes quantized AVX2 integer-dot kernels directly in-place over mapped GGUF pages warmed by 8 async `MADV_WILLNEED` threads — **zero `WARM` copy buffer, zero `memcpy`, 100% of free RAM holds unique experts**.
    - **Regime B (`O_DIRECT` / `FILE_FLAG_NO_BUFFERING` + `QD=24–48` Batched `io_uring`/`IoRing` DMA):** When models far exceed RAM, bypasses OS page cache (`0 B` duplicate cache) and coalesces scattered `(gate, up, down)` extents at high queue depth (`2.5–4.5 GB/s` vs `~590 MiB/s` at `QD=1`), backed by a 12 KiB L1-resident `uint16_t` slot table, next-use slot eviction (LFU fallback), and frozen prefill voting.
 2. **Bit-Identical Deterministic Routing & Paging (`PSR` `2610.34721`, `2607.28097`):**
    Splits the MoE cache into a pure mathematical **Logical Cache `L`** (driven by `Fate` adjacent-gate lookahead and `Pre-Attention` predictors) and a timing-only **Physical Store `P`**, paired with canonical ascending-`expert_id` FP32 reductions. Paged runs at 25% RAM produce **0-byte logit difference** vs. 100% RAM-resident runs (**Gate B**).
 3. **Phase-Bifurcated Execution + `MTP` / Suffix-Lookup Amortization (`PDScope`, `MoE-CORE`, `Strata`):**
-   - **Prefill (`N > 1`):** **Layer-Major Expert Sweep** buckets all prompt tokens by expert per layer — loading each active expert from flash **at most once for the entire prompt** and executing tiled AVX-VNNI / UMA Vulkan GEMMs.
+   - **Prefill (`N > 1`):** **Layer-Major Expert Sweep** buckets all prompt tokens by expert per layer — loading each active expert from flash **at most once for the entire prompt** and executing tiled AVX2 batch GEMMs.
    - **Decode (`N = 1..4`):** Flattens all `top_k` expert row blocks into one lock-free `(expert, 64-row)` work queue across all physical P+E cores, streams cold misses via `PREFETCHNTA`, and verifies 3–5 draft tokens per pass (**MTP head + context suffix lookup**) for a **1.6×–2.2× tok/s boost**.
 4. **Demoscene In-Register SIMD Microkernels (`Vec-LUT`, `T-MAC`, `PolyQ`, `BITCOS`):**
-   Quantizes input activations once per sub-layer (`Q8_K` + pre-summed zero-point offsets) and evaluates compressed GGUF weights directly in registers via **256-bit `vpdpbusd` (AVX-VNNI)** + **`vpshufb` 32-way nibble LUTs** on x86 and **`sdot`/`smmla` + `vqtbl1q` LUTs** on ARM64, with single-pass fused `Gate + Up + SwiGLU`.
+   Quantizes input activations once per sub-layer (`Q8_0` + pre-summed zero-point offsets) and evaluates compressed GGUF weights directly in registers via **AVX2 integer dot** (`vpmaddubsw` + `vpmaddwd`, no VNNI required) on x86 and **`sdot`/`smmla` + `vqtbl1q` LUTs** on ARM64, with single-pass fused `Gate + Up + SwiGLU`. The activation is quantized **once per GEMV** and shared across all thread tasks and all `k` experts (`box::quantize_q8_0_sums` + `box::gemv_q`), so parallel decode never re-quantizes the same vector.
 5. **SIMD-Vectorized `TurboQuant` (`turbo3`) + `Roto4` (`roto4` / `roto3`) KV Compression (Evolved from `Kraken-x`):**
    Seeded sign-flip + in-register Fast Walsh-Hadamard rotation (`<q, k> = <Rq, Rk>`, zero key/value unrotation during attention!) paired with **Gaussian $N(0,1)$ Lloyd-Max codebooks and block-RMS $\sigma$ scaling** (`3.56×` at `roto4`, `4.57×` at `roto3`, `5.12×` at `turbo3`), decoded in **1 `vpshufb` + 1 `vpdpbusd` cycle per 32 dims** — freeing **2.5–5.0 GB of RAM** directly into resident MoE expert slots!
 
@@ -377,7 +377,7 @@ instead of guessing. Nothing in this table is a small edit.
 | DeepSeek V2/V3/V4, Flint MoE | MLA absorbed attention (`q_lora`/`kv_lora`), V4 sparse-attention block, Flint block layout | refused at load |
 | split (2D) expert tensors | second expert-layout path in `expert_index` | packed-3D only; refused at load |
 | `io_uring` / `IoRing`, QD 24–48 | raw syscall ring, batched submission, `O_DIRECT` alignment | today `pread` + worker-parallel batches, which is why Regime B is copy-based |
-| AVX-VNNI `vpdpbusd` and AVX2 `vpshufb` LUT kernels | `gemv_vnni.cpp` / `gemv_lut_pshufb.cpp` for Q2_K/Q3_K/IQ plus K-quant SIMD generally | **this machine has AVX-VNNI silicon, so this is unblocked**; K-quants still run through the scalar oracle |
+| AVX-VNNI `vpdpbusd` kernels | `gemv_vnni.cpp` for Q2_K/Q3_K/IQ plus K-quant SIMD generally | optional accelerator only: the AVX2 integer-dot kernels in `src/kernels/zen3_box.cpp` already cover Q4_0/Q4_1/Q5_0/Q5_1/Q4_K/Q5_K/Q6_K/Q2_K/Q3_K, so Zen3 (no VNNI) runs the full K-quant set at 4.5–12.4 GMAC/s; VNNI would be a bonus on newer silicon, never a requirement |
 | ARM NEON `sdot`/`i8mm` kernels | a second kernel family behind the same dispatch table | no ARM machine here to gate it; x86-64 only for now |
 | Turbo3/Roto4 KV compression, MTP + suffix lookup, Layer-Major prefill, static bytecode VM, ARD directory, `.moksha.bp` packer, Vulkan | one subsystem each | KV is FP32; none of these have code |
 | chat templates, SentencePiece unigram encoder | template table + SPM encoder | SPM models fall back to greedy longest-match; the byte-level BPE path is fixture-tested but never diffed token-for-token against a reference encoder |

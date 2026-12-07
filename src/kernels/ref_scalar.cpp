@@ -2,10 +2,17 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <vector>
 
+#include "core/topology.h"
 #include "kernels/kernels.h"
 #include "kernels/iq_tables.h"
 #include "kernels/iq1s_grid.h"
+
+#if defined(__x86_64__) && !defined(_MSC_VER)
+#include <immintrin.h>
+#define MOKSHA_DOT_AVX2 1
+#endif
 
 namespace moksha::kern {
 
@@ -738,7 +745,41 @@ void gemv_q6_k_scalar(const void* w, const f32* x, f32* y, u32 rows, u32 cols) {
 
 }  // namespace
 
+#if defined(MOKSHA_DOT_AVX2)
+namespace {
+// AVX2 dot: 4 FMA chains (Zen3 FMA latency 4 needs >=4 to saturate 2 ports).
+// Per-function target attribute: this TU is built without -mavx2, and the
+// caller checks CPUID first, so non-AVX2 machines never execute it.
+__attribute__((target("avx2,fma"))) f32 dot_avx2(const f32* a, const f32* b, u32 n) {
+    __m256 a0 = _mm256_setzero_ps(), a1 = _mm256_setzero_ps();
+    __m256 a2 = _mm256_setzero_ps(), a3 = _mm256_setzero_ps();
+    u32 i = 0;
+    for (; i + 32 <= n; i += 32) {
+        a0 = _mm256_fmadd_ps(_mm256_loadu_ps(a + i), _mm256_loadu_ps(b + i), a0);
+        a1 = _mm256_fmadd_ps(_mm256_loadu_ps(a + i + 8), _mm256_loadu_ps(b + i + 8), a1);
+        a2 = _mm256_fmadd_ps(_mm256_loadu_ps(a + i + 16), _mm256_loadu_ps(b + i + 16), a2);
+        a3 = _mm256_fmadd_ps(_mm256_loadu_ps(a + i + 24), _mm256_loadu_ps(b + i + 24), a3);
+    }
+    for (; i + 8 <= n; i += 8)
+        a0 = _mm256_fmadd_ps(_mm256_loadu_ps(a + i), _mm256_loadu_ps(b + i), a0);
+    const __m256 tot = _mm256_add_ps(_mm256_add_ps(a0, a1), _mm256_add_ps(a2, a3));
+    __m128 lo = _mm256_castps256_ps128(tot);
+    __m128 hi = _mm256_extractf128_ps(tot, 1);
+    __m128 s = _mm_add_ps(lo, hi);
+    s = _mm_hadd_ps(s, s);
+    s = _mm_hadd_ps(s, s);
+    f32 acc = _mm_cvtss_f32(s);
+    for (; i < n; ++i) acc += a[i] * b[i];
+    return acc;
+}
+}  // namespace
+#endif
+
 f32 dot_f32(const f32* a, const f32* b, u32 n) {
+#if defined(MOKSHA_DOT_AVX2)
+    static const bool s_avx2 = cpu_has(kIsaAvx2) && cpu_has(kIsaFma);
+    if (s_avx2 && n >= 8) return dot_avx2(a, b, n);
+#endif
     f32 s0 = 0, s1 = 0, s2 = 0, s3 = 0;
     u32 i = 0;
     for (; i + 4 <= n; i += 4) {
@@ -1204,12 +1245,24 @@ void rope_inplace_yarn(f32* q, f32* k, u32 n_head, u32 n_head_kv, u32 head_dim, 
 void rope_inplace(f32* q, f32* k, u32 n_head, u32 n_head_kv, u32 head_dim, u32 pos,
                   f32 theta) {
     const u32 half = head_dim / 2;
+    // The rotation angles depend only on (i, pos, head_dim) — identical for
+    // every head. Compute cos/sin once per pair (was: pow+cos+sin per head
+    // per pair, i.e. ~40x redundant trig per token).
+    thread_local std::vector<f32> cs, sn;
+    if (cs.size() < half) {
+        cs.resize(half);
+        sn.resize(half);
+    }
+    for (u32 i = 0; i < half; ++i) {
+        const f32 inv = std::pow(theta, -2.0f * f32(i) / f32(head_dim));
+        const f32 ang = f32(pos) * inv;
+        cs[i] = std::cos(ang);
+        sn[i] = std::sin(ang);
+    }
     for (u32 h = 0; h < n_head; ++h) {
         f32* v = q + static_cast<u64>(h) * head_dim;
         for (u32 i = 0; i < half; ++i) {
-            const f32 inv = std::pow(theta, -2.0f * f32(i) / f32(head_dim));
-            const f32 ang = f32(pos) * inv;
-            const f32 c = std::cos(ang), s = std::sin(ang);
+            const f32 c = cs[i], s = sn[i];
             const f32 a = v[i], b = v[i + half];
             v[i] = a * c - b * s;
             v[i + half] = a * s + b * c;
@@ -1218,9 +1271,7 @@ void rope_inplace(f32* q, f32* k, u32 n_head, u32 n_head_kv, u32 head_dim, u32 p
     for (u32 h = 0; h < n_head_kv; ++h) {
         f32* v = k + static_cast<u64>(h) * head_dim;
         for (u32 i = 0; i < half; ++i) {
-            const f32 inv = std::pow(theta, -2.0f * f32(i) / f32(head_dim));
-            const f32 ang = f32(pos) * inv;
-            const f32 c = std::cos(ang), s = std::sin(ang);
+            const f32 c = cs[i], s = sn[i];
             const f32 a = v[i], b = v[i + half];
             v[i] = a * c - b * s;
             v[i + half] = a * s + b * c;

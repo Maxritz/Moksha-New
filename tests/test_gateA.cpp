@@ -66,6 +66,57 @@ void parity(const char* name, TensorType t, const void* w, const std::vector<f32
     check(d <= tol, msg);
 }
 
+// Parity for the integer-dot (Q8_0-activation) kernels: the error is the
+// activation quantization itself, bounded by 0.5 * d_x * sum|w| per row
+// (d_x = amax(x)/127). A layout bug gives ~100% error, so this bound still
+// catches every real bug while not flagging quantization noise.
+void parity_q(const char* name, TensorType t, const void* w, const std::vector<f32>& x,
+              u32 rows, u32 cols) {
+    std::vector<f32> ref(rows), got(rows);
+    kern::matvec_scalar(t, w, x.data(), ref.data(), rows, cols);
+    kern::matvec(t, w, x.data(), got.data(), rows, cols);
+    bool finite = true;
+    for (f32 v : ref) finite = finite && std::isfinite(v);
+    f32 amax = 0.0f;
+    for (f32 v : x) amax = std::fabs(v) > amax ? std::fabs(v) : amax;
+    const f32 dx = amax / 127.0f;
+    const u64 rb = type_row_bytes(t, cols);
+    f32 worst = 0.0f;
+    std::vector<f32> dq(cols);
+    for (u32 r = 0; r < rows; ++r) {
+        kern::dequant_row(t, static_cast<const u8*>(w) + static_cast<u64>(r) * rb, dq.data(),
+                          cols);
+        f32 s = 0.0f;
+        for (f32 v : dq) s += std::fabs(v);
+        worst = s > worst ? s : worst;
+    }
+    const f32 tol = 0.5f * dx * worst + 1e-3f * (1.0f + max_abs(ref));
+    const f32 d = max_diff(ref, got);
+    char msg[160];
+    std::snprintf(msg, sizeof(msg), "%s parity (max |diff| %.3g, tol %.3g)", name, d, tol);
+    check(finite, (std::string(name) + " finite").c_str());
+    check(d <= tol, msg);
+}
+
+// Exact layout check: with x = e_j the GEMV must return dequant_row[j]
+// bit-for-bit (one-hot quantizes exactly). Catches any nibble/bit-order bug
+// regardless of the random-data tolerance above.
+void layout(const char* name, TensorType t, const void* w, u32 cols) {
+    std::vector<f32> dq(cols);
+    kern::dequant_row(t, w, dq.data(), cols);
+    int bad = 0;
+    std::vector<f32> x(cols), y(1);
+    for (u32 j = 0; j < cols; ++j) {
+        std::fill(x.begin(), x.end(), 0.0f);
+        x[j] = 1.0f;
+        kern::matvec(t, w, x.data(), y.data(), 1, cols);
+        if (std::fabs(y[0] - dq[j]) > 1e-3f * (1.0f + std::fabs(dq[j]))) ++bad;
+    }
+    char msg[128];
+    std::snprintf(msg, sizeof(msg), "%s layout (one-hot bad %d/%u)", name, bad, cols);
+    check(bad == 0, msg);
+}
+
 }  // namespace
 
 int main() {
@@ -114,7 +165,8 @@ int main() {
                 }
             }
         }
-        parity("q4_0", TensorType::Q4_0, w.data(), x, rows, cols);
+        parity_q("q4_0", TensorType::Q4_0, w.data(), x, rows, cols);
+        layout("q4_0", TensorType::Q4_0, w.data(), cols);
     }
     {
         const u32 nb = cols / QK;
@@ -124,7 +176,31 @@ int main() {
             w[r].m = float_to_half(0.01f);
             for (u32 j = 0; j < QK / 2; ++j) w[r].qs[j] = static_cast<u8>(rng.next() & 0xFF);
         }
-        parity("q4_1", TensorType::Q4_1, w.data(), x, rows, cols);
+        parity_q("q4_1", TensorType::Q4_1, w.data(), x, rows, cols);
+        layout("q4_1", TensorType::Q4_1, w.data(), cols);
+    }
+    {
+        const u32 nb = cols / QK;
+        std::vector<block_q5_0> w(rows * nb);
+        for (u32 r = 0; r < rows * nb; ++r) {
+            w[r].d = float_to_half(0.03f);
+            for (u32 j = 0; j < 4; ++j) w[r].qh[j] = static_cast<u8>(rng.next() & 0xFF);
+            for (u32 j = 0; j < 16; ++j) w[r].qs[j] = static_cast<u8>(rng.next() & 0xFF);
+        }
+        parity_q("q5_0", TensorType::Q5_0, w.data(), x, rows, cols);
+        layout("q5_0", TensorType::Q5_0, w.data(), cols);
+    }
+    {
+        const u32 nb = cols / QK;
+        std::vector<block_q5_1> w(rows * nb);
+        for (u32 r = 0; r < rows * nb; ++r) {
+            w[r].d = float_to_half(0.03f);
+            w[r].m = float_to_half(0.01f);
+            for (u32 j = 0; j < 4; ++j) w[r].qh[j] = static_cast<u8>(rng.next() & 0xFF);
+            for (u32 j = 0; j < 16; ++j) w[r].qs[j] = static_cast<u8>(rng.next() & 0xFF);
+        }
+        parity_q("q5_1", TensorType::Q5_1, w.data(), x, rows, cols);
+        layout("q5_1", TensorType::Q5_1, w.data(), cols);
     }
     {
         const u32 nb = cols / QK2_0;
@@ -148,7 +224,7 @@ int main() {
             for (auto& s : w[r].scales) s = static_cast<u8>(rng.next() & 0xFF);
             for (auto& b : w[r].qs) b = static_cast<u8>(rng.next() & 0xFF);
         }
-        parity("q4_k", TensorType::Q4_K, w.data(), kx, krows, kcols);
+        parity_q("q4_k", TensorType::Q4_K, w.data(), kx, krows, kcols);
 
         std::vector<block_q6_K> w6(krows);
         for (u32 r = 0; r < krows; ++r) {
@@ -157,7 +233,7 @@ int main() {
             for (auto& b : w6[r].qh) b = static_cast<u8>(rng.next() & 0xFF);
             for (auto& s : w6[r].scales) s = static_cast<i8>(static_cast<int>(rng.next() % 41) - 20);
         }
-        parity("q6_k", TensorType::Q6_K, w6.data(), kx, krows, kcols);
+        parity_q("q6_k", TensorType::Q6_K, w6.data(), kx, krows, kcols);
 
         std::vector<block_q5_K> w5(krows);
         for (u32 r = 0; r < krows; ++r) {
@@ -167,7 +243,7 @@ int main() {
             for (auto& b : w5[r].qh) b = static_cast<u8>(rng.next() & 0xFF);
             for (auto& b : w5[r].qs) b = static_cast<u8>(rng.next() & 0xFF);
         }
-        parity("q5_k", TensorType::Q5_K, w5.data(), kx, krows, kcols);
+        parity_q("q5_k", TensorType::Q5_K, w5.data(), kx, krows, kcols);
 
         std::vector<block_q2_K> w2(krows);
         for (u32 r = 0; r < krows; ++r) {
@@ -176,7 +252,47 @@ int main() {
             for (auto& s : w2[r].scales) s = static_cast<u8>(rng.next() & 0xFF);
             for (auto& b : w2[r].qs) b = static_cast<u8>(rng.next() & 0xFF);
         }
-        parity("q2_k", TensorType::Q2_K, w2.data(), kx, krows, kcols);
+        parity_q("q2_k", TensorType::Q2_K, w2.data(), kx, krows, kcols);
+
+        std::vector<block_q3_K> w3(krows);
+        for (u32 r = 0; r < krows; ++r) {
+            w3[r].d = float_to_half(0.01f);
+            for (auto& b : w3[r].hmask) b = static_cast<u8>(rng.next() & 0xFF);
+            for (auto& b : w3[r].qs) b = static_cast<u8>(rng.next() & 0xFF);
+            for (auto& s : w3[r].scales) s = static_cast<u8>(rng.next() & 0xFF);
+        }
+        parity_q("q3_k", TensorType::Q3_K, w3.data(), kx, krows, kcols);
+
+        // Exact layout (one-hot) for every integer-dot format.
+        layout("q4_k", TensorType::Q4_K, w.data(), kcols);
+        layout("q5_k", TensorType::Q5_K, w5.data(), kcols);
+        layout("q6_k", TensorType::Q6_K, w6.data(), kcols);
+        layout("q2_k", TensorType::Q2_K, w2.data(), kcols);
+        layout("q3_k", TensorType::Q3_K, w3.data(), kcols);
+
+        // Pre-quantized path (engine decode): quantize once, GEMV in chunks.
+        {
+            std::vector<block_q8_0> xq(kcols / QK);
+            std::vector<i32> sums(kcols / 16);
+            kern::box::quantize_q8_0_sums(kx.data(), xq.data(), sums.data(), kcols);
+            std::vector<f32> got(krows), ref(krows);
+            kern::matvec_scalar(TensorType::Q4_K, w.data(), kx.data(), ref.data(), krows, kcols);
+            bool ok = true;
+            for (u32 r0 = 0; r0 < krows; r0 += 2) {
+                const u32 nr = (krows - r0 < 2) ? (krows - r0) : 2;
+                ok = kern::box::gemv_q(TensorType::Q4_K,
+                                       reinterpret_cast<const u8*>(w.data()) +
+                                           static_cast<u64>(r0) * sizeof(block_q4_K),
+                                       xq.data(), sums.data(), got.data() + r0, nr, kcols) &&
+                     ok;
+            }
+            check(ok, "gemv_q chunked handled");
+            const f32 d = max_diff(ref, got);
+            check(d < 0.5f * (0.5f / 127.0f) * 2000.0f + 0.05f, "gemv_q chunked parity");
+            check(!kern::box::gemv_q(TensorType::F32, w.data(), xq.data(), sums.data(),
+                                     got.data(), 1, kcols),
+                  "gemv_q refuses F32");
+        }
 
         const u32 iq_nb = kcols / QK;   // 256/32 = 8 blocks per row
         std::vector<block_iq4_nl> wi(krows * iq_nb);
