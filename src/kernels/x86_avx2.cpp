@@ -1,15 +1,16 @@
 // MOKSHA — x86-64 AVX2/FMA kernels.
 //
-// 256-bit only. AVX-512 is detected but never emitted: the target envelope
-// (Meteor/Arrow Lake 135H/235U) has no AVX-512 and downclocks on server parts.
-// K-quant GEMV stays on the scalar oracle for now; f32/f16/bf16/Q8_0/Q4_0 use
-// these routines.
+// AVX2/FMA is the portable baseline. A separately target-attributed AVX-512F
+// PTQ1_0 specialization is selected only when CPUID and OS ZMM-state checks pass;
+// it uses no AVX-VNNI. Other formats remain on AVX2/Zen3 or scalar kernels.
+// K-quant GEMV stays on the scalar oracle for now.
 // MSVC defines _M_X64 and never __x86_64__, but these kernels must exist on
 // that target too: dispatch.cpp calls them unconditionally from the library.
 #if defined(__x86_64__) || defined(_M_X64)
 
 #include <immintrin.h>
 
+#include <array>
 #include <cmath>
 
 #include "kernels/kernels.h"
@@ -597,6 +598,574 @@ MOKSHA_AVX2 void gemv_q1_0(const void* w, const f32* x, f32* y, u32 rows, u32 co
             }
         }
         y[r] = hsum256(acc);
+    }
+}
+
+// PTQ1_0 (Bonsai/Prism) stores five ternary digits per byte. Pack the
+// decoded trits into a tiny dword LUT and use AVX2 gathers to unpack eight
+// source bytes at once. Direct vector FMA avoids scalar dequantization and the
+// 128-float temporary used by the generic reference. No AVX-VNNI instructions.
+MOKSHA_AVX2 void gemv_ptq1_0(const void* w, const f32* x, f32* y, u32 rows, u32 cols) {
+    static const auto packed_trits = [] {
+        std::array<i32, 256> lut{};
+        constexpr u32 pow3[5] = {1, 3, 9, 27, 81};
+        for (u32 byte = 0; byte < 256; ++byte) {
+            for (u32 t = 0; t < 5; ++t) {
+                const u8 digit = static_cast<u8>((static_cast<u8>(byte * pow3[t]) * 3) >> 8);
+                lut[byte] |= static_cast<i32>(digit) << (2 * t);
+            }
+        }
+        return lut;
+    }();
+    const block_ptq1_0* W = static_cast<const block_ptq1_0*>(w);
+    const u32 nb = cols / 128;
+    const __m256i mask3 = _mm256_set1_epi32(3);
+    const __m256i one = _mm256_set1_epi32(1);
+    for (u32 r = 0; r < rows; ++r) {
+        const block_ptq1_0* row = W + static_cast<u64>(r) * nb;
+        __m256 a0 = _mm256_setzero_ps(), a1 = _mm256_setzero_ps();
+        __m256 a2 = _mm256_setzero_ps(), a3 = _mm256_setzero_ps();
+        f32 tail = 0.0f;
+        for (u32 b = 0; b < nb; ++b) {
+            const f32 d = half_to_float(row[b].d);
+            const __m256 dv = _mm256_set1_ps(d);
+            const f32* xb = x + static_cast<u64>(b) * 128;
+            // qs[0..15]: two eight-byte gathers, each yielding five contiguous
+            // eight-weight vectors at x offsets 16*t + {0,8}.
+            for (u32 half = 0; half < 2; ++half) {
+                const __m128i raw = _mm_loadl_epi64(
+                    reinterpret_cast<const __m128i*>(row[b].qs + half * 8));
+                const __m256i indices = _mm256_cvtepu8_epi32(raw);
+                const __m256i codes = _mm256_i32gather_epi32(packed_trits.data(), indices, 4);
+                for (u32 t = 0; t < 5; ++t) {
+                    const __m256i q = _mm256_sub_epi32(
+                        _mm256_and_si256(_mm256_srli_epi32(codes, 2 * t), mask3), one);
+                    const __m256 wt = _mm256_mul_ps(_mm256_cvtepi32_ps(q), dv);
+                    __m256* acc = (t & 3u) == 0 ? &a0 : (t & 3u) == 1 ? &a1 :
+                                  (t & 3u) == 2 ? &a2 : &a3;
+                    *acc = _mm256_fmadd_ps(wt, _mm256_loadu_ps(xb + 16 * t + 8 * half), *acc);
+                }
+            }
+            // qs[16..23]: five eight-weight vectors at x offsets 80 + 8*t.
+            const __m128i raw = _mm_loadl_epi64(
+                reinterpret_cast<const __m128i*>(row[b].qs + 16));
+            const __m256i indices = _mm256_cvtepu8_epi32(raw);
+            const __m256i codes = _mm256_i32gather_epi32(packed_trits.data(), indices, 4);
+            for (u32 t = 0; t < 5; ++t) {
+                const __m256i q = _mm256_sub_epi32(
+                    _mm256_and_si256(_mm256_srli_epi32(codes, 2 * t), mask3), one);
+                const __m256 wt = _mm256_mul_ps(_mm256_cvtepi32_ps(q), dv);
+                __m256* acc = (t & 3u) == 0 ? &a0 : (t & 3u) == 1 ? &a1 :
+                              (t & 3u) == 2 ? &a2 : &a3;
+                *acc = _mm256_fmadd_ps(wt, _mm256_loadu_ps(xb + 80 + 8 * t), *acc);
+            }
+            // qh[0..1] encode the final eight values in pairs.
+            for (u32 h = 0; h < 2; ++h) {
+                const i32 packed = packed_trits[row[b].qh[h]];
+                for (u32 t = 0; t < 4; ++t) {
+                    const f32 q = static_cast<f32>(((packed >> (2 * t)) & 3) - 1);
+                    tail += (q * d) * xb[120 + h + 2 * t];
+                }
+            }
+        }
+        y[r] = hsum256(_mm256_add_ps(_mm256_add_ps(a0, a1), _mm256_add_ps(a2, a3))) + tail;
+    }
+}
+
+
+
+#if !defined(_MSC_VER)
+#if defined(__GNUC__) && !defined(__clang__)
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wmaybe-uninitialized"  // GCC AVX-512 intrinsic passthrough false positive
+#endif
+// Optional AVX-512F/FMA widening for PTQ1_0. This uses only AVX-512F gathers,
+// shifts, conversions, and FMA; no AVX-VNNI instruction is emitted. Keep the
+// AVX2 implementation as the portable fallback because many target CPUs do not
+// expose AVX-512 and some server SKUs downclock under wide vectors.
+__attribute__((target("avx512f,avx2,fma")))
+void gemv_ptq1_0_avx512(const void* w, const f32* x, f32* y, u32 rows, u32 cols) {
+    static const auto packed_trits = [] {
+        std::array<i32, 256> lut{};
+        constexpr u32 pow3[5] = {1, 3, 9, 27, 81};
+        for (u32 byte = 0; byte < 256; ++byte)
+            for (u32 t = 0; t < 5; ++t) {
+                const u8 digit = static_cast<u8>((static_cast<u8>(byte * pow3[t]) * 3) >> 8);
+                lut[byte] |= static_cast<i32>(digit) << (2 * t);
+            }
+        return lut;
+    }();
+    const block_ptq1_0* W = static_cast<const block_ptq1_0*>(w);
+    const u32 nb = cols / 128;
+    const __m512i mask3_512 = _mm512_set1_epi32(3);
+    const __m512i one_512 = _mm512_set1_epi32(1);
+    const __m256i mask3_256 = _mm256_set1_epi32(3);
+    const __m256i one_256 = _mm256_set1_epi32(1);
+    for (u32 r = 0; r < rows; ++r) {
+        const block_ptq1_0* row = W + static_cast<u64>(r) * nb;
+        __m512 a0 = _mm512_setzero_ps(), a1 = _mm512_setzero_ps();
+        __m512 a2 = _mm512_setzero_ps(), a3 = _mm512_setzero_ps();
+        __m256 b0 = _mm256_setzero_ps(), b1 = _mm256_setzero_ps();
+        __m256 b2 = _mm256_setzero_ps(), b3 = _mm256_setzero_ps();
+        f32 tail = 0.0f;
+        for (u32 b = 0; b < nb; ++b) {
+            const f32 d = half_to_float(row[b].d);
+            const __m512 dv512 = _mm512_set1_ps(d);
+            const __m256 dv256 = _mm256_set1_ps(d);
+            const f32* xb = x + static_cast<u64>(b) * 128;
+            // qs[0..15] map to one 16-value activation span for each trit digit.
+            const __m128i raw16 = _mm_loadu_si128(
+                reinterpret_cast<const __m128i*>(row[b].qs));
+            const __m512i idx16 = _mm512_cvtepu8_epi32(raw16);
+            const __m512i codes16 = _mm512_i32gather_epi32(idx16, packed_trits.data(), 4);
+            for (u32 t = 0; t < 5; ++t) {
+                const __m512i q = _mm512_sub_epi32(
+                    _mm512_and_si512(_mm512_srli_epi32(codes16, 2 * t), mask3_512), one_512);
+                const __m512 wt = _mm512_mul_ps(_mm512_cvtepi32_ps(q), dv512);
+                __m512* acc = (t & 3u) == 0 ? &a0 : (t & 3u) == 1 ? &a1 :
+                              (t & 3u) == 2 ? &a2 : &a3;
+                *acc = _mm512_fmadd_ps(wt, _mm512_loadu_ps(xb + 16 * t), *acc);
+            }
+            // qs[16..23] encode the final 40 values, handled in AVX2-width groups.
+            const __m128i raw8 = _mm_loadl_epi64(
+                reinterpret_cast<const __m128i*>(row[b].qs + 16));
+            const __m256i idx8 = _mm256_cvtepu8_epi32(raw8);
+            const __m256i codes8 = _mm256_i32gather_epi32(packed_trits.data(), idx8, 4);
+            for (u32 t = 0; t < 5; ++t) {
+                const __m256i q = _mm256_sub_epi32(
+                    _mm256_and_si256(_mm256_srli_epi32(codes8, 2 * t), mask3_256), one_256);
+                const __m256 wt = _mm256_mul_ps(_mm256_cvtepi32_ps(q), dv256);
+                __m256* acc = (t & 3u) == 0 ? &b0 : (t & 3u) == 1 ? &b1 :
+                              (t & 3u) == 2 ? &b2 : &b3;
+                *acc = _mm256_fmadd_ps(wt, _mm256_loadu_ps(xb + 80 + 8 * t), *acc);
+            }
+            for (u32 h = 0; h < 2; ++h) {
+                const i32 packed = packed_trits[row[b].qh[h]];
+                for (u32 t = 0; t < 4; ++t) {
+                    const f32 q = static_cast<f32>(((packed >> (2 * t)) & 3) - 1);
+                    tail += (q * d) * xb[120 + h + 2 * t];
+                }
+            }
+        }
+        const __m512 sum512 = _mm512_add_ps(_mm512_add_ps(a0, a1), _mm512_add_ps(a2, a3));
+        const __m256 sum256 = _mm256_add_ps(_mm256_add_ps(b0, b1), _mm256_add_ps(b2, b3));
+        y[r] = _mm512_reduce_add_ps(sum512) + hsum256(sum256) + tail;
+    }
+}
+
+
+// Two-output-row GEMV variant. Interleaves independent rows so packed-weight
+// gathers and FMA chains can overlap instead of waiting through one row at a
+// time. This is still exact PTQ1 arithmetic and uses no VNNI.
+__attribute__((target("avx512f,avx2,fma")))
+void gemv_ptq1_0_avx512_r2(const void* w, const f32* x, f32* y, u32 rows, u32 cols) {
+    static const auto packed_trits = [] {
+        std::array<i32, 256> lut{};
+        constexpr u32 pow3[5] = {1, 3, 9, 27, 81};
+        for (u32 byte = 0; byte < 256; ++byte)
+            for (u32 t = 0; t < 5; ++t) {
+                const u8 digit = static_cast<u8>((static_cast<u8>(byte * pow3[t]) * 3) >> 8);
+                lut[byte] |= static_cast<i32>(digit) << (2 * t);
+            }
+        return lut;
+    }();
+    const block_ptq1_0* W = static_cast<const block_ptq1_0*>(w);
+    const u32 nb = cols / 128;
+    const __m512i mask3_512 = _mm512_set1_epi32(3), one_512 = _mm512_set1_epi32(1);
+    const __m256i mask3_256 = _mm256_set1_epi32(3), one_256 = _mm256_set1_epi32(1);
+    u32 r = 0;
+    for (; r + 1 < rows; r += 2) {
+        const block_ptq1_0* row0 = W + static_cast<u64>(r) * nb;
+        const block_ptq1_0* row1 = row0 + nb;
+        __m512 a0 = _mm512_setzero_ps(), a1 = _mm512_setzero_ps();
+        __m512 a2 = _mm512_setzero_ps(), a3 = _mm512_setzero_ps();
+        __m512 b0 = _mm512_setzero_ps(), b1 = _mm512_setzero_ps();
+        __m512 b2 = _mm512_setzero_ps(), b3 = _mm512_setzero_ps();
+        __m256 c0 = _mm256_setzero_ps(), c1 = _mm256_setzero_ps();
+        __m256 c2 = _mm256_setzero_ps(), c3 = _mm256_setzero_ps();
+        __m256 d0 = _mm256_setzero_ps(), d1 = _mm256_setzero_ps();
+        __m256 d2 = _mm256_setzero_ps(), d3 = _mm256_setzero_ps();
+        f32 tail0 = 0.0f, tail1 = 0.0f;
+        for (u32 block = 0; block < nb; ++block) {
+            const f32 scale0 = half_to_float(row0[block].d);
+            const f32 scale1 = half_to_float(row1[block].d);
+            const __m512 dv0 = _mm512_set1_ps(scale0), dv1 = _mm512_set1_ps(scale1);
+            const __m256 sv0 = _mm256_set1_ps(scale0), sv1 = _mm256_set1_ps(scale1);
+            const f32* xb = x + static_cast<u64>(block) * 128;
+            const __m128i raw0 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(row0[block].qs));
+            const __m128i raw1 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(row1[block].qs));
+            const __m512i codes0 = _mm512_i32gather_epi32(
+                _mm512_cvtepu8_epi32(raw0), packed_trits.data(), 4);
+            const __m512i codes1 = _mm512_i32gather_epi32(
+                _mm512_cvtepu8_epi32(raw1), packed_trits.data(), 4);
+            for (u32 t = 0; t < 5; ++t) {
+                const __m512i q0 = _mm512_sub_epi32(
+                    _mm512_and_si512(_mm512_srli_epi32(codes0, 2 * t), mask3_512), one_512);
+                const __m512i q1 = _mm512_sub_epi32(
+                    _mm512_and_si512(_mm512_srli_epi32(codes1, 2 * t), mask3_512), one_512);
+                const __m512 w0 = _mm512_mul_ps(_mm512_cvtepi32_ps(q0), dv0);
+                const __m512 w1 = _mm512_mul_ps(_mm512_cvtepi32_ps(q1), dv1);
+                const __m512 xv = _mm512_loadu_ps(xb + 16 * t);
+                __m512* aa = (t & 3u) == 0 ? &a0 : (t & 3u) == 1 ? &a1 :
+                             (t & 3u) == 2 ? &a2 : &a3;
+                __m512* bb = (t & 3u) == 0 ? &b0 : (t & 3u) == 1 ? &b1 :
+                             (t & 3u) == 2 ? &b2 : &b3;
+                *aa = _mm512_fmadd_ps(w0, xv, *aa);
+                *bb = _mm512_fmadd_ps(w1, xv, *bb);
+            }
+            const __m128i raw8_0 = _mm_loadl_epi64(reinterpret_cast<const __m128i*>(row0[block].qs + 16));
+            const __m128i raw8_1 = _mm_loadl_epi64(reinterpret_cast<const __m128i*>(row1[block].qs + 16));
+            const __m256i codes8_0 = _mm256_i32gather_epi32(
+                packed_trits.data(), _mm256_cvtepu8_epi32(raw8_0), 4);
+            const __m256i codes8_1 = _mm256_i32gather_epi32(
+                packed_trits.data(), _mm256_cvtepu8_epi32(raw8_1), 4);
+            for (u32 t = 0; t < 5; ++t) {
+                const __m256i q0 = _mm256_sub_epi32(
+                    _mm256_and_si256(_mm256_srli_epi32(codes8_0, 2 * t), mask3_256), one_256);
+                const __m256i q1 = _mm256_sub_epi32(
+                    _mm256_and_si256(_mm256_srli_epi32(codes8_1, 2 * t), mask3_256), one_256);
+                const __m256 w0 = _mm256_mul_ps(_mm256_cvtepi32_ps(q0), sv0);
+                const __m256 w1 = _mm256_mul_ps(_mm256_cvtepi32_ps(q1), sv1);
+                const __m256 xv = _mm256_loadu_ps(xb + 80 + 8 * t);
+                __m256* cc = (t & 3u) == 0 ? &c0 : (t & 3u) == 1 ? &c1 :
+                             (t & 3u) == 2 ? &c2 : &c3;
+                __m256* dd = (t & 3u) == 0 ? &d0 : (t & 3u) == 1 ? &d1 :
+                             (t & 3u) == 2 ? &d2 : &d3;
+                *cc = _mm256_fmadd_ps(w0, xv, *cc);
+                *dd = _mm256_fmadd_ps(w1, xv, *dd);
+            }
+            for (u32 h = 0; h < 2; ++h) {
+                const i32 p0 = packed_trits[row0[block].qh[h]];
+                const i32 p1 = packed_trits[row1[block].qh[h]];
+                for (u32 t = 0; t < 4; ++t) {
+                    const f32 q0 = static_cast<f32>(((p0 >> (2 * t)) & 3) - 1) * scale0;
+                    const f32 q1 = static_cast<f32>(((p1 >> (2 * t)) & 3) - 1) * scale1;
+                    const u32 xi = 120 + h + 2 * t;
+                    tail0 += q0 * xb[xi];
+                    tail1 += q1 * xb[xi];
+                }
+            }
+        }
+        const __m512 sum0 = _mm512_add_ps(_mm512_add_ps(a0, a1), _mm512_add_ps(a2, a3));
+        const __m512 sum1 = _mm512_add_ps(_mm512_add_ps(b0, b1), _mm512_add_ps(b2, b3));
+        const __m256 tailv0 = _mm256_add_ps(_mm256_add_ps(c0, c1), _mm256_add_ps(c2, c3));
+        const __m256 tailv1 = _mm256_add_ps(_mm256_add_ps(d0, d1), _mm256_add_ps(d2, d3));
+        y[r] = _mm512_reduce_add_ps(sum0) + hsum256(tailv0) + tail0;
+        y[r + 1] = _mm512_reduce_add_ps(sum1) + hsum256(tailv1) + tail1;
+    }
+    if (r < rows)
+        gemv_ptq1_0_avx512(static_cast<const u8*>(w) + static_cast<u64>(r) * nb * sizeof(block_ptq1_0),
+                           x, y + r, 1, cols);
+}
+
+// Two-token AVX-512F PTQ1 tile. The 16-byte packed trit stream becomes five
+// 16-lane vectors, reused for both activations; the final 40 weights retain an
+// AVX2 tail. This reduces decode/instruction overhead for long prefill batches.
+__attribute__((target("avx512f,avx2,fma")))
+void gemm_ptq1_0_avx512(const void* w, const f32* x, f32* y, u32 rows, u32 cols,
+                        u32 n_tokens, u32 row0, u32 ystride) {
+    static const auto packed_trits = [] {
+        std::array<i32, 256> lut{};
+        constexpr u32 pow3[5] = {1, 3, 9, 27, 81};
+        for (u32 byte = 0; byte < 256; ++byte)
+            for (u32 t = 0; t < 5; ++t) {
+                const u8 digit = static_cast<u8>((static_cast<u8>(byte * pow3[t]) * 3) >> 8);
+                lut[byte] |= static_cast<i32>(digit) << (2 * t);
+            }
+        return lut;
+    }();
+    const block_ptq1_0* W = static_cast<const block_ptq1_0*>(w);
+    const u32 nb = cols / 128;
+    const __m512i mask3_512 = _mm512_set1_epi32(3);
+    const __m512i one_512 = _mm512_set1_epi32(1);
+    const __m256i mask3_256 = _mm256_set1_epi32(3);
+    const __m256i one_256 = _mm256_set1_epi32(1);
+    for (u32 r = 0; r < rows; ++r) {
+        const block_ptq1_0* row = W + static_cast<u64>(r) * nb;
+        for (u32 t0 = 0; t0 < n_tokens; t0 += 2) {
+            const bool has_t1 = t0 + 1 < n_tokens;
+            const f32* x0 = x + static_cast<u64>(t0) * cols;
+            const f32* x1 = has_t1 ? x0 + cols : nullptr;
+            __m512 a0 = _mm512_setzero_ps(), a1 = _mm512_setzero_ps();
+            __m512 a2 = _mm512_setzero_ps(), a3 = _mm512_setzero_ps();
+            __m512 b0 = _mm512_setzero_ps(), b1 = _mm512_setzero_ps();
+            __m512 b2 = _mm512_setzero_ps(), b3 = _mm512_setzero_ps();
+            __m256 c0 = _mm256_setzero_ps(), c1 = _mm256_setzero_ps();
+            __m256 c2 = _mm256_setzero_ps(), c3 = _mm256_setzero_ps();
+            __m256 d0 = _mm256_setzero_ps(), d1 = _mm256_setzero_ps();
+            __m256 d2 = _mm256_setzero_ps(), d3 = _mm256_setzero_ps();
+            f32 tail0 = 0.0f, tail1 = 0.0f;
+            for (u32 block = 0; block < nb; ++block) {
+                const f32 scale = half_to_float(row[block].d);
+                const __m512 scale512 = _mm512_set1_ps(scale);
+                const __m256 scale256 = _mm256_set1_ps(scale);
+                const f32* xb0 = x0 + static_cast<u64>(block) * 128;
+                const f32* xb1 = has_t1 ? x1 + static_cast<u64>(block) * 128 : nullptr;
+                const __m128i raw16 = _mm_loadu_si128(
+                    reinterpret_cast<const __m128i*>(row[block].qs));
+                const __m512i idx16 = _mm512_cvtepu8_epi32(raw16);
+                const __m512i codes16 = _mm512_i32gather_epi32(idx16, packed_trits.data(), 4);
+                for (u32 t = 0; t < 5; ++t) {
+                    const __m512i q = _mm512_sub_epi32(
+                        _mm512_and_si512(_mm512_srli_epi32(codes16, 2 * t), mask3_512), one_512);
+                    const __m512 wt = _mm512_mul_ps(_mm512_cvtepi32_ps(q), scale512);
+                    __m512* aa = (t & 3u) == 0 ? &a0 : (t & 3u) == 1 ? &a1 :
+                                 (t & 3u) == 2 ? &a2 : &a3;
+                    *aa = _mm512_fmadd_ps(wt, _mm512_loadu_ps(xb0 + 16 * t), *aa);
+                    if (has_t1) {
+                        __m512* bb = (t & 3u) == 0 ? &b0 : (t & 3u) == 1 ? &b1 :
+                                     (t & 3u) == 2 ? &b2 : &b3;
+                        *bb = _mm512_fmadd_ps(wt, _mm512_loadu_ps(xb1 + 16 * t), *bb);
+                    }
+                }
+                const __m128i raw8 = _mm_loadl_epi64(
+                    reinterpret_cast<const __m128i*>(row[block].qs + 16));
+                const __m256i idx8 = _mm256_cvtepu8_epi32(raw8);
+                const __m256i codes8 = _mm256_i32gather_epi32(packed_trits.data(), idx8, 4);
+                for (u32 t = 0; t < 5; ++t) {
+                    const __m256i q = _mm256_sub_epi32(
+                        _mm256_and_si256(_mm256_srli_epi32(codes8, 2 * t), mask3_256), one_256);
+                    const __m256 wt = _mm256_mul_ps(_mm256_cvtepi32_ps(q), scale256);
+                    __m256* cc = (t & 3u) == 0 ? &c0 : (t & 3u) == 1 ? &c1 :
+                                 (t & 3u) == 2 ? &c2 : &c3;
+                    *cc = _mm256_fmadd_ps(wt, _mm256_loadu_ps(xb0 + 80 + 8 * t), *cc);
+                    if (has_t1) {
+                        __m256* dd = (t & 3u) == 0 ? &d0 : (t & 3u) == 1 ? &d1 :
+                                     (t & 3u) == 2 ? &d2 : &d3;
+                        *dd = _mm256_fmadd_ps(wt, _mm256_loadu_ps(xb1 + 80 + 8 * t), *dd);
+                    }
+                }
+                for (u32 h = 0; h < 2; ++h) {
+                    const i32 packed = packed_trits[row[block].qh[h]];
+                    for (u32 t = 0; t < 4; ++t) {
+                        const f32 qscale = static_cast<f32>(((packed >> (2 * t)) & 3) - 1) * scale;
+                        tail0 += qscale * xb0[120 + h + 2 * t];
+                        if (has_t1) tail1 += qscale * xb1[120 + h + 2 * t];
+                    }
+                }
+            }
+            const __m512 sum0_512 = _mm512_add_ps(_mm512_add_ps(a0, a1), _mm512_add_ps(a2, a3));
+            const __m256 sum0_256 = _mm256_add_ps(_mm256_add_ps(c0, c1), _mm256_add_ps(c2, c3));
+            y[static_cast<u64>(t0) * ystride + row0 + r] =
+                _mm512_reduce_add_ps(sum0_512) + hsum256(sum0_256) + tail0;
+            if (has_t1) {
+                const __m512 sum1_512 = _mm512_add_ps(_mm512_add_ps(b0, b1), _mm512_add_ps(b2, b3));
+                const __m256 sum1_256 = _mm256_add_ps(_mm256_add_ps(d0, d1), _mm256_add_ps(d2, d3));
+                y[static_cast<u64>(t0 + 1) * ystride + row0 + r] =
+                    _mm512_reduce_add_ps(sum1_512) + hsum256(sum1_256) + tail1;
+            }
+        }
+    }
+}
+
+// Four-token tile variant for benchmarking/dispatch. Four independent FMA
+// chains hide the AVX-512 latency while each decoded ternary vector is reused
+// across four prompt activations. The two-token kernel above remains available
+// as a fallback on workloads/CPUs where a wider tile is not favorable.
+__attribute__((target("avx512f,avx2,fma")))
+void gemm_ptq1_0_avx512_t4(const void* w, const f32* x, f32* y, u32 rows, u32 cols,
+                           u32 n_tokens, u32 row0, u32 ystride) {
+    static const auto packed_trits = [] {
+        std::array<i32, 256> lut{};
+        constexpr u32 pow3[5] = {1, 3, 9, 27, 81};
+        for (u32 byte = 0; byte < 256; ++byte)
+            for (u32 t = 0; t < 5; ++t) {
+                const u8 digit = static_cast<u8>((static_cast<u8>(byte * pow3[t]) * 3) >> 8);
+                lut[byte] |= static_cast<i32>(digit) << (2 * t);
+            }
+        return lut;
+    }();
+    const block_ptq1_0* W = static_cast<const block_ptq1_0*>(w);
+    const u32 nb = cols / 128;
+    const __m512i mask3_512 = _mm512_set1_epi32(3);
+    const __m512i one_512 = _mm512_set1_epi32(1);
+    const __m256i mask3_256 = _mm256_set1_epi32(3);
+    const __m256i one_256 = _mm256_set1_epi32(1);
+#define MOKSHA_T4_MAIN(T, OFF) do { \
+    m0 = _mm512_fmadd_ps(wt512, _mm512_loadu_ps(xb0 + (OFF)), m0); \
+    if (active > 1) m1 = _mm512_fmadd_ps(wt512, _mm512_loadu_ps(xb1 + (OFF)), m1); \
+    if (active > 2) m2 = _mm512_fmadd_ps(wt512, _mm512_loadu_ps(xb2 + (OFF)), m2); \
+    if (active > 3) m3 = _mm512_fmadd_ps(wt512, _mm512_loadu_ps(xb3 + (OFF)), m3); \
+} while (0)
+#define MOKSHA_T4_TAIL(T, OFF) do { \
+    t0 = _mm256_fmadd_ps(wt256, _mm256_loadu_ps(xb0 + (OFF)), t0); \
+    if (active > 1) t1 = _mm256_fmadd_ps(wt256, _mm256_loadu_ps(xb1 + (OFF)), t1); \
+    if (active > 2) t2 = _mm256_fmadd_ps(wt256, _mm256_loadu_ps(xb2 + (OFF)), t2); \
+    if (active > 3) t3 = _mm256_fmadd_ps(wt256, _mm256_loadu_ps(xb3 + (OFF)), t3); \
+} while (0)
+    for (u32 r = 0; r < rows; ++r) {
+        const block_ptq1_0* row = W + static_cast<u64>(r) * nb;
+        for (u32 tbase = 0; tbase < n_tokens; tbase += 4) {
+            const u32 active = std::min<u32>(4, n_tokens - tbase);
+            const f32* x0 = x + static_cast<u64>(tbase) * cols;
+            const f32* x1 = active > 1 ? x0 + cols : nullptr;
+            const f32* x2 = active > 2 ? x0 + 2u * cols : nullptr;
+            const f32* x3 = active > 3 ? x0 + 3u * cols : nullptr;
+            __m512 m0 = _mm512_setzero_ps(), m1 = _mm512_setzero_ps();
+            __m512 m2 = _mm512_setzero_ps(), m3 = _mm512_setzero_ps();
+            __m256 t0 = _mm256_setzero_ps(), t1 = _mm256_setzero_ps();
+            __m256 t2 = _mm256_setzero_ps(), t3 = _mm256_setzero_ps();
+            f32 tail0 = 0.0f, tail1 = 0.0f, tail2 = 0.0f, tail3 = 0.0f;
+            for (u32 block = 0; block < nb; ++block) {
+                const f32 scale = half_to_float(row[block].d);
+                const __m512 scale512 = _mm512_set1_ps(scale);
+                const __m256 scale256 = _mm256_set1_ps(scale);
+                const f32* xb0 = x0 + static_cast<u64>(block) * 128;
+                const f32* xb1 = active > 1 ? x1 + static_cast<u64>(block) * 128 : nullptr;
+                const f32* xb2 = active > 2 ? x2 + static_cast<u64>(block) * 128 : nullptr;
+                const f32* xb3 = active > 3 ? x3 + static_cast<u64>(block) * 128 : nullptr;
+                const __m128i raw16 = _mm_loadu_si128(
+                    reinterpret_cast<const __m128i*>(row[block].qs));
+                const __m512i idx16 = _mm512_cvtepu8_epi32(raw16);
+                const __m512i codes16 = _mm512_i32gather_epi32(idx16, packed_trits.data(), 4);
+                for (u32 t = 0; t < 5; ++t) {
+                    const __m512i q = _mm512_sub_epi32(
+                        _mm512_and_si512(_mm512_srli_epi32(codes16, 2 * t), mask3_512), one_512);
+                    const __m512 wt512 = _mm512_mul_ps(_mm512_cvtepi32_ps(q), scale512);
+                    MOKSHA_T4_MAIN(t, 16 * t);
+                }
+                const __m128i raw8 = _mm_loadl_epi64(
+                    reinterpret_cast<const __m128i*>(row[block].qs + 16));
+                const __m256i idx8 = _mm256_cvtepu8_epi32(raw8);
+                const __m256i codes8 = _mm256_i32gather_epi32(packed_trits.data(), idx8, 4);
+                for (u32 t = 0; t < 5; ++t) {
+                    const __m256i q = _mm256_sub_epi32(
+                        _mm256_and_si256(_mm256_srli_epi32(codes8, 2 * t), mask3_256), one_256);
+                    const __m256 wt256 = _mm256_mul_ps(_mm256_cvtepi32_ps(q), scale256);
+                    MOKSHA_T4_TAIL(t, 80 + 8 * t);
+                }
+                for (u32 h = 0; h < 2; ++h) {
+                    const i32 packed = packed_trits[row[block].qh[h]];
+                    for (u32 t = 0; t < 4; ++t) {
+                        const f32 qs = static_cast<f32>(((packed >> (2 * t)) & 3) - 1) * scale;
+                        const u32 xi = 120 + h + 2 * t;
+                        tail0 += qs * xb0[xi];
+                        if (active > 1) tail1 += qs * xb1[xi];
+                        if (active > 2) tail2 += qs * xb2[xi];
+                        if (active > 3) tail3 += qs * xb3[xi];
+                    }
+                }
+            }
+            y[static_cast<u64>(tbase) * ystride + row0 + r] =
+                _mm512_reduce_add_ps(m0) + hsum256(t0) + tail0;
+            if (active > 1) y[static_cast<u64>(tbase + 1) * ystride + row0 + r] =
+                _mm512_reduce_add_ps(m1) + hsum256(t1) + tail1;
+            if (active > 2) y[static_cast<u64>(tbase + 2) * ystride + row0 + r] =
+                _mm512_reduce_add_ps(m2) + hsum256(t2) + tail2;
+            if (active > 3) y[static_cast<u64>(tbase + 3) * ystride + row0 + r] =
+                _mm512_reduce_add_ps(m3) + hsum256(t3) + tail3;
+        }
+    }
+#undef MOKSHA_T4_MAIN
+#undef MOKSHA_T4_TAIL
+}
+#if defined(__GNUC__) && !defined(__clang__)
+#pragma GCC diagnostic pop
+#endif
+#else
+void gemv_ptq1_0_avx512(const void* w, const f32* x, f32* y, u32 rows, u32 cols) {
+    gemv_ptq1_0(w, x, y, rows, cols);
+}
+void gemv_ptq1_0_avx512_r2(const void* w, const f32* x, f32* y, u32 rows, u32 cols) {
+    gemv_ptq1_0(w, x, y, rows, cols);
+}
+void gemm_ptq1_0_avx512(const void* w, const f32* x, f32* y, u32 rows, u32 cols,
+                        u32 n_tokens, u32 row0, u32 ystride) {
+    gemm_ptq1_0(w, x, y, rows, cols, n_tokens, row0, ystride);
+}
+void gemm_ptq1_0_avx512_t4(const void* w, const f32* x, f32* y, u32 rows, u32 cols,
+                           u32 n_tokens, u32 row0, u32 ystride) {
+    gemm_ptq1_0(w, x, y, rows, cols, n_tokens, row0, ystride);
+}
+#endif
+
+// Two-token-tiled PTQ1_0 GEMM for prefill. Decode each ternary weight vector
+// once, then apply it to both token activations before moving on. The packed
+// weights use the same AVX2 gather/FMA path as GEMV; AVX-VNNI is not used.
+MOKSHA_AVX2 void gemm_ptq1_0(const void* w, const f32* x, f32* y, u32 rows, u32 cols,
+                             u32 n_tokens, u32 row0, u32 ystride) {
+    static const auto packed_trits = [] {
+        std::array<i32, 256> lut{};
+        constexpr u32 pow3[5] = {1, 3, 9, 27, 81};
+        for (u32 byte = 0; byte < 256; ++byte) {
+            for (u32 t = 0; t < 5; ++t) {
+                const u8 digit = static_cast<u8>((static_cast<u8>(byte * pow3[t]) * 3) >> 8);
+                lut[byte] |= static_cast<i32>(digit) << (2 * t);
+            }
+        }
+        return lut;
+    }();
+    const block_ptq1_0* W = static_cast<const block_ptq1_0*>(w);
+    const u32 nb = cols / 128;
+    const __m256i mask3 = _mm256_set1_epi32(3);
+    const __m256i one = _mm256_set1_epi32(1);
+    for (u32 r = 0; r < rows; ++r) {
+        const block_ptq1_0* row = W + static_cast<u64>(r) * nb;
+        for (u32 t0 = 0; t0 < n_tokens; t0 += 2) {
+            const bool has_t1 = t0 + 1 < n_tokens;
+            const f32* x0 = x + static_cast<u64>(t0) * cols;
+            const f32* x1 = has_t1 ? x0 + cols : nullptr;
+            __m256 a0 = _mm256_setzero_ps(), a1 = _mm256_setzero_ps();
+            __m256 a2 = _mm256_setzero_ps(), a3 = _mm256_setzero_ps();
+            __m256 b0 = _mm256_setzero_ps(), b1 = _mm256_setzero_ps();
+            __m256 b2 = _mm256_setzero_ps(), b3 = _mm256_setzero_ps();
+            f32 tail0 = 0.0f, tail1 = 0.0f;
+            for (u32 b = 0; b < nb; ++b) {
+                const f32 d = half_to_float(row[b].d);
+                const __m256 dv = _mm256_set1_ps(d);
+                const f32* xb0 = x0 + static_cast<u64>(b) * 128;
+                const f32* xb1 = has_t1 ? x1 + static_cast<u64>(b) * 128 : nullptr;
+                for (u32 half = 0; half < 2; ++half) {
+                    const __m128i raw = _mm_loadl_epi64(
+                        reinterpret_cast<const __m128i*>(row[b].qs + half * 8));
+                    const __m256i indices = _mm256_cvtepu8_epi32(raw);
+                    const __m256i codes = _mm256_i32gather_epi32(packed_trits.data(), indices, 4);
+                    for (u32 t = 0; t < 5; ++t) {
+                        const __m256i q = _mm256_sub_epi32(
+                            _mm256_and_si256(_mm256_srli_epi32(codes, 2 * t), mask3), one);
+                        const __m256 wt = _mm256_mul_ps(_mm256_cvtepi32_ps(q), dv);
+                        __m256* aa = (t & 3u) == 0 ? &a0 : (t & 3u) == 1 ? &a1 :
+                                     (t & 3u) == 2 ? &a2 : &a3;
+                        *aa = _mm256_fmadd_ps(wt, _mm256_loadu_ps(xb0 + 16 * t + 8 * half), *aa);
+                        if (has_t1) {
+                            __m256* bb = (t & 3u) == 0 ? &b0 : (t & 3u) == 1 ? &b1 :
+                                         (t & 3u) == 2 ? &b2 : &b3;
+                            *bb = _mm256_fmadd_ps(wt, _mm256_loadu_ps(xb1 + 16 * t + 8 * half), *bb);
+                        }
+                    }
+                }
+                const __m128i raw = _mm_loadl_epi64(
+                    reinterpret_cast<const __m128i*>(row[b].qs + 16));
+                const __m256i indices = _mm256_cvtepu8_epi32(raw);
+                const __m256i codes = _mm256_i32gather_epi32(packed_trits.data(), indices, 4);
+                for (u32 t = 0; t < 5; ++t) {
+                    const __m256i q = _mm256_sub_epi32(
+                        _mm256_and_si256(_mm256_srli_epi32(codes, 2 * t), mask3), one);
+                    const __m256 wt = _mm256_mul_ps(_mm256_cvtepi32_ps(q), dv);
+                    __m256* aa = (t & 3u) == 0 ? &a0 : (t & 3u) == 1 ? &a1 :
+                                 (t & 3u) == 2 ? &a2 : &a3;
+                    *aa = _mm256_fmadd_ps(wt, _mm256_loadu_ps(xb0 + 80 + 8 * t), *aa);
+                    if (has_t1) {
+                        __m256* bb = (t & 3u) == 0 ? &b0 : (t & 3u) == 1 ? &b1 :
+                                     (t & 3u) == 2 ? &b2 : &b3;
+                        *bb = _mm256_fmadd_ps(wt, _mm256_loadu_ps(xb1 + 80 + 8 * t), *bb);
+                    }
+                }
+                for (u32 h = 0; h < 2; ++h) {
+                    const i32 p = packed_trits[row[b].qh[h]];
+                    for (u32 t = 0; t < 4; ++t) {
+                        const f32 q = static_cast<f32>(((p >> (2 * t)) & 3) - 1) * d;
+                        tail0 += q * xb0[120 + h + 2 * t];
+                        if (has_t1) tail1 += q * xb1[120 + h + 2 * t];
+                    }
+                }
+            }
+            y[static_cast<u64>(t0) * ystride + row0 + r] =
+                hsum256(_mm256_add_ps(_mm256_add_ps(a0, a1), _mm256_add_ps(a2, a3))) + tail0;
+            if (has_t1)
+                y[static_cast<u64>(t0 + 1) * ystride + row0 + r] =
+                    hsum256(_mm256_add_ps(_mm256_add_ps(b0, b1), _mm256_add_ps(b2, b3))) + tail1;
+        }
     }
 }
 

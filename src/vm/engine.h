@@ -187,6 +187,7 @@ class Engine {
     // Batched prefill for the standard dense decoder (llama/mistral). Returns
     // false if the arch has no batch path (caller falls back to per-token).
     bool forward_batch(const u32* ids, u32 nt, u32 pos0);
+    bool forward_qwen35_batch(const u32* ids, u32 nt, u32 pos0);
     bool forward_gemma4(u32 token, u32 pos);
     bool gemma4_moe(u32 layer, const f32* attn_out, f32* out);
     bool forward_mla(u32 token, u32 pos);
@@ -194,6 +195,7 @@ class Engine {
     bool forward_qwen35(u32 token, u32 pos);
     void qwen35_full_attn(u32 l, u32 kv_slot, u32 pos);
     void qwen35_linear(u32 l);
+    void qwen35_linear_post(u32 l);
     bool forward_nemotron_h(u32 token, u32 pos);
     void mamba2_layer(u32 l);
     bool forward_qwen4exp(u32 token, u32 pos);

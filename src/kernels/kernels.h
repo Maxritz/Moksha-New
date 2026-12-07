@@ -11,10 +11,13 @@ namespace moksha::kern {
 using GemvFn = void (*)(const void* w, const f32* x, f32* y, u32 rows, u32 cols);
 
 struct KernelTable {
-    GemvFn gemv[128] = {nullptr};  // indexed by TensorType id (max id 108)
+    GemvFn gemv[256] = {nullptr};  // indexed by GGML TensorType id (includes PTQ1_0 = 143)
     const char* isa = "scalar";
     bool avx2 = false;
     bool avx_vnni = false;
+    bool ptq1_avx512 = false;
+    bool ptq1_gemv_rows2 = false;
+    bool ptq1_gemm_tile4 = false;
 };
 
 const KernelTable& table();
@@ -52,6 +55,15 @@ void gemv_nvfp4(const void* w, const f32* x, f32* y, u32 rows, u32 cols);
 void gemv_nvfp4_sparse(const void* w, const f32* x, f32* y, u32 rows, u32 cols,
                        const u32* nz_idx, const f32* nz_val, u32 nnz);
 void gemv_q1_0(const void* w, const f32* x, f32* y, u32 rows, u32 cols);
+void gemv_ptq1_0(const void* w, const f32* x, f32* y, u32 rows, u32 cols);
+void gemv_ptq1_0_avx512(const void* w, const f32* x, f32* y, u32 rows, u32 cols);
+void gemv_ptq1_0_avx512_r2(const void* w, const f32* x, f32* y, u32 rows, u32 cols);
+void gemm_ptq1_0(const void* w, const f32* x, f32* y, u32 rows, u32 cols, u32 n_tokens,
+                 u32 row0, u32 ystride);
+void gemm_ptq1_0_avx512(const void* w, const f32* x, f32* y, u32 rows, u32 cols,
+                        u32 n_tokens, u32 row0, u32 ystride);
+void gemm_ptq1_0_avx512_t4(const void* w, const f32* x, f32* y, u32 rows, u32 cols,
+                           u32 n_tokens, u32 row0, u32 ystride);
 }  // namespace avx2
 
 // zen3_box — the CPU "translation box": AVX2 integer-dot (vpmaddubsw /
