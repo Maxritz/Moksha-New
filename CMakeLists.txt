@@ -48,7 +48,8 @@ add_executable(moksha_bench tools/moksha_bench.cpp)
 target_link_libraries(moksha_bench PRIVATE moksha moksha_internal)
 
 enable_testing()
-foreach(t test_gguf test_tokenizer test_dequant test_gateA test_gateB test_loop test_evict test_kvcompress)
+foreach(t test_gguf test_tokenizer test_dequant test_gateA test_gateB test_loop test_evict test_kvcompress
+          test_batch test_kquant)
   add_executable(${t} tests/${t}.cpp)
   target_include_directories(${t} PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tests)
   target_link_libraries(${t} PRIVATE moksha moksha_internal)

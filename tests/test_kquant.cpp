@@ -34,7 +34,26 @@ void parity(const char* name, TensorType t, const void* w, const std::vector<f32
     std::vector<f32> ref(rows), got(rows);
     kern::matvec_scalar(t, w, x.data(), ref.data(), rows, cols);
     kern::matvec(t, w, x.data(), got.data(), rows, cols);
-    const f32 tol = 2e-3f * (1.0f + max_abs(ref));
+    // Every kernel exercised here is an integer-dot (Q8_0-activation) kernel,
+    // so it quantizes the activation before the dot and its error floor is that
+    // quantization, bounded by 0.5 * d_x * sum|w| per row (d_x = amax(x)/127),
+    // plus a small fp32 tail. Mirrors test_gateA's parity_q(): a layout bug still
+    // shows ~100% error, so this catches every real defect without failing on
+    // quantization noise (which the old 2e-3 relative bound did).
+    f32 amax = 0.0f;
+    for (f32 v : x) amax = std::fabs(v) > amax ? std::fabs(v) : amax;
+    const f32 quant_step = amax / 127.0f;
+    const u64 row_bytes = type_row_bytes(t, cols);
+    f32 l1_worst = 0.0f;
+    std::vector<f32> dq(cols);
+    for (u32 r = 0; r < rows; ++r) {
+        kern::dequant_row(t, static_cast<const u8*>(w) + static_cast<u64>(r) * row_bytes,
+                          dq.data(), cols);
+        f32 l1 = 0.0f;
+        for (f32 v : dq) l1 += std::fabs(v);
+        l1_worst = l1 > l1_worst ? l1 : l1_worst;
+    }
+    const f32 tol = 0.5f * quant_step * l1_worst + 1e-3f * (1.0f + max_abs(ref));
     const f32 d = max_diff(ref, got);
     std::printf("%-6s max|diff| %.3g tol %.3g -> %s\n", name, d, tol, d <= tol ? "ok" : "FAIL");
     if (d > tol) ++g_fails;

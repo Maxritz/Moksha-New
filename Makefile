@@ -28,7 +28,7 @@ SRCS := $(wildcard src/core/*.cpp) $(wildcard src/pal/*.cpp) $(wildcard src/gguf
         $(wildcard src/moe/*.cpp) $(wildcard src/kv/*.cpp) $(wildcard src/vm/*.cpp) \
         src/moksha_api.cpp
 OBJS := $(patsubst %.cpp,$(BUILD)/%.o,$(SRCS))
-TESTS := test_gguf test_tokenizer test_dequant test_gateA test_gateB test_loop test_evict test_kvcompress test_batch
+TESTS := test_gguf test_tokenizer test_dequant test_gateA test_gateB test_loop test_evict test_kvcompress test_batch test_kquant
 
 .PHONY: all test clean
 all: moksha_cli$(EXEEXT) moksha_bench$(EXEEXT) $(TESTS:%=%$(EXEEXT))
@@ -79,6 +79,8 @@ test_kvcompress$(EXEEXT): tests/test_kvcompress.cpp libmoksha.a
 
 test_batch$(EXEEXT): tests/test_batch.cpp libmoksha.a
 	$(CXX) $(CXXFLAGS) $(INCLUDES) $< libmoksha.a -o $@ $(LDLIBS)
+test_kquant$(EXEEXT): tests/test_kquant.cpp libmoksha.a
+	$(CXX) $(CXXFLAGS) $(INCLUDES) $< libmoksha.a -o $@ $(LDLIBS)
 
 test: all
 	./test_gguf$(EXEEXT)
@@ -90,6 +92,7 @@ test: all
 	./test_evict$(EXEEXT)
 	./test_kvcompress$(EXEEXT)
 	./test_batch$(EXEEXT)
+	./test_kquant$(EXEEXT)
 
 clean:
 	rm -rf $(BUILD) libmoksha.a moksha_cli$(EXEEXT) moksha_bench$(EXEEXT) \

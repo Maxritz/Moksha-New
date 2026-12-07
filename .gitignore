@@ -21,6 +21,8 @@ dist/
 /test_dequant
 /test_gateA
 /test_gateB
+/test_batch
+/test_kquant
 
 # Model artifacts, traces, and gate dumps
 *.gguf
