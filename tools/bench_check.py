@@ -26,7 +26,12 @@ Usage:
 
   --update re-records every entry from the current binary.
 
-Exit codes: 0 all pass (skips allowed), 1 drift found, 2 usage/setup error.
+A run that compares nothing is not a pass. The baseline points at absolute
+paths across several drives, so a machine that has only some of them used to
+produce a green run with every entry skipped; that is now a failure.
+
+Exit codes: 0 every selected entry was compared and passed, 1 drift found or
+nothing was actually compared, 2 usage/setup error.
 """
 
 import argparse
@@ -120,6 +125,8 @@ def main():
     entries = doc.get("entries") or []
     if args.only:
         entries = [e for e in entries if args.only in e.get("name", "")]
+    if not entries:
+        sys.exit(f"error: no baseline entry matches {args.only!r}")
 
     print(f"baseline {args.baseline}  ({len(entries)} entries, {args.reps} reps)")
     print(f"tolerances: decode {100*defaults['decode_tol']:.0f}%  "
@@ -131,6 +138,7 @@ def main():
     print("-" * len(header))
 
     failures, skips, checked = 0, 0, 0
+    missing = []   # one line per skipped entry, printed with the verdict
     fps_by_name = {}
     for e in entries:
         name = e.get("name", "?")
@@ -139,6 +147,10 @@ def main():
             print(f"{name:28} {'-':9} {'':>10} {'':>10} {'':>8}  SKIP (model missing)")
             if env_key:
                 print(f"{'':28} set {env_key} or edit the entry's model path")
+            far = f"{name:28} {model}"
+            if env_key:
+                far += f"  [{env_key}]"
+            missing.append(far)
             skips += 1
             continue
 
@@ -255,6 +267,21 @@ def main():
         gate("prefill", prefill, e.get("prefill_tok_s"), tol_prefill)
         print()
 
+    # A green run that compared nothing is the worst failure mode this tool has:
+    # it looks like coverage and is indistinguishable from one at a glance.
+    if checked == 0:
+        print(f"NOTHING CHECKED: all {len(entries)} entries were skipped, so no gate ran.")
+        print("                 Every model path was missing:")
+        for row in missing[:8]:
+            print(f"                   {row}")
+        if len(missing) > 8:
+            print(f"                   ... and {len(missing) - 8} more")
+        if args.update:
+            print("                 baseline NOT written")
+        print()
+        print("FAILED: nothing was compared (this is not a pass)")
+        return 1
+
     # Cross-entry invariants --------------------------------------------------
     # The architecture promises bit-identical logits for the same weights across
     # paging and thread counts. Two separately recorded baselines only *imply*
@@ -294,12 +321,24 @@ def main():
         print(f"baseline updated: {args.baseline} ({checked} entries recorded, {skips} skipped)")
         return 0
 
-    print()
-    print(f"{checked} entries checked, {skips} skipped, {failures} gate failures")
+    if skips:
+        print(f"WARNING: {skips} of {checked + skips} entries skipped (model missing), so")
+        print("         this run gated only part of the baseline:")
+        for row in missing[:8]:
+            print(f"           {row}")
+        if len(missing) > 8:
+            print(f"           ... and {len(missing) - 8} more")
+        print()
+    noun = "entry" if checked == 1 else "entries"
+    print(f"{checked} {noun} checked, {skips} skipped, {failures} gate failures")
     if failures:
         print("FAILED: drift past tolerance (see FAIL rows above)")
         return 1
-    print("PASSED: no drift past tolerance")
+    if skips:
+        print(f"PASSED: the {checked} entries that ran did not drift "
+              f"(PARTIAL: {skips} skipped, this is not a full gate)")
+    else:
+        print("PASSED: no drift past tolerance")
     return 0
 
 
