@@ -13,6 +13,12 @@ Zero Python. Zero `ggml` / `llama.cpp` / PyTorch / ONNX Runtime code. Zero AVX-5
 | **<16 GB Laptops** *(Windows 11 / Linux)* | **Intel Core Ultra 5 135H** (Meteor Lake) & **235U** (Arrow Lake): Hybrid P + E + LPE cores, **AVX2 + FMA3 + F16C + BMI2** *(strictly NO AVX-512, NO AMX; AVX-VNNI is detected but never required)*. Also runs on **AMD Zen3** (AVX2+FMA3+F16C+BMI2, no VNNI) via the integer-dot kernels in `src/kernels/zen3_box.cpp` | ~11.5–12.0 GB *(on 16 GB system)* | PCIe Gen4 NVMe (`io_uring` / Win32 `IoRing`) + UMA Zero-Copy **Intel Arc Xe-LPG / Xe-LPG+** (Vulkan 1.3) |
 | **<12 GB Phones** *(Android / Linux ARM64)* | **ARMv8.2-A** NEON + `dotprod` (`sdot`/`udot`) + `fp16` + `vtbl` LUT baseline; runtime dispatch to **ARMv8.6/v9 `i8mm`** (`smmla`/`ummla`) | ~6.5–7.0 GB *(12 GB phone)* / ~3.0–3.5 GB *(8 GB phone)* | UFS 3.1 / 4.0 (`preadv` / `io_uring` + `POSIX_FADV_DONTNEED`) + UMA **Adreno / Immortalis / Mali** (Vulkan 1.3) |
 
+Measured under a hard cap rather than inferred from arithmetic: see
+[docs/MEMORY_PRESSURE.md](docs/MEMORY_PRESSURE.md). At 32K context the q4_0 KV
+ring needs **1.34 GB of commit and 8.4 GB resident** (fp32: 8.4 GB / 15.4 GB, so
+it cannot fit this tier); held under page pressure it keeps bit-identical logits
+at 1.42 tok/s, which is the cost of a model that cannot stay resident.
+
 ---
 
 ## Core Architectural Breakthroughs (Synthesized from `arxiv-ML-Techs`)

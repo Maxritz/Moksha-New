@@ -57,6 +57,13 @@ target_link_libraries(moksha_bench PRIVATE moksha moksha_internal)
 add_executable(moksha_logits tools/moksha_logits.cpp)
 target_link_libraries(moksha_logits PRIVATE moksha moksha_internal)
 
+# Caps a child process inside a Windows Job Object so the RAM claim can be
+# measured under pressure instead of inferred from arithmetic.
+if(WIN32)
+  add_executable(memcap_run tools/memcap_run.cpp)
+  target_link_libraries(memcap_run PRIVATE psapi)
+endif()
+
 enable_testing()
 foreach(t test_gguf test_tokenizer test_dequant test_gateA test_gateB test_loop test_evict test_kvcompress
           test_batch test_kquant test_logits_ref test_pool_stress)
