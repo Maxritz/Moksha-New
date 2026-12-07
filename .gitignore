@@ -23,6 +23,8 @@ dist/
 /test_gateB
 /test_batch
 /test_kquant
+/test_logits_ref
+/moksha_logits
 
 # Model artifacts, traces, and gate dumps
 *.gguf

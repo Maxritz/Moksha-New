@@ -28,10 +28,10 @@ SRCS := $(wildcard src/core/*.cpp) $(wildcard src/pal/*.cpp) $(wildcard src/gguf
         $(wildcard src/moe/*.cpp) $(wildcard src/kv/*.cpp) $(wildcard src/vm/*.cpp) \
         src/moksha_api.cpp
 OBJS := $(patsubst %.cpp,$(BUILD)/%.o,$(SRCS))
-TESTS := test_gguf test_tokenizer test_dequant test_gateA test_gateB test_loop test_evict test_kvcompress test_batch test_kquant
+TESTS := test_gguf test_tokenizer test_dequant test_gateA test_gateB test_loop test_evict test_kvcompress test_batch test_kquant test_logits_ref
 
 .PHONY: all test clean
-all: moksha_cli$(EXEEXT) moksha_bench$(EXEEXT) $(TESTS:%=%$(EXEEXT))
+all: moksha_cli$(EXEEXT) moksha_bench$(EXEEXT) moksha_logits$(EXEEXT) $(TESTS:%=%$(EXEEXT))
 
 $(BUILD)/%.o: %.cpp
 	@mkdir -p $(dir $@)
@@ -51,6 +51,9 @@ moksha_cli$(EXEEXT): tools/moksha_cli.cpp libmoksha.a
 	$(CXX) $(CXXFLAGS) $(INCLUDES) $< libmoksha.a -o $@ $(LDLIBS)
 
 moksha_bench$(EXEEXT): tools/moksha_bench.cpp libmoksha.a
+	$(CXX) $(CXXFLAGS) $(INCLUDES) $< libmoksha.a -o $@ $(LDLIBS)
+
+moksha_logits$(EXEEXT): tools/moksha_logits.cpp libmoksha.a
 	$(CXX) $(CXXFLAGS) $(INCLUDES) $< libmoksha.a -o $@ $(LDLIBS)
 
 test_gguf$(EXEEXT): tests/test_gguf.cpp libmoksha.a
@@ -93,9 +96,10 @@ test: all
 	./test_kvcompress$(EXEEXT)
 	./test_batch$(EXEEXT)
 	./test_kquant$(EXEEXT)
+	@./test_logits_ref$(EXEEXT) || [ $$? -eq 77 ]
 
 clean:
-	rm -rf $(BUILD) libmoksha.a moksha_cli$(EXEEXT) moksha_bench$(EXEEXT) \
+	rm -rf $(BUILD) libmoksha.a moksha_cli$(EXEEXT) moksha_bench$(EXEEXT) moksha_logits$(EXEEXT) \
 	       $(TESTS:%=%$(EXEEXT)) *.gguf
 
 # Note: CMake handles header dependencies natively.

@@ -47,11 +47,21 @@ target_link_libraries(moksha_cli PRIVATE moksha moksha_internal)
 add_executable(moksha_bench tools/moksha_bench.cpp)
 target_link_libraries(moksha_bench PRIVATE moksha moksha_internal)
 
+# Gate D helper: dumps per-position logprobs for differential testing against
+# an external oracle (tools/ref_logits.py produces the llama.cpp side).
+add_executable(moksha_logits tools/moksha_logits.cpp)
+target_link_libraries(moksha_logits PRIVATE moksha moksha_internal)
+
 enable_testing()
 foreach(t test_gguf test_tokenizer test_dequant test_gateA test_gateB test_loop test_evict test_kvcompress
-          test_batch test_kquant)
+          test_batch test_kquant test_logits_ref)
   add_executable(${t} tests/${t}.cpp)
   target_include_directories(${t} PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tests)
   target_link_libraries(${t} PRIVATE moksha moksha_internal)
   add_test(NAME ${t} COMMAND ${t})
 endforeach()
+
+# test_logits_ref needs a model and a reference dump; without them it prints
+# SKIP and exits 77. Marking that as a skip keeps ctest honest instead of
+# either failing an unconfigured machine or reporting a vacuous pass.
+set_tests_properties(test_logits_ref PROPERTIES SKIP_RETURN_CODE 77)
