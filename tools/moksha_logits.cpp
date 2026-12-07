@@ -71,6 +71,7 @@ void usage() {
                  "  --ctx N        context to allocate (default 512)\n"
                  "  --threads N    worker threads (default 8)\n"
                  "  --top-k K      logits per position (default 8)\n"
+                 "  --kvq4         store KV in the Q4_0 ring (7.1x smaller)\n"
                  "  --out FILE     write here instead of stdout\n");
 }
 
@@ -81,6 +82,7 @@ int main(int argc, char** argv) {
     const char* ids_arg = nullptr;
     const char* out_path = nullptr;
     int ctx = 512;
+    bool kvq4 = false;
     int threads = 8;
     int topk = 8;
 
@@ -99,6 +101,8 @@ int main(int argc, char** argv) {
         } else if (std::strcmp(k, "--threads") == 0) {
             const char* v = val();
             if (v) threads = std::atoi(v);
+        } else if (std::strcmp(k, "--kvq4") == 0) {
+            kvq4 = true;
         } else if (std::strcmp(k, "--top-k") == 0) {
             const char* v = val();
             if (v) topk = std::atoi(v);
@@ -129,6 +133,7 @@ int main(int argc, char** argv) {
     moksha::EngineOpts opts;
     opts.n_threads = static_cast<u32>(threads);
     opts.n_ctx = static_cast<u32>(ctx);
+    opts.kv_compressed = kvq4;
     opts.paged = false;  // resident: the comparison is about math, not paging
 
     moksha::Engine engine;

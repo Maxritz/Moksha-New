@@ -182,6 +182,49 @@
       "rss_mb": 8242.3
     },
     {
+      "name": "gigabatem-7b-q8_0-kvq4-4k",
+      "model": "H:\\OLLAMA-Models\\GGUF\\GIGABATEMAN-7B.Q8_0.gguf",
+      "args": [
+        "--threads",
+        "16",
+        "--steps",
+        "4",
+        "--kvq4"
+      ],
+      "env": "MOKSHA_BENCH_GIGABATEM_7B",
+      "recorded_with": "./build-cmake/moksha_bench.exe",
+      "prefill_tok_s": 11.01,
+      "decode_tok_s": 4.43,
+      "arena_mb": 163.8,
+      "kv_mb": 72.0,
+      "rss_mb": 7362.3,
+      "peak_rss_mb": 7362.3,
+      "fp": "0c771bcadc0ed498"
+    },
+    {
+      "name": "gigabatem-7b-q8_0-kvq4-32k",
+      "model": "H:\\OLLAMA-Models\\GGUF\\GIGABATEMAN-7B.Q8_0.gguf",
+      "args": [
+        "--threads",
+        "16",
+        "--steps",
+        "4",
+        "--kvq4",
+        "--ctx",
+        "32768"
+      ],
+      "env": "MOKSHA_BENCH_GIGABATEM_7B",
+      "recorded_with": "./build-cmake/moksha_bench.exe",
+      "same_fp_as": "gigabatem-7b-q8_0-kvq4-4k",
+      "prefill_tok_s": 11.03,
+      "decode_tok_s": 4.41,
+      "arena_mb": 1180.6,
+      "kv_mb": 576.0,
+      "rss_mb": 8371.0,
+      "peak_rss_mb": 8371.0,
+      "fp": "0c771bcadc0ed498"
+    },
+    {
       "name": "gigabatem-7b-q8_0-ctx8k",
       "model": "H:\\OLLAMA-Models\\GGUF\\GIGABATEMAN-7B.Q8_0.gguf",
       "args": [
