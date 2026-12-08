@@ -46,3 +46,15 @@ test_evict
 
 # Python bytecode (tools/*.py import each other)
 __pycache__/
+
+# Scratch from ad-hoc shell runs. These were committed by accident once (724186d)
+# and are empty; tracked by name rather than by pattern so a real source file
+# starting with an underscore is not silently ignored.
+/_b.out
+/_b.err
+/_bench.out
+/_bench.err
+/_e
+/_o
+/evict.log
+/kvq.log
