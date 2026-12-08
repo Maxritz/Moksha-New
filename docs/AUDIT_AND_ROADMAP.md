@@ -507,6 +507,10 @@ profile. It stays exact scalar math: vectorising it with the same exp lowering
 swiglu uses flipped a greedy token on one of three prose prompts, which `--spec`
 cannot absorb, so the only change is which thread computes which element. Greedy
 output was byte-identical to the previous binary on 12 model/prompt runs.
+Interleaved A/B, 24 tokens, 3 prompts × 2 runs: single-core 4.03–4.15 tok/s
+(4.09 mean), pooled 4.63–4.92 (4.79), AVX2 4.58–4.92 (4.80) — the vector buys
+nothing over the pool split and loses the token identity, which is why it is not
+the shipped form. The activation is 1.7% of decode now (was 12.3%).
 
 **Expert stream: bandwidth-bound, and the answer is bytes.** Measured decode
 expert bandwidth is 34.2 GB/s at `--bake 8` and 33.7 GB/s at `--bake 4`, against

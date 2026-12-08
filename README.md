@@ -242,6 +242,12 @@ shifted logits enough to flip greedy tokens on 1 of 3 prose prompts, which break
 `--spec`'s identity guarantee, whereas splitting the range across threads cannot
 change a single bit. Verified by byte-identical greedy output against the
 previous binary on 12 prompt/model runs (24–40 tokens each, code and prose).
+An interleaved A/B on that same binary pair (24 tokens, 3 prompts × 2 runs, no
+bake) puts the single-core loop at 4.03–4.15 tok/s (mean 4.09) and the pooled
+version at 4.63–4.92 (4.79), against 4.58–4.92 (4.80) for the AVX2 variant that
+flips the token: identical speed, and only one of them keeps the guarantee.
+`ffn-activation` is 1.7–1.8% of decode in the shipped build, so there is nothing
+left there for a wider vector to win.
 
 **A batched target forward was built, measured and removed.** One pass over a
 whole block is implementable — batched dense projections, per-position
