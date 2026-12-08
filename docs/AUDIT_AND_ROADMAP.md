@@ -522,9 +522,15 @@ formats (whose 8.1 GB/s is ALU-bound grid decode, not bandwidth). Rejected with
 measurements: the fused `gemv_gate_up`/`gemv_down` route for Inkling (bit-identical
 text, 0–1.3% — 24 dispatches and 16 redundant x-quantizes per application are not
 where the time goes), gathers/TLB (85% of achievable bandwidth on contiguous
-slabs), and routing overlap (two independent top-8-of-128 draws share 0.5 experts
-on average, and the multi-position version of the idea, speculative verification,
-measured 0.61×). After baking, the largest remaining slices are
+slabs), and routing overlap. The overlap itself is real and better than chance —
+`MOKSHA_ROUTE_LOG` over 71 positions gives 25.1 distinct experts for a 7-position
+block's 56 picks on code (24.6 on prose) against 46.5 for independent draws, i.e.
+a 2.23×/2.27× reduction in expert weight traffic (1.31× at 2 positions, 1.73× at
+4, 2.38× at 8, 2.94× at 12), and L4/L5 route identically at every position —
+but the only consumer would be a verify pass, which pays ~1.5× redundant
+candidate work plus a bonus forward and measured 0.61×; the 2.23× applies to the
+expert component alone (58%), so it recovers ~0.45× of it and cannot close a
+1.53× deficit. After baking, the largest remaining slices are
 `linear-projections` 27.0% and `linear-output` 21.1% against the experts' 38.2%,
 and those dense tensors are still executed in the checkpoint's format — extending
 the bake to them is the next lever.

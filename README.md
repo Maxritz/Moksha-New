@@ -341,11 +341,29 @@ So, in order of the questions asked:
   shared quantize. Routing it through `gemv_gate_up`/`gemv_down` gave
   bit-identical text and 0–1.3% (5.43–5.48 vs 5.36–5.45 at bake 8, 7.00 vs 7.05
   at bake 4), so it was reverted rather than kept.
-- **Routing overlap cannot pay here.** Two independent top-8 draws from 128
-  experts share 8·8/128 = 0.5 experts on average, so one expert stream serving
-  several tokens saves a few percent at best; and single-stream decode has only
-  one token in flight. The way to get several positions resident is speculative
-  verification, which measured 0.61× plain decode (see the drafter section).
+- **Routing overlap is real, but it cannot pay here.** Measured with
+  `MOKSHA_ROUTE_LOG` (below): over a 7-position block, the 56 picks per
+  (layer, application) resolve to **25.1 distinct experts** (median 25, p10 18,
+  p90 34) on a code prompt and **24.6** on a prose prompt — against 46.5 if the
+  router drew independently from 128 experts, so neighbouring positions share
+  far more than chance. Grouping the picks would cut expert weight traffic
+  **2.23×** (stream ratio: 1.31× at 2 positions, 1.73× at 4, 2.23× at 7, 2.38×
+  at 8, 2.94× at 12). That is not enough to save the idea: a verify pass pays for
+  7 candidate positions to accept ~4.5 tokens (1.5× redundant work) plus a
+  sequential bonus forward, and the pass that was actually built measured 0.61×
+  plain decode. Grouping addresses only the expert component (58% of a token),
+  where even the full 2.23× is worth ~0.45× of that component — the pass would
+  have to recover 1.53×, so it stays behind plain decode. Per-layer routing also
+  differs sharply: L4 and L5 pick the same 8 experts at every position (i.e. they
+  behave as dense layers), while L0/L2/L3 spread to 34–39 distinct experts over
+  the same block.
+
+**Measuring routing.** `MOKSHA_ROUTE_LOG=path` makes every expert selection
+write one line, `<position> <layer> <application> <k expert ids>`, from
+`inkling_moe`; it is a pure diagnostic and nothing in the forward pass reads it.
+Decode is single-threaded there, so the file is written without a lock. The
+numbers above come from 71 positions (7 prompt + 64 generated) on each of the two
+prompts, grouped by (layer, application) over consecutive-position windows.
 
 **What that leaves is bytes: use `--bake 4`.** It halves the expert payload
 against `--bake 8` and is still a *higher* precision than either source

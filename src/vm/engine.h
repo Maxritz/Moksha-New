@@ -468,6 +468,10 @@ class Engine {
     u32 loop_end_ = 0;
     u32 kv_slots_ = 0;
     u32 pos_ = 0;
+    // Routing diagnostic (MOKSHA_ROUTE_LOG): which (position, application) the
+    // expert selection being computed belongs to.
+    u32 moe_pos_ = 0;
+    u32 moe_app_ = 0;
     u32 n_max_ff_ = 0;
     bool ready_ = false;
     bool out_tied_ = false;

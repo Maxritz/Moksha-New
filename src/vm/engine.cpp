@@ -3781,6 +3781,24 @@ void Engine::inkling_moe(u32 l, const f32* x, f32* out) {
     for (u32 i = 0; i < k; ++i) sum += w[i];
     for (u32 i = 0; i < k; ++i) w[i] = w[i] / (sum + 1e-20f) * cfg_.ink_route_scale;
 
+    // Routing diagnostic (MOKSHA_ROUTE_LOG=path): one line per
+    // (position, layer, application) with the selected expert ids. Decode is
+    // single-threaded here, so a plain static FILE* is enough. Nothing in the
+    // forward pass reads this.
+    {
+        static std::FILE* route_log = nullptr;
+        static bool tried = false;
+        if (!tried) {
+            tried = true;
+            if (const char* path = std::getenv("MOKSHA_ROUTE_LOG")) route_log = std::fopen(path, "wb");
+        }
+        if (route_log) {
+            std::fprintf(route_log, "%u %u %u", moe_pos_, l, moe_app_);
+            for (u32 i = 0; i < k; ++i) std::fprintf(route_log, " %u", sel[i]);
+            std::fputc('\n', route_log);
+        }
+    }
+
     if (tr) tr->linear_aux += now_s() - t_route;
     const u32 e_ff = static_cast<u32>(L.gate_up_exps->ne[1] / 2);
     // Baked runs execute the resident Q4_0/Q8_0 copy of every slab instead of the
@@ -3831,6 +3849,8 @@ void Engine::inkling_moe(u32 l, const f32* x, f32* out) {
 
 bool Engine::inkling_apply(u32 l, u32 app, u32 pos, const f32* messages) {
     Layer& L = layers_[l];
+    moe_pos_ = pos;  // routing diagnostic only
+    moe_app_ = app;
     const u32 n = cfg_.n_embd, heads = cfg_.n_head, dim = cfg_.n_head_dim;
     const u32 kvh = cfg_.n_head_kv, kvd = kvh * dim, qdim = heads * dim;
     const u32 rel_len = cfg_.ink_rel_len;
