@@ -59,6 +59,10 @@ DEFAULTS = {
     # memory shrinking is always fine, growing past the recorded peak is what
     # breaks the RAM budget the design depends on.
     "rss_tol": 0.02,
+    # The implied expert-stream rate is decode-bound: it is weight bytes per
+    # token divided by token time, so it inherits decode's noise and nothing
+    # more. Same tolerance as decode rather than a new invented number.
+    "moe_tol": 0.12,
 }
 
 
@@ -72,10 +76,14 @@ def resolve_model(entry):
     return entry.get("model", ""), None
 
 
-def run_once(bench, model, args, timeout, memcap=None, trim_ms=0, trims=0):
+def run_once(bench, model, args, timeout, memcap=None, trim_ms=0, trims=0, trace=False):
     """Run the bench once, through memcap_run when there is one: it reports the
     child's peak commit and page faults, and with trim_ms it also discards the
-    child's pages so the fault count is real rather than theoretical."""
+    child's pages so the fault count is real rather than theoretical.
+
+    trace=True sets MOKSHA_TRACE so the engine prints its per-stage cost rows.
+    Only entries tagged "moe" ask for it: the MoE row is where weight bytes per
+    decoded token come from, and nothing else can supply them."""
     cmd = [bench, "--model", model] + list(args)
     # With no --trim-ms the harness imposes nothing; it is there to report the
     # child's peak commit and page faults, which the bench itself cannot see.
@@ -86,28 +94,49 @@ def run_once(bench, model, args, timeout, memcap=None, trim_ms=0, trims=0):
         if trims:
             cmd += ["--trims", str(trims)]
         cmd += ["--", bench, "--model", model] + list(args)
+    env = None
+    if trace:
+        env = dict(os.environ)
+        env["MOKSHA_TRACE"] = "1"
     try:
-        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, env=env)
     except subprocess.TimeoutExpired:
         return None, f"timed out after {timeout}s"
     except OSError as exc:
         return None, f"cannot run {bench}: {exc}"
     # Token counts for the fault-per-token rate: the bench prints them in prose.
     tokens = 0
+    decode_tokens = 0
     faults = 0
     commit = 0.0
+    moe_mib = 0.0
+    moe_ms = 0.0
     for line in (proc.stdout or "").splitlines():
         st = line.strip()
         if st.startswith("prefill ") and " tokens " in st:
             tokens += int(st.split()[1])
         elif st.startswith("decode ") and " tokens " in st:
             tokens += int(st.split()[1])
+            decode_tokens += int(st.split()[1])
         elif st.startswith("memcap:") and "page_faults=" in st:
             for f in st.split():
                 if f.startswith("page_faults="):
                     faults = int(f.split("=", 1)[1])
                 elif f.startswith("peak_commit_mb="):
                     commit = float(f.split("=", 1)[1])
+    # The engine's per-stage trace rows go to stderr (print_kernel in engine.cpp),
+    # so they are parsed from there and not from the JSON stream above. The MoE
+    # row is the only source of weight bytes actually read per decoded token.
+    for line in (proc.stderr or "").splitlines():
+        st = line.strip()
+        if not st.startswith("TRACE stage=decode kernel=MoE GEMV"):
+            continue
+        for f in st.split():
+            if f.startswith("weights="):
+                moe_mib = float(f.split("=", 1)[1].replace("MiB", ""))
+            elif f.startswith("host_ms="):
+                moe_ms = float(f.split("=", 1)[1])
+
     # The bench prints one JSON object as its last line; take the last one that
     # parses and carries the fields we gate on.
     for line in reversed((proc.stdout or "").splitlines()):
@@ -119,6 +148,11 @@ def run_once(bench, model, args, timeout, memcap=None, trim_ms=0, trims=0):
         except ValueError:
             continue
         if "prefill_tok_s" in obj:
+            if decode_tokens:
+                obj["decode_tokens"] = decode_tokens
+            if moe_mib > 0.0 and moe_ms > 0.0:
+                obj["moe_mib"] = moe_mib
+                obj["moe_ms"] = moe_ms
             if memcap:
                 obj["page_faults"] = faults
                 obj["peak_commit_mb"] = round(commit, 1)
@@ -229,7 +263,7 @@ def main():
             obj, err = run_once(args.bench, model, e.get("args", []),
                                 e.get("timeout_s", args.timeout),
                                 memcap=args.memcap, trim_ms=int(pres.get("trim_ms", 0)),
-                                trims=int(pres.get("trims", 0)))
+                                trims=int(pres.get("trims", 0)), trace=bool(e.get("moe")))
             if err:
                 break
             reps.append(obj)
@@ -264,6 +298,29 @@ def main():
         loads = max(int(r.get("loads", 0) or 0) for r in reps)
         evictions = max(int(r.get("evictions", 0) or 0) for r in reps)
 
+        # Weight bytes per decoded token, and the stream rate they imply over the
+        # whole token (bytes/token x tokens/s). This is the only honest source: a
+        # MoE streams just its routed experts, so the number cannot be derived
+        # from the file size the way a dense model's can. Have to divide by the
+        # bytes the engine says it actually read.
+        moe_tagged = bool(e.get("moe"))
+        moe_rows = [r for r in reps if r.get("moe_mib") and r.get("decode_tokens")]
+        moe_mib_tok = None
+        moe_gb_s = None
+        moe_phase_gb_s = None
+        if moe_rows:
+            per_tok = {round(float(r["moe_mib"]) / r["decode_tokens"], 2) for r in moe_rows}
+            if len(per_tok) == 1:
+                moe_mib_tok = per_tok.pop()
+            # Over the whole token: what the decode actually implied.
+            moe_gb_s = max(float(r["moe_mib"]) * 1048576.0 / r["decode_tokens"]
+                           * float(r["decode_tok_s"]) / 1e9 for r in moe_rows)
+            # Inside the expert phase only, from the engine's own stage timer. A
+            # kernel regression moves this while the token rate absorbs it in the
+            # attention and routing overhead around it, so both are recorded.
+            moe_phase_gb_s = max(float(r["moe_mib"]) * 1048576.0 / (float(r["moe_ms"]) / 1000.0)
+                                 / 1e9 for r in moe_rows)
+
         tol_decode = e.get("decode_tol", defaults["decode_tol"])
         tol_prefill = e.get("prefill_tol", defaults["prefill_tol"])
         tol_mem = e.get("mem_tol", defaults["mem_tol"])
@@ -289,6 +346,11 @@ def main():
                 e["page_faults"] = page_faults
             e["loads"] = loads
             e["evictions"] = evictions
+            if moe_tagged:
+                e["moe_mib_per_token"] = moe_mib_tok
+                e["moe_gb_s"] = round(moe_gb_s, 3) if moe_gb_s is not None else None
+                e["moe_phase_gb_s"] = (round(moe_phase_gb_s, 3)
+                                       if moe_phase_gb_s is not None else None)
             e["peak_rss_mb"] = rss_peak
             e["fp"] = sorted(f for f in fps if f)[0] if any(fps) else None
             e["fpn"] = sorted(f for f in fpns if f)[0] if any(fpns) else None
@@ -446,6 +508,19 @@ def main():
             gate_budget(budget, rss_peak, budget_waived)
         gate_paging(e.get("expect_paging", "paged" in name), loads, evictions)
         gate("decode", decode, e.get("decode_tok_s"), tol_decode)
+        if moe_tagged:
+            # Both sides: the rate is what the claim is about, the byte count is
+            # what makes the rate meaningful. A routing change moves bytes/token
+            # while the rate may not, and that is not "no drift".
+            gate("moe_gb_s", moe_gb_s, e.get("moe_gb_s"),
+                 e.get("moe_tol", defaults["moe_tol"]))
+            gate("moe_phase", moe_phase_gb_s, e.get("moe_phase_gb_s"),
+                 e.get("moe_tol", defaults["moe_tol"]))
+            gate("moe_mib/tok",
+                 f"{moe_mib_tok:.2f}" if moe_mib_tok is not None else None,
+                 None if e.get("moe_mib_per_token") is None
+                 else f"{float(e['moe_mib_per_token']):.2f}",
+                 0.0, exact=True)
         gate("prefill", prefill, e.get("prefill_tok_s"), tol_prefill)
         print()
 
