@@ -75,6 +75,11 @@ class Dflash {
         const void* head = nullptr;
         TensorType head_type = TensorType::Unknown;
         u32 head_rows = 0, head_cols = 0;
+        // Optional batched GEMM owned by the target engine: one pass over the
+        // head weights for all block slots instead of one pass per slot.
+        void (*gemm)(void* ctx, TensorType t, const void* w, const f32* x, f32* y, u32 rows,
+                     u32 cols, u32 nt) = nullptr;
+        void* gemm_ctx = nullptr;
     };
 
     bool load(const char* path, char* err, u64 err_len);
@@ -117,6 +122,9 @@ class Dflash {
     bool bind(W& w, const char* name, u32 cols, u32 rows, char* err, u64 err_len);
     bool bind_vec(W& w, const char* name, u32 n, char* err, u64 err_len);
     void mv(const W& w, const f32* x, f32* y) const;
+    // nt activation rows through one weight pass (batched when the target
+    // engine lends its GEMM).
+    void mm(const W& w, const f32* x, f32* y, u32 nt) const;
     void rope(f32* v, u32 heads, u32 pos) const;
     void head_norm(f32* v, u32 heads, const f32* w) const;
 
@@ -125,7 +133,7 @@ class Dflash {
     Params p_;
     Source src_;
     LayerW l_[16];
-    W mask_embd_, out_norm_, ctx_mix_all_, ctx_norm_all_;
+    W mask_embd_, out_norm_, tok_norm_, ctx_mix_all_, ctx_norm_all_;
     W joint_proj_, joint_bias_, markov_w1_, markov_w2_, markov_w2_bias_;
 
     // Context K/V: per layer, max_ctx rows of n_head_kv * head_dim.
@@ -137,7 +145,7 @@ class Dflash {
     f64 last_s_ = 0.0;
 
     // Block scratch, sized in reserve().
-    std::vector<f32> x_, h_, hn_, q_, k_, v_, attn_, o_, gate_, up_, base_;
+    std::vector<f32> x_, h_, hn_, hb_, q_, k_, v_, att_, o_, gate_, up_, base_;
     std::vector<f32> markov_state_, markov_prev_, joint_in_, joint_out_, bias_v_;
 };
 

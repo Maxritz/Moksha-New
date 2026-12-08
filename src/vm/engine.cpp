@@ -315,6 +315,35 @@ struct GemmJob {
     u64 row_bytes = 0;
     TensorType t = TensorType::Q8_0;
 };
+
+// Multi-token GEMM for every remaining quant type: each weight row is
+// dequantized ONCE and dotted against all nt activation rows. Streaming W is
+// what a GEMV costs, so nt tokens here cost ~1 + nt/rows of one GEMV instead of
+// nt of them (the drafter's 7-slot LM head was 7 sequential full passes).
+struct GemmMultiJob {
+    const u8* w = nullptr;
+    const f32* x = nullptr;  // [nt][cols]
+    f32* y = nullptr;        // [nt][rows]
+    u32 rows = 0, cols = 0, nt = 0, chunk = 1;
+    u64 row_bytes = 0;
+    TensorType t = TensorType::Q8_0;
+};
+void gemm_multi_task(void* raw, u32 idx, u32) {
+    GemmMultiJob* j = static_cast<GemmMultiJob*>(raw);
+    const u32 r0 = idx * j->chunk;
+    if (r0 >= j->rows) return;
+    const u32 nr = std::min(j->chunk, j->rows - r0);
+    static thread_local std::vector<f32> row;
+    if (row.size() < j->cols) row.resize(j->cols);
+    for (u32 r = 0; r < nr; ++r) {
+        const u8* wrow = j->w + static_cast<u64>(r0 + r) * j->row_bytes;
+        kern::dequant_row(j->t, wrow, row.data(), j->cols);
+        for (u32 i = 0; i < j->nt; ++i) {
+            j->y[static_cast<u64>(i) * j->rows + r0 + r] =
+                kern::dot_f32(row.data(), j->x + static_cast<u64>(i) * j->cols, j->cols);
+        }
+    }
+}
 void gemm_task(void* raw, u32 idx, u32) {
     GemmJob* j = static_cast<GemmJob*>(raw);
     const u32 r0 = idx * j->chunk;
@@ -2040,6 +2069,28 @@ void Engine::gemm(TensorType t, const void* w, const f32* x, f32* y, u32 rows, u
         job.chunk = std::max<u32>(1, (rows + want - 1) / want);
         const u32 tasks = (rows + job.chunk - 1) / job.chunk;
         pool_.run(gemm_task, &job, tasks);
+        record_gemm_trace();
+        return;
+    }
+    // Small token groups (draft verification, speculative head slots) on any
+    // other type: one pass over W, nt dots per row.
+    if (nt <= 16 && kern::has_gemv(t)) {
+        GemmMultiJob job;
+        job.w = static_cast<const u8*>(w);
+        job.x = x;
+        job.y = y;
+        job.rows = rows;
+        job.cols = cols;
+        job.nt = nt;
+        job.row_bytes = type_row_bytes(t, cols);
+        job.t = t;
+        const u32 want = std::max<u32>(1, pool_.size() * 4);
+        job.chunk = std::max<u32>(1, (rows + want - 1) / want);
+        const u32 tasks = (rows + job.chunk - 1) / job.chunk;
+        if (pool_.size() > 1 && static_cast<u64>(rows) * cols >= (1ull << 16))
+            pool_.run(gemm_multi_task, &job, tasks);
+        else
+            for (u32 i = 0; i < tasks; ++i) gemm_multi_task(&job, i, 0);
         record_gemm_trace();
         return;
     }
@@ -3944,6 +3995,9 @@ bool Engine::attach_drafter(const char* path, char* err, u64 err_len) {
     src.head_type = out_w_.t;
     src.head_rows = real;
     src.head_cols = out_w_.cols;
+    src.gemm = [](void* ctx, TensorType t, const void* w, const f32* x, f32* y, u32 rows, u32 cols,
+                  u32 nt) { static_cast<Engine*>(ctx)->gemm_for_drafter(t, w, x, y, rows, cols, nt); };
+    src.gemm_ctx = this;
     drafter_.share(src);
     // Tap indices are 1-based target *application* indices; one that names the
     // last application is the goal's final normed row instead of a residual.

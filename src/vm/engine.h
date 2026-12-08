@@ -128,6 +128,12 @@ class Engine {
     // applications, so it can only be attached to a loaded, running engine.
     bool attach_drafter(const char* path, char* err, u64 err_len);
     const Dflash& drafter() const { return drafter_; }
+    // The drafter's LM head runs through the engine's batched GEMM so its block
+    // slots cost one pass over the head, not one pass per slot.
+    void gemm_for_drafter(TensorType t, const void* w, const f32* x, f32* y, u32 rows, u32 cols,
+                          u32 nt) {
+        gemm(t, w, x, y, rows, cols, nt);
+    }
     // Proposes tokens after `anchor` (the last committed token). 0 = no draft.
     u32 draft_propose(u32 anchor, u32* out);
     const PhysicalStore& store() const { return store_; }

@@ -45,6 +45,29 @@ void rope_row(f32* v, u32 heads, u32 hd, u32 pos, f32 theta) {
     }
 }
 
+// Interleaved rope (ggml NORM order): pairs (2i, 2i + 1).
+void rope_row_norm(f32* v, u32 heads, u32 hd, u32 pos, f32 theta) {
+    for (u32 h = 0; h < heads; ++h) {
+        f32* x = v + static_cast<u64>(h) * hd;
+        for (u32 i = 0; i < hd / 2; ++i) {
+            const f32 ang = static_cast<f32>(pos) * std::pow(theta, -2.0f * static_cast<f32>(i) / static_cast<f32>(hd));
+            const f32 c = std::cos(ang), s = std::sin(ang);
+            const f32 a = x[2 * i], b = x[2 * i + 1];
+            x[2 * i] = a * c - b * s;
+            x[2 * i + 1] = a * s + b * c;
+        }
+    }
+}
+
+// Rotate-half measures far better than interleaved on the Inkling 2 DSpark
+// drafter (75% vs 10% slot acceptance on code); MOKSHA_DFLASH_ROPE=norm keeps
+// the interleaved ggml default available for comparison.
+bool rope_is_neox() {
+    static const bool norm = std::getenv("MOKSHA_DFLASH_ROPE") &&
+                             std::strcmp(std::getenv("MOKSHA_DFLASH_ROPE"), "norm") == 0;
+    return !norm;
+}
+
 }  // namespace
 
 bool Dflash::bind(W& w, const char* name, u32 cols, u32 rows, char* err, u64 err_len) {
@@ -195,6 +218,10 @@ bool Dflash::load(const char* path, char* err, u64 err_len) {
     }
 
     if (!bind(mask_embd_, "mask_embd.weight", n, p_.block_size - 1, err, err_len)) return false;
+    // optional: the anchor row is rms_norm-ed with the target's embedding norm
+    if (file_.tensor("token_embd_norm.weight") &&
+        !bind_vec(tok_norm_, "token_embd_norm.weight", n, err, err_len))
+        return false;
     if (!bind_vec(out_norm_, "output_norm.weight", n, err, err_len)) return false;
 
     // Markov head (DSpark). The RNN form needs joint_proj; the plain form does not.
@@ -231,7 +258,8 @@ void Dflash::reset() {
     q_.clear();
     k_.clear();
     v_.clear();
-    attn_.clear();
+    hb_.clear();
+    att_.clear();
     o_.clear();
     gate_.clear();
     up_.clear();
@@ -268,10 +296,11 @@ bool Dflash::reserve(u32 max_ctx, char* err, u64 err_len) {
     q_.assign(static_cast<u64>(rows) * qdim, 0.0f);
     k_.assign(static_cast<u64>(rows) * kvw, 0.0f);
     v_.assign(static_cast<u64>(rows) * kvw, 0.0f);
-    attn_.assign(qdim, 0.0f);
-    o_.assign(n, 0.0f);
-    gate_.assign(p_.n_ff, 0.0f);
-    up_.assign(p_.n_ff, 0.0f);
+    hb_.assign(static_cast<u64>(rows) * n, 0.0f);
+    att_.assign(static_cast<u64>(rows) * qdim, 0.0f);
+    o_.assign(static_cast<u64>(rows) * n, 0.0f);
+    gate_.assign(static_cast<u64>(rows) * p_.n_ff, 0.0f);
+    up_.assign(static_cast<u64>(rows) * p_.n_ff, 0.0f);
     base_.assign(static_cast<u64>(rows) * p_.n_vocab, 0.0f);
     const u32 rank = static_cast<u32>(markov_w1_.cols);
     markov_state_.assign(rank, 0.0f);
@@ -292,7 +321,21 @@ void Dflash::mv(const W& w, const f32* x, f32* y) const {
     kern::matvec(w.t, w.p, x, y, w.rows, w.cols);
 }
 
-void Dflash::rope(f32* v, u32 heads, u32 pos) const { rope_row(v, heads, p_.head_dim, pos, p_.rope_base); }
+void Dflash::mm(const W& w, const f32* x, f32* y, u32 nt) const {
+    if (src_.gemm && nt > 1) {
+        src_.gemm(src_.gemm_ctx, w.t, w.p, x, y, w.rows, w.cols, nt);
+        return;
+    }
+    for (u32 i = 0; i < nt; ++i)
+        mv(w, x + static_cast<u64>(i) * w.cols, y + static_cast<u64>(i) * w.rows);
+}
+
+void Dflash::rope(f32* v, u32 heads, u32 pos) const {
+    if (rope_is_neox())
+        rope_row(v, heads, p_.head_dim, pos, p_.rope_base);
+    else
+        rope_row_norm(v, heads, p_.head_dim, pos, p_.rope_base);
+}
 
 void Dflash::head_norm(f32* v, u32 heads, const f32* wgt) const {
     for (u32 h = 0; h < heads; ++h)
@@ -340,7 +383,9 @@ u32 Dflash::propose(u32 anchor, u32* out) {
     const u32 n = p_.n_embd, rows = p_.block_size;
     const u32 nkv = p_.n_head_kv, hd = p_.head_dim;
     const u32 qdim = p_.n_head * hd, kvw = nkv * hd;
-    const u32 count = n_ctx_rows_ - 1;  // the anchor itself is the block's row 0
+    // The block sits one past the last committed token: row r is at position
+    // n_ctx_rows_ + r, and the anchor's own context row stays in the cache.
+    const u32 count = n_ctx_rows_;
     const u32 total = count + rows;
     const f32 scale = 1.0f / std::sqrt(static_cast<f32>(hd));
 
@@ -351,26 +396,33 @@ u32 Dflash::propose(u32 anchor, u32* out) {
             const u64 rb = type_row_bytes(src_.embd_type, n);
             kern::dequant_row(src_.embd_type, static_cast<const u8*>(src_.embd) + static_cast<u64>(anchor) * rb,
                               xr, n);
+            if (tok_norm_.p)
+                kern::rmsnorm(xr, xr, static_cast<const f32*>(tok_norm_.p), n, p_.eps);
         } else {
-            std::memcpy(xr, static_cast<const f32*>(mask_embd_.p) + static_cast<u64>(r - 1) * n,
-                        static_cast<u64>(n) * sizeof(f32));
+            // slot r uses mask row r - 1 (stored BF16/F32, never assumed f32)
+            const u64 rb = type_row_bytes(mask_embd_.t, n);
+            kern::dequant_row(mask_embd_.t,
+                              static_cast<const u8*>(mask_embd_.p) + static_cast<u64>(r - 1) * rb, xr,
+                              n);
         }
     }
 
     std::vector<f32> scores(total);
     for (u32 l = 0; l < p_.n_layer; ++l) {
         const LayerW& L = l_[l];
+        // One pass per projection for the whole block: every row shares the weights.
+        for (u32 r = 0; r < rows; ++r)
+            kern::rmsnorm(hb_.data() + static_cast<u64>(r) * n, x_.data() + static_cast<u64>(r) * n,
+                          static_cast<const f32*>(L.attn_norm.p), n, p_.eps);
+        mm(L.wq, hb_.data(), q_.data(), rows);
+        mm(L.wk, hb_.data(), k_.data(), rows);
+        mm(L.wv, hb_.data(), v_.data(), rows);
         for (u32 r = 0; r < rows; ++r) {
-            const f32* xr = x_.data() + static_cast<u64>(r) * n;
-            kern::rmsnorm(h_.data(), xr, static_cast<const f32*>(L.attn_norm.p), n, p_.eps);
-            mv(L.wq, h_.data(), q_.data() + static_cast<u64>(r) * qdim);
             head_norm(q_.data() + static_cast<u64>(r) * qdim, p_.n_head,
                       static_cast<const f32*>(L.q_norm.p));
             rope(q_.data() + static_cast<u64>(r) * qdim, p_.n_head, count + r);
-            mv(L.wk, h_.data(), k_.data() + static_cast<u64>(r) * kvw);
             head_norm(k_.data() + static_cast<u64>(r) * kvw, nkv, static_cast<const f32*>(L.k_norm.p));
             rope(k_.data() + static_cast<u64>(r) * kvw, nkv, count + r);
-            mv(L.wv, h_.data(), v_.data() + static_cast<u64>(r) * kvw);
         }
         // Non-causal attention over [context, block]; sliding layers keep
         // |q - k| < n_swa.
@@ -400,7 +452,7 @@ u32 Dflash::propose(u32 anchor, u32* out) {
                     scores[j] = acc * scale;
                 }
                 kern::softmax_inplace(scores.data(), total);
-                f32* oh = attn_.data() + static_cast<u64>(h) * hd;
+                f32* oh = att_.data() + static_cast<u64>(r) * qdim + static_cast<u64>(h) * hd;
                 std::memset(oh, 0, static_cast<u64>(hd) * sizeof(f32));
                 for (u32 j = 0; j < total; ++j) {
                     const f32 w = scores[j];
@@ -412,23 +464,21 @@ u32 Dflash::propose(u32 anchor, u32* out) {
                     for (u32 d = 0; d < hd; ++d) oh[d] += w * vj[d];
                 }
             }
-            mv(L.wo, attn_.data(), o_.data());
-            f32* xr = x_.data() + static_cast<u64>(r) * n;
-            for (u32 e = 0; e < n; ++e) xr[e] += o_[e];
         }
-        // SwiGLU FFN.
-        for (u32 r = 0; r < rows; ++r) {
-            f32* xr = x_.data() + static_cast<u64>(r) * n;
-            kern::rmsnorm(h_.data(), xr, static_cast<const f32*>(L.ffn_norm.p), n, p_.eps);
-            mv(L.gate, h_.data(), gate_.data());
-            mv(L.up, h_.data(), up_.data());
-            for (u32 i = 0; i < p_.n_ff; ++i) {
-                const f32 g = gate_[i];
-                gate_[i] = (g / (1.0f + std::exp(-g))) * up_[i];
-            }
-            mv(L.down, gate_.data(), o_.data());
-            for (u32 e = 0; e < n; ++e) xr[e] += o_[e];
+        mm(L.wo, att_.data(), o_.data(), rows);
+        for (u64 i = 0; i < static_cast<u64>(rows) * n; ++i) x_[i] += o_[i];
+        // SwiGLU FFN, batched the same way.
+        for (u32 r = 0; r < rows; ++r)
+            kern::rmsnorm(hb_.data() + static_cast<u64>(r) * n, x_.data() + static_cast<u64>(r) * n,
+                          static_cast<const f32*>(L.ffn_norm.p), n, p_.eps);
+        mm(L.gate, hb_.data(), gate_.data(), rows);
+        mm(L.up, hb_.data(), up_.data(), rows);
+        for (u64 i = 0; i < static_cast<u64>(rows) * p_.n_ff; ++i) {
+            const f32 g = gate_[i];
+            gate_[i] = (g / (1.0f + std::exp(-g))) * up_[i];
         }
+        mm(L.down, gate_.data(), o_.data(), rows);
+        for (u64 i = 0; i < static_cast<u64>(rows) * n; ++i) x_[i] += o_[i];
     }
 
     // Final norm + the target's LM head, one row per block slot.
@@ -441,7 +491,14 @@ u32 Dflash::propose(u32 anchor, u32* out) {
     for (u32 r = 0; r < rows; ++r) {
         f32* hn = hn_.data() + static_cast<u64>(r) * n;
         kern::rmsnorm(hn, x_.data() + static_cast<u64>(r) * n, static_cast<const f32*>(out_norm_.p), n, p_.eps);
-        mv(headw, hn, base_.data() + static_cast<u64>(r) * nv);
+    }
+    if (src_.gemm && rows > 1) {
+        // One pass over the head for every slot: the head is 460M weights, so a
+        // serial GEMV per slot paid for it seven times.
+        src_.gemm(src_.gemm_ctx, src_.head_type, src_.head, hn_.data(), base_.data(), nv, n, rows);
+    } else {
+        for (u32 r = 0; r < rows; ++r)
+            mv(headw, hn_.data() + static_cast<u64>(r) * n, base_.data() + static_cast<u64>(r) * nv);
     }
 
     // Semi-autoregressive Markov head.
