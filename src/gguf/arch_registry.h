@@ -102,6 +102,16 @@ bool arch_supported(const char* arch);
 // If the architecture is a known family that this build cannot execute, returns
 // the missing subsystem description; nullptr when executable or unknown.
 const char* arch_requirement(const char* arch);
+
+// Read-only views of the two tables. Both are matched by exact strcmp, so a
+// spelling that differs from what files actually carry silently does nothing:
+// that is how qwen4exp once reached a forward pass with no block layout behind
+// it. tests/test_arch_registry.cpp uses these to keep the tables disjoint.
+u32 arch_supported_count();
+const char* arch_supported_at(u32 i);
+u32 arch_required_count();
+const char* arch_required_at(u32 i);
+
 bool arch_resolve(const GgufFile& g, ModelConfig* cfg, char* err, u64 err_len);
 
 }  // namespace moksha

@@ -13,10 +13,15 @@ namespace {
 // (llama/mistral/qwen) or a packed routed-expert FFN plus optional shared expert
 // (qwen2moe/qwen3moe/mixtral/olmoe). Anything with a different block layout is
 // listed below and rejected with its missing subsystem named.
+// This list means "has a forward pass in this build", not "is a known family".
+// Anything named here is dispatched instead of refused, so a family whose block
+// layout is still unimplemented must NOT appear (qwen4exp was listed here while
+// forward_qwen4exp was a stub, which is how it reached a null weight pointer
+// instead of the clean refusal below). tests/test_arch_registry.cpp keeps the
+// two tables disjoint.
 const char* kSupported[] = {"llama", "mistral",  "mistral3", "qwen2",   "qwen3",   "qwen2moe",
                            "qwen3moe", "mixtral", "olmoe", "gpt-oss", "deepseek2", "qwen35",
-                           "qwen35moe", "nemotron_h", "bitnet", "qwen4exp", "gemma4",
-                           "gptoss_moe"};
+                           "qwen35moe", "nemotron_h", "bitnet", "gemma4", "gptoss_moe"};
 
 struct ArchRequirement {
     const char* arch;
@@ -27,9 +32,6 @@ struct ArchRequirement {
 // explicitly turns a confusing tensor-shape failure into an actionable error.
 const ArchRequirement kNeeds[] = {
     {"qwen3next", "Gated DeltaNet + gated full-attention hybrid layers"},
-    // Qwen3.5/3.6/3.8 and Bonsai 2 all emit `general.architecture = qwen35`
-    // (the underscore spelling `qwen3_5` appears in some conversions); both are
-    // handled by the Gated DeltaNet forward in the engine.
     // Both spellings occur: qwen4exp is what the released files carry, the
     // underscore form appears in some conversions.
     {"qwen4exp", "Gated DeltaNet + Qwen Sparse Attention + gated residual + n-gram embedding"},
@@ -114,6 +116,14 @@ const char* arch_requirement(const char* arch) {
     }
     return nullptr;
 }
+
+u32 arch_supported_count() { return static_cast<u32>(sizeof(kSupported) / sizeof(kSupported[0])); }
+
+const char* arch_supported_at(u32 i) { return i < arch_supported_count() ? kSupported[i] : nullptr; }
+
+u32 arch_required_count() { return static_cast<u32>(sizeof(kNeeds) / sizeof(kNeeds[0])); }
+
+const char* arch_required_at(u32 i) { return i < arch_required_count() ? kNeeds[i].arch : nullptr; }
 
 bool arch_resolve(const GgufFile& g, ModelConfig* cfg, char* err, u64 err_len) {
     if (err && err_len) err[0] = 0;
