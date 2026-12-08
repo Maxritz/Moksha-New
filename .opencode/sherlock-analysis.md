@@ -239,3 +239,63 @@ bandwidth would.
 - Llama Q8_0: prefill 210-218, decode 23-24
 - Qwen Q4_K_M: prefill 9.4-9.6, decode 4.2
 - gates q8_0 1.91e-6 / q4_k 5.72e-6, suite 9/9, greedy exact
+
+## [RUN-011] 2026-12-08 MODE: DEEP TARGET: Qwen3-30B-A3B MoE decode (i1-Q2_K)
+### BASELINE
+- Ryzen 9 5900XT, 16C/32T, AVX2+FMA3, 95.9 GB, MinGW g++ 13.2 -O2
+- Qwen3-30B-A3B-abliterated-erotic.i1-Q2_K: 48L, embd 2048, 128 experts top-8
+- MOKSHA_TRACE=1, 4 decode tokens, MoE GEMV row only (same bytes/work at every width)
+
+| threads | MoE wall ms | GB/s | Gdot/s | GB/s per thread |
+|---|---|---|---|---|
+| 1  | 956.27 | 2.74  | 7.58  | 2.74 |
+| 4  | 271.78 | 9.65  | 26.67 | 2.41 |
+| 8  | 150.24 | 17.46 | 48.24 | 2.18 |
+| 16 | 118.76 | 22.09 | 61.03 | 1.38 |
+
+Decode end to end: 14.6 tok/s (68.4 ms/token), of which MoE 118.8 ms/4 = 29.7 ms.
+
+### KERNEL ISOLATION (new: tools/bench_gemv.cpp)
+One thread, one shape, no engine, --spread 200 so the working set (39-275 MB) exceeds the 32 MB L3.
+
+| type | 768x768 | 2048x768 | 2048x2048 | cache-resident (spread 1) |
+|---|---|---|---|---|
+| q2_K | 2.9 GB/s / 9.0 Gdot/s | 2.9 / 8.9 | 3.1 / 9.3 | 2.8-2.9 |
+| q4_K | 8.3 / 14.7 | 8.2 / 14.5 | 9.3 / 16.6 | 8.9-10.1 |
+| q8_0 | 9.2 / 8.6 | 9.3 / 8.8 | 9.5 / 9.0 | 9.5-10.1 |
+| q4_0 | 13.0 / 23.1 | 12.7 / 22.6 | 13.3 / 23.6 | 14.2-15.6 |
+
+- Working set size changes nothing: the Q2_K kernel is ALU-bound per thread, not
+  bandwidth-bound. Q2_K costs 4.9x more per byte than Q4_0 (bit unpack plus the
+  scalar d/dmin/scale math per 64 elements).
+- Engine at 1 thread = 2.74 GB/s against the isolated 2.9: the engine adds ~5%
+  overhead when there is no concurrency. The kernel is NOT the MoE gap.
+
+### HARDWARE CEILING
+- 16 concurrent probe processes, each on its own buffers: 30.7 GB/s aggregate
+  (29.5 with scrambled matrix order). Scaling is 10.6x, not 16x.
+- Engine at 16 threads = 22.09 GB/s = 72% of that ceiling; per-thread 3.81 Gdot/s
+  against the 6.1 Gdot/s the ceiling implies.
+
+### HYPOTHESES
+| ID | Claim | Test | Result |
+|---|---|---|---|
+| H1 | pool's state_ (task counter) and remaining_ (completion counter) share a cache line; caller spins on one while 15 workers CAS the other | alignas(64) on both | FALSIFIED: 59.2/60.5/61.8 vs 61.0 baseline. Reverted. |
+| H2 | MoE task granularity is too fine at 16 threads | MOKSHA_MOE_SPLIT 4/8/16/32/48 | FALSIFIED: 48.5/50.3/56.7/60.1/59.4 Gdot/s. Finer is better; default (split=threads) is within noise of the best. |
+| H3 | expert matrices scattered through an 11 GB file cost TLB/prefetch | probe --shuffle across 200 matrices | FALSIFIED: 2.9 vs 2.8-2.9 GB/s. |
+| H4 | each thread is capped by ~4 lines in flight (MLP) | software prefetch 3 rows ahead in gemv_q2_K_q | FALSIFIED: probe 2.9 (unchanged), engine 60.9-61.2 vs 59.2-61.8. Reverted. |
+| H5 | in-process 16-thread dispatch loses to smaller pools | 2x8 and 4x4 threads looked 20% better (73.5/76.6 Gdot/s) | INVALID, recorded so it is not repeated: all processes ran the same greedy path and re-read the same weight pages, so DRAM traffic was deduplicated in L3. With distinct buffers the ceiling is 30.7 GB/s. |
+
+### CONCLUSION
+The Q2_K MoE path is at 72% of a measured 16-stream ceiling of 30.7 GB/s, and
+the residual is not the kernel (matches in isolation), not granularity, not page
+scatter, not MLP, not false sharing. Estimation per thread at 16 threads implies
+the loss happens between dispatches (96 MoE barriers per token) or in sustained
+in-flight requests, which is not distinguishable without a busy/idle number.
+
+### NEXT ACTION (no code until the number exists)
+Add a synchronisation trap to the pool: per-dispatch sum of per-task busy time
+against dispatch wall, reported in the MoE trace row as utilisation. If
+utilisation < 85% the fix is dispatch structure; if ~100% the fix is per-thread
+memory behaviour, and the ceiling above says it is worth at most 1.39x on the
+MoE phase (1.14x end to end) — not the 3-4x the earlier dense-model numbers were.

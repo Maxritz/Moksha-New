@@ -57,6 +57,11 @@ target_link_libraries(moksha_bench PRIVATE moksha moksha_internal)
 add_executable(moksha_logits tools/moksha_logits.cpp)
 target_link_libraries(moksha_logits PRIVATE moksha moksha_internal)
 
+# Kernel-only GEMV probe: one thread, one shape, no engine, so a quantized
+# kernel's bytes/s can be compared against the engine's per-expert average.
+add_executable(bench_gemv tools/bench_gemv.cpp)
+target_link_libraries(bench_gemv PRIVATE moksha moksha_internal)
+
 # Caps a child process inside a Windows Job Object so the RAM claim can be
 # measured under pressure instead of inferred from arithmetic.
 if(WIN32)
