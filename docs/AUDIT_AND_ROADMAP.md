@@ -65,7 +65,7 @@ REFUSED = loader rejects. "Evidence" is file:line I actually read.
 | Attention | SWA / sinks / retrieval | **GAP** | `engine.cpp:52-71` full O(n) FP32 |
 | Prefill | layer-major expert sweep | **GAP** | `engine.cpp:722` token-major loop |
 | Decode dispatch | flat (expert,tile) queue | **GAP** | `engine.cpp:578-598` per-expert loop |
-| MTP / speculative | 3–5 draft tokens | **GAP** | absent |
+| MTP / speculative | 3–5 draft tokens | **PART** | neural DSpark drafter (`--drafter`/`--spec`, `src/vm/dflash.cpp`): exact greedy output, correct but not yet faster (one target forward per committed token, no batched Inkling forward); suffix lookup still absent. See README "Speculative decoding" |
 | Vulkan UMA | zero-copy iGPU | **GAP** | absent |
 | ARM NEON/i8mm | second kernel family | **GAP** | absent (`topology.cpp:11` x86-only) |
 | Bitplane sidecar/repack | 2-bit cold plane | **GAP** | absent |
@@ -189,7 +189,9 @@ reproduced.
    KV:  FP32 ring ─► [sink+recent exact] + [FWHT-rotated Lloyd-Max turbo3/roto4]  ✗ none
    I/O: pread loop ─► [io_uring/IoRing QD24-48 + O_DIRECT coalesced DMA]         ✗ none
    GEMV: scalar K-quant ─► [vpdpbusd + vpshufb LUT, in-register]                 ✗ none
-   decode: 1 token ─► [MTP + suffix lookup, 3-5 draft verify]                    ✗ none
+   decode: 1 token ─► [DSpark drafter, 7-token block verify]                     ~ drafter done,
+                                                                                    verify unbatched
+                     [suffix lookup]                                                  ✗ none
    prefill N>1 ─► [UMA Vulkan zero-copy GEMM]                                    ✗ none
 ```
 
@@ -373,7 +375,7 @@ stay Performance). After fix: all 7 original tests PASS.
 | T11 — long-ctx probe | **DONE** | `--ctx-tokens N` in bench |
 | T12 — Windows prefetch | **DONE** | PrefetchVirtualMemory/DiscardVirtualMemory |
 | T2 (sinks/SWA) | **PARTIAL** | done for gpt-oss |
-| T4,T5,T10 | NOT STARTED/BLOCKED | io_uring(Linux-blocked), layer-major prefill, MTP |
+| T4,T5,T10 | NOT STARTED/BLOCKED | io_uring(Linux-blocked), layer-major prefill, suffix lookup. T10's neural drafter landed (DSpark, output-identical) but the verify path costs one target forward per committed token, so the ≥1.3× gate is not met |
 
 **Format support matrix (corpus-driven):** AVX2 for f32/f16/bf16/q8_0/q4_0/q4_1/q4_K/q5_K/q6_K/q2_K/
 iq4_nl/iq4_xs/mxfp4/nvfp4/q1_0 (14). Scalar for q5_0/q5_1/q3_K/tq1_0/tq2_0/q2_0/iq2_xxs/iq2_xs/
@@ -421,3 +423,53 @@ matching FWHT + sign flips to activations or output is gibberish** (per PrismML 
 
 ### ROCmFPX (fork types): 100 Q4_0_ROCMFP4 {u8 qs[16]; u8 e[2]} 18 B; 101 FAST {u8 qs[16]; u8 e} 17 B;
 102 Q6_0 {u8 qs[24]; u8 e[2]} 26 B; 107 Q2_0 {u8 qs[8]; u8 e[2]} 10 B. Codebook10 {0,1,2,3,4,6,8,10,…}. **DONE.**
+
+---
+
+## 12. DSpark / DFlash block drafter (implemented, measured)
+
+`--drafter PATH` + `--spec` run the model authors' speculative draft for
+Inkling-2-Mini (`dspark-Inkling-2-Mini-Q8_0.gguf`, arch `dflash`) beside the
+target. Code: `src/vm/dflash.{h,cpp}` (drafter), `Engine::attach_drafter` /
+`draft_propose` (`src/vm/engine.cpp`), the tap capture inside
+`Engine::forward_inkling`, and the verify loop in `tools/moksha_cli.cpp`.
+
+**Graph, as implemented** (checked against llama.cpp `src/models/dflash.cpp` and
+`src/models/dspark.cpp`):
+
+- Target features: `target_layers = [5, 23, 41, 48]` are 1-based layer
+  applications, 48 being the final normed row; the others are the hidden state
+  before applications 5, 23 and 41. Each drafter layer mixes them with its own
+  `ctx_mix` → `ctx_norm` → `attn_k_ctx`/`attn_v_ctx` (per-head norm + rope at the
+  token's position) into that position's context K/V.
+- Block: the last committed token's embedding (rms-normed with the target's
+  `token_embd_norm`) followed by `mask_embd` rows 0..6, at positions `n..n+7`,
+  non-causal attention over `[context, block]`, `|q-k| < 1025` on sliding layers.
+  Slot 0 is a bonus anchor (`sample_from_anchor = false`), so 7 tokens per block.
+- Markov head: `joint = [state, markov_w1[prev], hidden_i, f_rnn]` → `joint_proj`
+  (5120→768) → `gate = sigmoid(chunk0)`, `cand = tanh(chunk1)`,
+  `state = cand + gate*(state - cand)`, `markov = tanh(chunk2)` → `markov_w2` +
+  bias → `col = softcap(30)·tanh((base_i + bias)/30)`; `prev` is the argmax of the
+  previous slot.
+- Verification is greedy and sequential and evaluates only committed tokens, so
+  the emitted text is identical to plain greedy decode (measured: 32/32 tokens
+  byte-identical on IQ3_S and Q2_K_XL).
+
+**Measured acceptance** (Q2_K_XL + Q8_0 draft, greedy, 32 tokens, 7 prompts):
+36.0% of 455 proposals overall; per slot (hits/tries) 1: 48/65 (74%),
+2: 35/47 (74%), 3: 28/34 (82%), 4: 19/26 (73%), 5: 14/18 (78%), 6: 11/14 (79%),
+7: 9/11 (82%). The 65 slot-1 tries are too few to resolve a few points of the
+gap to the card's 6/7 (86%); the remaining suspects are untested rather than
+identified.
+Code prompts 51–57%, prose 14%. The upstream card reports 65%/36% on two
+prompts; this drafter reproduces that range on code but not on open prose.
+
+**Cost** (same box, 32 threads): draft block 104 ms = block 37 + LM head 21 +
+Markov 46; 417 ms before the head/block batching. Plain decode 241 ms/token, so
+`--spec` is 0.90× (code) and 0.82× (prose): verification costs one target
+forward per committed token and `inkling2_loop` has no batched forward path.
+
+**Open work, in order of payoff:** a batched Inkling verify (the only route to
+a speedup; per-token expert streaming caps the gain at roughly 1.1–1.2×, an
+estimate from measured components), and a RAM Q8_0 re-pack of `markov_w2`
+(102 MB streamed 7× per block ≈ 46 ms, so ~20 ms/block to be had).

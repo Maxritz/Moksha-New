@@ -30,7 +30,7 @@ at 1.42 tok/s, which is the cost of a model that cannot stay resident.
    Splits the MoE cache into a pure mathematical **Logical Cache `L`** (driven by `Fate` adjacent-gate lookahead and `Pre-Attention` predictors) and a timing-only **Physical Store `P`**, paired with canonical ascending-`expert_id` FP32 reductions. Paged runs at 25% RAM produce **0-byte logit difference** vs. 100% RAM-resident runs (**Gate B**).
 3. **Phase-Bifurcated Execution + `MTP` / Suffix-Lookup Amortization (`PDScope`, `MoE-CORE`, `Strata`):**
    - **Prefill (`N > 1`):** **Layer-Major Expert Sweep** buckets all prompt tokens by expert per layer — loading each active expert from flash **at most once for the entire prompt** and executing tiled AVX2 batch GEMMs.
-   - **Decode (`N = 1..4`):** Flattens all `top_k` expert row blocks into one lock-free `(expert, 64-row)` work queue across all physical P+E cores, streams cold misses via `PREFETCHNTA`, and verifies 3–5 draft tokens per pass (**MTP head + context suffix lookup**) for a **1.6×–2.2× tok/s boost**.
+   - **Decode (`N = 1..4`):** Flattens all `top_k` expert row blocks into one lock-free `(expert, 64-row)` work queue across all physical P+E cores, streams cold misses via `PREFETCHNTA`, and verifies 3–5 draft tokens per pass (**MTP head + context suffix lookup**) for a **1.6×–2.2× tok/s boost**. The neural half of this now exists (see [Speculative decoding](#speculative-decoding-dspark-drafter)) and measured **0.9×** here, because verification still costs one target forward per token; the multiplier above is the design target, not a measurement.
 4. **Demoscene In-Register SIMD Microkernels (`Vec-LUT`, `T-MAC`, `PolyQ`, `BITCOS`):**
    Quantizes input activations once per sub-layer (`Q8_0` + pre-summed zero-point offsets) and evaluates compressed GGUF weights directly in registers via **AVX2 integer dot** (`vpmaddubsw` + `vpmaddwd`, no VNNI required) on x86 and **`sdot`/`smmla` + `vqtbl1q` LUTs** on ARM64, with single-pass fused `Gate + Up + SwiGLU`. The activation is quantized **once per GEMV** and shared across all thread tasks and all `k` experts (`box::quantize_q8_0_sums` + `box::gemv_q`), so parallel decode never re-quantizes the same vector.
 5. **SIMD-Vectorized `TurboQuant` (`turbo3`) + `Roto4` (`roto4` / `roto3`) KV Compression (Evolved from `Kraken-x`):**
@@ -111,6 +111,7 @@ place, but no MSVC toolchain was available to compile it.
 ./moksha_cli --model model.gguf                       # interactive
 ./moksha_cli --model model.gguf --prompt "Once upon" --tokens 128 --threads 4
 ./moksha_cli --model model.gguf --prompt "hi" --paged --copy --slots 64
+./moksha_cli --model model.gguf --drafter draft.gguf --spec --prompt "Once upon" --tokens 128
 ./moksha_cli --model model.gguf --inspect             # GGUF tensor table (works for unsupported archs)
 ./moksha_bench --model model.gguf --threads 4 --paged --copy --slots 64
 ./moksha_bench --model model.gguf --paged --copy --slots 16 --evict lfu --steps 24
@@ -158,6 +159,93 @@ it is now a wash** — see
 [Measured on real checkpoints](#measured-on-real-checkpoints-next-use-vs-lfu).
 Neither rule can change an output: they only decide which bytes occupy a slot.
 
+## Speculative decoding (DSpark drafter)
+
+`--drafter PATH` attaches a DSpark/DFlash block drafter (GGUF arch `dflash`) to
+the loaded model, and `--spec` decodes by drafting blocks and verifying them.
+This is the pairing the model authors ship: `Inkling-2-Mini-GSQ-RCO-*.gguf` as
+the target and `dspark-Inkling-2-Mini-Q8_0.gguf` (or the BF16 conversion) as the
+drafter, from the same repo
+([ISTA-DASLab/Inkling-2-Mini-GSQ-RCO-GGUF](https://huggingface.co/ISTA-DASLab/Inkling-2-Mini-GSQ-RCO-GGUF)).
+The drafter works with Inkling-2-Mini only: it has no tokenizer of its own, it
+borrows the target's embedding table and LM head, and its 2304-wide hidden state
+has to match.
+
+```bash
+./moksha_cli --model Inkling-2-Mini-GSQ-RCO-IQ3_S.gguf \
+             --drafter dspark-Inkling-2-Mini-Q8_0.gguf --spec \
+             --prompt "def quicksort(a):" --tokens 64 --temp 0
+```
+
+**What it is.** A 3-block, 2304/9216 transformer (24 query / 8 KV heads,
+head_dim 128) exported from the base model's `mtp.safetensors`. It runs as a
+separate `GgufFile` beside the target, not as part of the decoder graph. Its
+context comes from four taps of the target's own residuals — `target_layers =
+[5, 23, 41, 48]`, where 48 is the final normed row and the other three are the
+hidden state after the 5th, 23rd and 41st layer application (the loop counts
+each re-run pass separately). Each layer mixes the four taps with its own
+`ctx_mix`, norms, and projects `attn_k_ctx`/`attn_v_ctx` into that position's
+K/V. The drafter's KV cache therefore holds the target's committed positions
+and nothing of its own; its `push()` runs at the end of the target's forward
+pass, so the cost is one small GEMV per committed token, not a second model.
+
+Per proposal, the drafter reads the last committed token's embedding plus 7
+learned `mask_embd` rows as one 8-row block at positions `n…n+7`, attends over
+`[context, block]` non-causally (sliding-window layers keep `|q-k| < 1025`),
+and runs the block through all three layers with the GEMM batched across rows.
+The target's LM head produces logits for all 8 slots in one pass, then the
+DSpark Markov head walks the block left to right: slot `i` adds a low-rank bias
+from `markov_w1[prev]` through `joint_proj` into a gated recurrent state, and
+the result is `softmax(30 · tanh((base_i + bias_i)/30))`. Slot 0 is a bonus
+anchor (the model sets `sample_from_anchor = false`), so a block proposes 7
+tokens.
+
+**Verification.** The loop is greedy and sequential: the drafter proposes 7
+tokens, the target evaluates the committed token, and a candidate is kept only
+when it equals the target's own argmax. Rejected candidates are never evaluated
+by the target, so there is nothing to roll back and the emitted text is
+*identical* to plain greedy decode, not merely close. Measured: byte-identical
+on 32 tokens for both `IQ3_S` and `Q2_K_XL`.
+
+**Measured** (Ryzen 9 5900XT, 32 threads, greedy, 32 tokens):
+
+| | tokens/s | ms/token |
+|---|---|---|
+| plain decode, Q2_K_XL | 4.15 | 241 |
+| `--spec`, code prompts | 3.73–3.76 | 266–268 |
+| `--spec`, prose prompt | 3.41 | 293 |
+
+So it is **not yet a speedup**: verification is one target forward per
+committed token and the Inkling path in this engine has no batched forward, so
+speculative decode pays the full undecoded prompt cost plus the drafter. The
+draft block itself is 104 ms (block 37, LM head 21, Markov head 46).
+
+Acceptance over those 7 greedy prompts: **36.0% of 455 proposals**, per slot
+(hits/tries) 1: 48/65 (74%), 2: 35/47 (74%), 3: 28/34 (82%), 4: 19/26 (73%),
+5: 14/18 (78%), 6: 11/14 (79%), 7: 9/11 (82%). Per prompt it ranges from 14%
+(prose) to 57% (code), so the average hides most of the story. The upstream card
+reports 65% and 36% on two prompts and a 6/7 block in its own comments; 65
+slot-1 tries here are too few to say whether the few-point gap to that is real.
+Per-slot counts are printed at the end of every run (`[spec slots] 1:6/7 2:5/6 …`),
+along with `[spec blocks]` and `[draft split]`.
+
+| factor | acceptance | note |
+|---|---|---|
+| rotate-half rope (default) | 36.0% of 455 | vs 25.0% of 581 interleaved, 7 prompts |
+| anchor `token_embd_norm` (default) | +3 points | what the reference `build_dspark_inp_block` does |
+| BF16 mask rows read through `dequant_row` | required | they are BF16, not F32 |
+| context row 0 = anchor **before** the block | required | not one of the block's own rows |
+| `markov_w2` kept in source precision | — | streamed 7x per block (46 ms); a RAM Q8_0 re-pack like `--bake` is the obvious next step |
+
+Three switches exist only to reproduce measurements:
+`MOKSHA_DFLASH_ROPE=norm` selects interleaved rope, `MOKSHA_DFLASH_TOKNORM=0`
+skips the anchor norm, and `MOKSHA_DFLASH_NOBATCH=1` restores one GEMV per
+block row and head slot (417 ms/block). None of them change the emitted text.
+
+> The `dflash` families stay in the not-executable table below for a different
+> reason: `--model` on a draft file is still refused, because a draft is not a
+> decoder.
+
 ## Architecture support
 
 Executable today (llama-style decoder: full attention + dense FFN + top-k MoE FFN):
@@ -183,7 +271,7 @@ rather than miscomputing:
 | `phi3` | Phi-3 block layout (needs the qwen4 pre-tokenizer with ignore_merges) |
 | `starcoder2` | StarCoder2 block layout |
 | `laguna`, `spark2_5` | Laguna / Spark 2.5 block layout |
-| `dflash`, `dflash-draft`, `qwen35-dflash-draft`, `dspark` | DFlash / DSpark block layout |
+| `dflash`, `dflash-draft`, `qwen35-dflash-draft`, `dspark` | a DSpark draft is not a decoder: attach it to its target with `--drafter` instead (see [Speculative decoding](#speculative-decoding-dspark-drafter)) |
 | `modern-bert` | ModernBERT encoder layout |
 | `k2-horizon` | K2-Horizon block layout |
 | `lfm2moe`, `llada-moe` | LFM2 / LLaDA MoE block layout |
@@ -385,7 +473,7 @@ instead of guessing. Nothing in this table is a small edit.
 | `io_uring` / `IoRing`, QD 24–48 | raw syscall ring, batched submission, `O_DIRECT` alignment | today `pread` + worker-parallel batches, which is why Regime B is copy-based |
 | AVX-VNNI `vpdpbusd` kernels | `gemv_vnni.cpp` for Q2_K/Q3_K/IQ plus K-quant SIMD generally | optional accelerator only: the AVX2 integer-dot kernels in `src/kernels/zen3_box.cpp` already cover Q4_0/Q4_1/Q5_0/Q5_1/Q4_K/Q5_K/Q6_K/Q2_K/Q3_K, so Zen3 (no VNNI) runs the full K-quant set at 4.5–12.4 GMAC/s; VNNI would be a bonus on newer silicon, never a requirement |
 | ARM NEON `sdot`/`i8mm` kernels | a second kernel family behind the same dispatch table | no ARM machine here to gate it; x86-64 only for now |
-| Turbo3/Roto4 KV compression, MTP + suffix lookup, Layer-Major prefill, static bytecode VM, ARD directory, `.moksha.bp` packer, Vulkan | one subsystem each | KV is FP32; none of these have code |
+| Turbo3/Roto4 KV compression, suffix lookup, Layer-Major prefill, static bytecode VM, ARD directory, `.moksha.bp` packer, Vulkan | one subsystem each | KV is FP32; none of these have code. (A neural MTP-style drafter now exists — see [Speculative decoding](#speculative-decoding-dspark-drafter) — but nothing here is related to it.) |
 | chat templates, SentencePiece unigram encoder | template table + SPM encoder | SPM models fall back to greedy longest-match; the byte-level BPE path is fixture-tested but never diffed token-for-token against a reference encoder |
 - Windows: cross-compiled for x86-64 Windows (clang/MinGW-UCRT) with both the
   direct `make` and CMake builds; all seven test binaries pass and inference
