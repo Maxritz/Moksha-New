@@ -130,6 +130,16 @@ bool arch_supported(const char* arch);
 // the missing subsystem description; nullptr when executable or unknown.
 const char* arch_requirement(const char* arch);
 
+// RoPE pairing this architecture's files need, from llama.cpp's per-arch table
+// (src/llama-model.cpp, llm_arch_rope_type). true = rotate pairs of consecutive
+// head values (2i, 2i+1), the llama family, whose converter permutes the q/k
+// rows; false = NEOX half-split pairs (i, i + head_dim/2), the Qwen, Gemma and
+// Phi families. Unknown archs get false (half-split), the same default the
+// loader applies to anything it does not recognise. tests/test_arch_registry.cpp
+// pins one answer per supported arch, so a new arch cannot inherit a pairing by
+// accident.
+bool arch_rope_norm(const char* arch);
+
 // Read-only views of the two tables. Both are matched by exact strcmp, so a
 // spelling that differs from what files actually carry silently does nothing:
 // that is how qwen4exp once reached a forward pass with no block layout behind

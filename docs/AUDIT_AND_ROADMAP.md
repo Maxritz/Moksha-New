@@ -621,6 +621,11 @@ deepseek2, NEOX for everything else this build runs), and
 → 0.0333 at one key, 0.4527 → 0.0690 at two, 2.2450 → 0.0924 at three; the long gate
 0.0333 at one key through 0.0924 at its worst bucket, tol 0.750; the Qwen3-4B
 oracle is unchanged (half-split, as before) and all 19 tests pass. The history
+`tests/test_arch_registry.cpp` pins one pairing per supported architecture (18 of them:
+adjacent for llama/mistral/mixtral/mistral3/deepseek2, half-split for the rest, with
+qwen35/qwen35moe and inkling2_loop listed as carve-outs that do not run the shared
+rope), and fails when a supported arch has no pin — verified by flipping a pin and by
+adding a probe arch. The history
 below is kept as written: it is what the wrong pairing looked like.
 
 **Open work, in order of payoff:** the logits differential gate is now wired up

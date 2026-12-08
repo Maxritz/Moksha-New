@@ -14,6 +14,16 @@
 // A third check pins the spelling of every arch string that real files in this
 // collection carry, so a table entry that matches nothing shows up as a test
 // failure instead of as dead code that looks like coverage.
+//
+// The fourth pins the RoPE pairing per architecture. That pairing is not a
+// style choice: llama.cpp rotates consecutive head pairs for the llama family
+// (its converter permutes the q/k rows to suit), and half-split pairs for the
+// Qwen, Gemma and Phi families. Getting it wrong is invisible to every test
+// that does not compare logits — Llama-3.2-1B read 2.245 nats wrong at three
+// keys with half-split on a permuted file, and Qwen3-4B reads 1.31 nats wrong
+// with consecutive pairs on an unpermuted one. Both gates now pass, so the
+// remaining risk is a *new* arch inheriting whichever default happens to be in
+// the code; this table makes that fail until someone classifies it.
 #include <cstdio>
 #include <cstring>
 
@@ -22,6 +32,7 @@
 using moksha::arch_required_at;
 using moksha::arch_required_count;
 using moksha::arch_requirement;
+using moksha::arch_rope_norm;
 using moksha::arch_supported;
 using moksha::arch_supported_at;
 using moksha::arch_supported_count;
@@ -50,6 +61,41 @@ const char* kSeenInFiles[] = {
     "nemotron_h_moe", "qwen2", "qwen3",   "qwen35",           "qwen35-dflash-draft",
     "qwen35moe", "qwen3moe", "qwen3vl",   "qwen4exp",         "spark2_5",
 };
+
+// One entry per architecture this build can execute. `adjacent` is the pairing
+// its GGUF needs: true = pairs of consecutive head values (llama.cpp's
+// LLAMA_ROPE_TYPE_NORM), false = NEOX half-split pairs (i, i + head_dim/2).
+struct RopePin {
+    const char* arch;
+    bool adjacent;
+};
+
+const RopePin kRopePin[] = {
+    // llama family: llama.cpp uses LLAMA_ROPE_TYPE_NORM and its converter
+    // permutes q/k. deepseek2 (MLA) rotates consecutive pairs in its own kernel,
+    // so the flag is not consulted there, but the arch belongs to this group.
+    {"llama", true},    {"mistral", true}, {"mixtral", true},
+    {"mistral3", true}, {"deepseek2", true},
+    // NEOX half-split on unpermuted rows: Qwen, Gemma, Phi, gpt-oss, OLMoE,
+    // BitNet, Nemotron-H.
+    {"qwen2", false},     {"qwen3", false},     {"qwen2moe", false},
+    {"qwen3moe", false},  {"olmoe", false},     {"gemma4", false},
+    {"gpt-oss", false},   {"gptoss_moe", false}, {"nemotron_h", false},
+    {"bitnet", false},
+    // Carve-outs, pinned so a flip still fails: qwen35/qwen35moe run their own
+    // partial-width rope (half-split) instead of kern::rope_inplace, and
+    // inkling2_loop has no rope at all (relative attention bias). llama.cpp
+    // gives QWEN35/QWEN35MOE LLAMA_ROPE_TYPE_IMROPE, which this build has not
+    // implemented; that gap is tracked, not covered, by this entry.
+    {"qwen35", false}, {"qwen35moe", false}, {"inkling2_loop", false},
+};
+
+const RopePin* find_pin(const char* arch) {
+    for (const RopePin& p : kRopePin) {
+        if (std::strcmp(p.arch, arch) == 0) return &p;
+    }
+    return nullptr;
+}
 
 }  // namespace
 
@@ -102,13 +148,36 @@ int main() {
         check(!(supported && refused), "arch '%s' is both supported and refused%s", a);
     }
 
+    // 5. The RoPE pairing is pinned per architecture: the llama family gets
+    //    consecutive pairs, the Qwen/Gemma/Phi families half-split. A supported
+    //    arch with no pin fails (classify it), a pin whose arch is not supported
+    //    fails (stale entry), and an unknown arch must keep the half-split
+    //    default the loader falls back to.
+    for (const RopePin& p : kRopePin) {
+        check(arch_supported(p.arch), "rope pair pinned for '%s', which is not a supported arch%s",
+              p.arch);
+        check(arch_rope_norm(p.arch) == p.adjacent,
+              "arch '%s' must use %s rope pairs", p.arch,
+              p.adjacent ? "consecutive (adjacent)" : "half-split (NEOX)");
+    }
+    for (moksha::u32 i = 0; i < n_sup; ++i) {
+        const char* s = arch_supported_at(i);
+        check(find_pin(s) != nullptr,
+              "supported arch '%s' has no pinned RoPE pairing: add it to kRopePin%s (adjacent "
+              "for the llama family, half-split for Qwen/Gemma/Phi)",
+              s);
+    }
+    check(!arch_rope_norm("unknown-arch") && !arch_rope_norm(""),
+          "an unknown architecture must keep the half-split default%s%s", "", "");
+
     if (g_fail) {
         std::printf("test_arch_registry: %d failure(s)\n", g_fail);
         return 1;
     }
     std::printf("test_arch_registry: %u supported, %u refused, %u distinct arch strings "
-                "seen in files all classified\n",
+                "seen in files all classified, %u RoPE pairings pinned\n",
                 n_sup, n_req,
-                static_cast<unsigned>(sizeof(kSeenInFiles) / sizeof(kSeenInFiles[0])));
+                static_cast<unsigned>(sizeof(kSeenInFiles) / sizeof(kSeenInFiles[0])),
+                static_cast<unsigned>(sizeof(kRopePin) / sizeof(kRopePin[0])));
     return 0;
 }

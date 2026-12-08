@@ -111,6 +111,20 @@ bool arch_supported(const char* arch) {
     return false;
 }
 
+bool arch_rope_norm(const char* arch) {
+    // Copied from llama.cpp's llm_arch_rope_type: NORM (consecutive pairs) for
+    // the llama family, NEOX (half-split) for everything else this build runs.
+    // The pairing has to follow the architecture because the converter permutes
+    // the q/k rows for the NORM archs: half-split on a permuted file rotates the
+    // wrong pairs (Llama-3.2-1B read 6.58 nats wrong, 0.09 after the fix), while
+    // consecutive pairs on an unpermuted one does the same to Qwen3.
+    static const char* kNorm[] = {"llama", "mistral", "mixtral", "mistral3", "deepseek2"};
+    for (const char* n : kNorm) {
+        if (std::strcmp(arch, n) == 0) return true;
+    }
+    return false;
+}
+
 const char* arch_requirement(const char* arch) {
     for (const ArchRequirement& r : kNeeds) {
         if (std::strcmp(r.arch, arch) == 0) return r.needs;
@@ -187,18 +201,8 @@ bool arch_resolve(const GgufFile& g, ModelConfig* cfg, char* err, u64 err_len) {
     arch_f32(g, a, "attention.layer_norm_rms_epsilon", &cfg->rms_eps);
     if (cfg->rms_eps <= 0) cfg->rms_eps = 1e-5f;
 
-    // RoPE pairing, copied from llama.cpp's arch table (llama-model.cpp,
-    // llm_arch_rope_type): NORM rotates consecutive pairs for the llama family;
-    // every other arch this build runs is NEOX (half-split). The pairing must
-    // follow the architecture because the converter permutes q/k rows for the
-    // NORM archs.
-    static const char* kRopeNorm[] = {"llama", "mistral", "mixtral", "mistral3", "deepseek2"};
-    for (const char* n : kRopeNorm) {
-        if (std::strcmp(a, n) == 0) {
-            cfg->rope_norm = true;
-            break;
-        }
-    }
+    // RoPE pairing per architecture; see arch_rope_norm.
+    cfg->rope_norm = arch_rope_norm(a);
 
     bool norm_topk = false;
     char key[160];
