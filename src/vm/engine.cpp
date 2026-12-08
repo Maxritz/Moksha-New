@@ -2482,22 +2482,6 @@ bool Engine::moe(u32 layer, const f32* xin) {
     const bool baked = bake_.active();
     if (!baked) store_.hint(layer, sel, k);
 
-    // Ahead mode: record this layer's selection now and start reading the NEXT
-    // layer's predicted experts, so the read overlaps this layer's expert compute
-    // instead of sitting in front of the next layer's. Recording here rather than
-    // at the end of the layer keeps the predictor's statistics identical to the
-    // non-ahead mode -- the only difference is when the bytes are requested.
-    const bool ahead = opts_.ahead && !baked;
-    if (ahead) {
-        logical_.record(layer, sel, k);
-        u32 next_[kMaxRoute];
-        // Warm no more than the layer can consume: a layer takes exactly k
-        // experts, so a longer guessed list is speculative bytes that are read
-        // from the SSD and thrown away.
-        const u32 nn = std::min<u32>(logical_.predict(layer + 1, next_, kMaxRoute), k);
-        if (nn) store_.warm_async(layer + 1, next_, nn);
-    }
-
     // Fate lookahead prefetch computed at the previous layer. The eviction hint
     // only takes the top `k` predictions: that is how many experts the layer can
     // consume, so protecting more would protect slots that cannot be used before
@@ -2505,7 +2489,7 @@ bool Engine::moe(u32 layer, const f32* xin) {
     if (pred_n_) {
         if (!baked) {
             store_.hint(layer, pred_, std::min(pred_n_, k));
-            if (!ahead) store_.prefetch(layer, pred_, pred_n_, &pool_);
+            store_.prefetch(layer, pred_, pred_n_, &pool_);
         }
         pred_n_ = 0;
     }
@@ -2653,7 +2637,7 @@ bool Engine::moe(u32 layer, const f32* xin) {
 
     kern::vec_add(x_, moe_out_, cfg_.n_embd);
 
-    if (!ahead) logical_.record(layer, sel, k);
+    logical_.record(layer, sel, k);
     route_counts_[layer] = k;
     if (route_lists_[layer]) std::memcpy(route_lists_[layer], sel, k * sizeof(u32));
     // Post-prefill warm-up: record the experts this prompt token selected.

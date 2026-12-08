@@ -199,17 +199,19 @@ instead of from a fixed fraction of free RAM. An 18.7 GB *dense* model at
 expert streaming cannot shrink a dense model`.
 
 
-`--ahead` reads the *next* layer's predicted experts while the current layer is
-computed, instead of the default synchronous read at the start of the layer that
-needs them. It is a measured **loss** on disk-bound hardware, and is off by
-default. A/B on the 21.2 GB MiniCPM-V-4.7-35B-A3B above, `--ram-gb 6` (1532
-slots, 838 evictions), 16 decode tokens, 16 threads, `MOKSHA_PROFILE=1`:
+**Measured: reading ahead of the layer is a loss here.** Issuing the next
+layer's predicted expert reads *during* the current layer, on a dedicated I/O
+thread, instead of the default synchronous read at the start of the layer that
+needs them, was built and measured on disk-bound hardware, then removed: a run
+that is already bounded by the disk loses from it. A/B on the 21.2 GB
+MiniCPM-V-4.7-35B-A3B above, `--ram-gb 6` (1532 slots, 838 evictions), 16
+decode tokens, 16 threads, `MOKSHA_PROFILE=1`:
 
-| mode | decode | expert wait (`acquire=`) | bytes read speculatively |
+| read-ahead guess | decode | expert wait (`acquire=`) | bytes read speculatively |
 | --- | --- | --- | --- |
-| default (read at layer start) | **7.65 / 7.77 tok/s** | 0.83–1.14 s | 0 |
-| `--ahead`, top-8 guess | 5.93 / 5.84 tok/s | 1.70 / 1.72 s | 9.6 GiB |
-| `--ahead`, top-16 guess | 5.15 / 5.13 tok/s | 2.22 / 2.24 s | 14.4 GiB |
+| none (read at the layer start) | **7.65 / 7.77 tok/s** | 0.83–1.14 s | 0 |
+| next layer, top-8 guess | 5.93 / 5.84 tok/s | 1.70 / 1.72 s | 9.6 GiB |
+| next layer, top-16 guess | 5.15 / 5.13 tok/s | 2.22 / 2.24 s | 14.4 GiB |
 
 The reason is precision, not plumbing. The Fate predictor's cross-layer guess hits
 **26.9%** of the experts the next layer actually uses (1475/5488 on this run), so
@@ -218,10 +220,10 @@ top-8 and 3.3× at top-16. On a workload that is already disk-bandwidth-bound,
 those extra reads take the bus from the mandatory misses: expert wait roughly
 doubles and decode drops by a quarter. Hiding read latency only pays when the disk
 is idle; here it never is. The lever that did work is fewer bytes per token (a
-bigger ring from the same RAM budget), not earlier requests. Both modes produce
-bit-identical logits (`moksha_logits --ram-gb 2` with and without `--ahead`: 115
-identical lines on the exact-MoE reformat), because residency never reaches
-routing or reduction order.
+bigger ring from the same RAM budget), not earlier requests. Both variants gave
+bit-identical logits (115 identical lines on the exact-MoE reformat at
+`--ram-gb 2`), because residency never reaches routing or reduction order, so the
+loss was pure I/O and the code is gone rather than kept behind a switch.
 
 `--loops N` (optionally bounded by `--loop-begin`/`--loop-end`) applies
 weight-tied looping: every layer in the span is executed N times over the same
