@@ -100,9 +100,12 @@ if(Python3_Interpreter_FOUND)
             --baseline ${MOKSHA_BENCH_BASELINE} --bench $<TARGET_FILE:moksha_bench> --reps 2
     DEPENDS moksha_bench USES_TERMINAL
     COMMENT "Checking moksha_bench against the recorded numeric baseline")
+  # The pressured profile is recorded on its own: its entries evict their own
+  # working set on a token cadence, and anything else loading models first moves
+  # their fault rate. Run the two targets separately, never in one sweep.
   add_custom_target(bench-baseline
     COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tools/bench_check.py
             --baseline ${MOKSHA_BENCH_BASELINE} --bench $<TARGET_FILE:moksha_bench> --update --reps 2
     DEPENDS moksha_bench USES_TERMINAL
-    COMMENT "Re-recording the moksha_bench numeric baseline")
+    COMMENT "Re-recording the moksha_bench numeric baseline (pressured profile: add --profile pressured separately)")
 endif()

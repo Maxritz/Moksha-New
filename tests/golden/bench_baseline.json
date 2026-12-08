@@ -596,8 +596,8 @@
       "name": "gigabatem-7b-q8_0-kvq4-32k-trim",
       "profile": "pressured",
       "pressure": {
-        "trim_ms": 100,
-        "trims": 80
+        "trim_every_tokens": 4,
+        "trim_slice_tokens": 64
       },
       "model": "H:/OLLAMA-Models/GGUF/GIGABATEMAN-7B.Q8_0.gguf",
       "args": [
@@ -609,28 +609,31 @@
         "32768",
         "--kvq4"
       ],
-      "note": "resident set discarded every 100 ms: the 16 GB box that cannot hold the run",
+      "note": "resident set discarded every 4 decoded tokens: the 16 GB box that cannot hold the run",
       "arena_mb": 1181.6,
       "kv_mb": 576.0,
-      "rss_mb": 5449.0,
+      "rss_mb": 0.3,
       "loads": 0,
       "evictions": 0,
-      "peak_rss_mb": 7211.9,
+      "peak_rss_mb": 7217.2,
       "recorded_with": "./build-cmake/moksha_bench.exe",
-      "prefill_tok_s": 11.05,
-      "decode_tok_s": 1.39,
-      "peak_commit_mb": 1340.7,
-      "faults_per_token": 1175415.5,
-      "page_faults": 316186761,
+      "prefill_tok_s": 9.34,
+      "decode_tok_s": 1.96,
+      "peak_commit_mb": 1340.8,
+      "faults_per_token": 463037.8,
+      "page_faults": 118542272,
       "fp": "d9142009215b0329",
-      "fpn": "eee678cda999e26e"
+      "fpn": "eee678cda999e26e",
+      "recorded_reps": 2,
+      "faults_per_token_spread_pct": 0.0,
+      "faults_per_token_runs": 2
     },
     {
       "name": "gigabatem-7b-q8_0-32k-trim",
       "profile": "pressured",
       "pressure": {
-        "trim_ms": 100,
-        "trims": 80
+        "trim_every_tokens": 4,
+        "trim_slice_tokens": 64
       },
       "model": "H:/OLLAMA-Models/GGUF/GIGABATEMAN-7B.Q8_0.gguf",
       "args": [
@@ -641,22 +644,25 @@
         "--ctx",
         "32768"
       ],
-      "note": "resident set discarded every 100 ms: the 16 GB box that cannot hold the run",
+      "note": "resident set discarded every 4 decoded tokens: the 16 GB box that cannot hold the run",
       "arena_mb": 8221.6,
       "kv_mb": 4096.0,
-      "rss_mb": 5173.9,
+      "rss_mb": 0.3,
       "loads": 0,
       "evictions": 0,
-      "peak_rss_mb": 7254.6,
+      "peak_rss_mb": 8202.7,
       "recorded_with": "./build-cmake/moksha_bench.exe",
       "commit_budget_mb": null,
-      "prefill_tok_s": 10.15,
-      "decode_tok_s": 1.35,
+      "prefill_tok_s": 5.5,
+      "decode_tok_s": 1.94,
       "peak_commit_mb": 8394.5,
-      "faults_per_token": 1204964.9,
-      "page_faults": 324135571,
+      "faults_per_token": 472109.3,
+      "page_faults": 120861156,
       "fp": "34a912fb85a629a4",
-      "fpn": "3f17f3187fe6a980"
+      "fpn": "3f17f3187fe6a980",
+      "recorded_reps": 2,
+      "faults_per_token_spread_pct": 0.0,
+      "faults_per_token_runs": 2
     },
     {
       "name": "moe30b-a3b-q2_k",

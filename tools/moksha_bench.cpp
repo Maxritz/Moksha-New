@@ -4,6 +4,11 @@
 #include <cstring>
 #include <vector>
 
+#if defined(_WIN32)
+#include <windows.h>
+#include <psapi.h>  // after windows.h: EmptyWorkingSet and GetProcessMemoryInfo
+#endif
+
 #include "core/telemetry.h"
 #include "core/topology.h"
 #include "pal/pal.h"
@@ -98,6 +103,20 @@ int main(int argc, char** argv) {
     int ctx = 0;   // fitted context override; 0 = fit from the model and RAM
     const char* dense_probe_path = nullptr;
     int dense_probe_every = 1;
+    // Evict the whole working set every N decoded tokens (0 = never). A token
+    // count rather than a timer: the eviction count is then a function of the
+    // configuration, so a faster run re-faults the same number of times a slow
+    // one does and the fault rate stops measuring elapsed time.
+    int trim_every = 0;
+    // Prefill is chunked into slices of this many tokens with a flush between
+    // them. Without it eviction only ever started at decode, so the load and the
+    // whole prompt were resident while the weights faulted in: a 32K fp32 KV
+    // ring plus a stray pass over the model is what put the peak 4.4 GiB over
+    // the budget, not the decode. The flush also happens once before the first
+    // token, so the launched-but-untouched KV ring is not part of the peak.
+    int trim_slice = 64;
+    int trims_prefill = 0;
+    int trims = 0;  // decode-phase flushes
 
     for (int i = 1; i < argc; ++i) {
         const char* k = argv[i];
@@ -130,6 +149,12 @@ int main(int argc, char** argv) {
         } else if (std::strcmp(k, "--dense-probe-every") == 0) {
             const char* v = val();
             if (v) dense_probe_every = std::atoi(v);
+        } else if (std::strcmp(k, "--trim-every") == 0) {
+            const char* v = val();
+            if (v) trim_every = std::atoi(v);
+        } else if (std::strcmp(k, "--trim-slice") == 0) {
+            const char* v = val();
+            if (v) trim_slice = std::atoi(v);
         } else if (std::strcmp(k, "--steps") == 0) {
             const char* v = val();
             if (v) steps = std::atoi(v);
@@ -161,7 +186,8 @@ int main(int argc, char** argv) {
         std::fprintf(stderr,
                      "usage: moksha_bench --model M.gguf [--prompt TEXT] [--threads N] [--paged] [--copy] [--slots N]\n"
                      "                    [--evict lfu|next-use] [--loops N] [--loop-begin N] [--loop-end N]\n"
-                     "                    [--steps N] [--dense-probe CSV] [--dense-probe-every N]\n");
+                     "                    [--steps N] [--trim-every N] [--trim-slice N]\n"
+                     "                    [--dense-probe CSV] [--dense-probe-every N]\n");
         return 2;
     }
 
@@ -222,10 +248,38 @@ int main(int argc, char** argv) {
         }
     }
     const u32 n = static_cast<moksha::u32>(prompt_ids.size());
+    // Drop every page this process holds, so the next tokens fault their weights
+    // back in. Returns false where the platform has no equivalent, which counts
+    // as no flush applied: the eviction cadence gate must not be satisfied by a
+    // flush that did not happen.
+    auto flush = [&]() -> bool {
+#if defined(_WIN32)
+        return EmptyWorkingSet(GetCurrentProcess()) != 0;
+#else
+        return false;
+#endif
+    };
     const f64 t0 = moksha::now_s();
-    if (!e.prefill(prompt_ids.data(), n, err, sizeof(err))) {
-        std::fprintf(stderr, "prefill failed: %s\n", err);
-        return 1;
+    if (trim_every > 0) {
+        // Before the first token, not only between slices: the KV ring is
+        // allocated and zeroed at load, so with a 32K context it is already the
+        // largest resident object in the process before prefill starts.
+        if (flush()) ++trims_prefill;
+    }
+    const u32 slice = trim_every > 0 && trim_slice > 0 ? static_cast<u32>(trim_slice) : n;
+    for (u32 done = 0; done < n;) {
+        const u32 take = std::min<u32>(slice, n - done);
+        if (!e.prefill(prompt_ids.data() + done, take, err, sizeof(err))) {
+            std::fprintf(stderr, "prefill failed: %s\n", err);
+            return 1;
+        }
+        done += take;
+        // Between slices only; the last slice stays resident and decode's own
+        // cadence flushes it. A prompt of n tokens therefore applies
+        // 1 + floor((n-1)/slice) prefill flushes = ceil(n/slice).
+        if (trim_every > 0 && done < n) {
+            if (flush()) ++trims_prefill;
+        }
     }
     const f64 prefill_s = moksha::now_s() - t0;
 
@@ -245,6 +299,9 @@ int main(int argc, char** argv) {
         fp = fnv1a(fp, e.logits(), sizeof(f32) * e.vocab());
         fpn = fpn_step(fpn, e.logits(), e.vocab(), 8);
         ++decoded;
+        if (trim_every > 0 && decoded % trim_every == 0) {
+            if (flush()) ++trims;
+        }
     }
     const f64 decode_s = moksha::now_s() - t1;
     const moksha::StoreStats& st = e.store().stats();
@@ -254,6 +311,14 @@ int main(int argc, char** argv) {
     std::printf("decode     %d tokens in %.3f s (%.2f tok/s, %.1f ms/token)\n", decoded, decode_s,
                 decoded / (decode_s > 0 ? decode_s : 1.0),
                 1000.0 * decode_s / (decoded > 0 ? decoded : 1));
+    if (trim_every > 0) {
+        // Both phases named: a decode that stopped early silently applied fewer
+        // flushes, and a rate measured over those tokens is not the same number
+        // as one measured with the full cadence. The slice is printed so the
+        // prefill count can be predicted from the prompt length.
+        std::printf("evict      trims=%d every=%d slice=%d prefill=%d decode=%d tokens\n",
+                    trims + trims_prefill, trim_every, trim_slice, trims_prefill, trims);
+    }
     std::printf("experts    loads %llu | %.1f MiB | hits %llu | misses %llu | evictions %llu | "
                 "protected %llu\n",
                 (unsigned long long)st.loads.load(),

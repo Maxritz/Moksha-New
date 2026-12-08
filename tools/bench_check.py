@@ -33,7 +33,11 @@ Usage:
   python tools/bench_check.py --baseline tests/golden/bench_baseline.json \
       --bench ./build-cmake/moksha_bench.exe [--reps 2] [--update]
 
-  --update re-records every entry from the current binary.
+  --update re-records every entry from the current binary. Both sides take the
+  median over reps, and the evictions behind the fault count happen every N
+  decoded tokens (--trim-every, from the entry's pressure block) rather than on
+  a stopwatch: a recorded value is the centre of what a gate samples, and it no
+  longer moves with how long the run happened to take.
 
 A run that compares nothing is not a pass. The baseline points at absolute
 paths across several drives, so a machine that has only some of them used to
@@ -76,24 +80,26 @@ def resolve_model(entry):
     return entry.get("model", ""), None
 
 
-def run_once(bench, model, args, timeout, memcap=None, trim_ms=0, trims=0, trace=False):
+def run_once(bench, model, args, timeout, memcap=None, trim_every=0, trace=False):
     """Run the bench once, through memcap_run when there is one: it reports the
-    child's peak commit and page faults, and with trim_ms it also discards the
-    child's pages so the fault count is real rather than theoretical.
+    child's peak commit and page faults, which the bench itself cannot see.
+
+    trim_every makes the bench drop its own working set every N decoded tokens,
+    so the number of evictions tracks tokens decoded and not the clock.
 
     trace=True sets MOKSHA_TRACE so the engine prints its per-stage cost rows.
     Only entries tagged "moe" ask for it: the MoE row is where weight bytes per
     decoded token come from, and nothing else can supply them."""
     cmd = [bench, "--model", model] + list(args)
-    # With no --trim-ms the harness imposes nothing; it is there to report the
-    # child's peak commit and page faults, which the bench itself cannot see.
+    if trim_every:
+        cmd += ["--trim-every", str(trim_every)]
+    # With no memcap_run the bench imposes nothing; the harness is there to
+    # report the child's peak commit and page faults.
     if memcap:
-        cmd = [memcap, "--label", "pressured" if trim_ms else "resident"]
-        if trim_ms:
-            cmd += ["--trim-ms", str(trim_ms)]
-        if trims:
-            cmd += ["--trims", str(trims)]
-        cmd += ["--", bench, "--model", model] + list(args)
+        cmd = [memcap, "--label", "pressured" if trim_every else "resident",
+               "--", bench, "--model", model] + list(args)
+        if trim_every:
+            cmd += ["--trim-every", str(trim_every)]
     env = None
     if trace:
         env = dict(os.environ)
@@ -109,6 +115,10 @@ def run_once(bench, model, args, timeout, memcap=None, trim_ms=0, trims=0, trace
     decode_tokens = 0
     faults = 0
     commit = 0.0
+    trims_applied = 0
+    trims_prefill = 0
+    trims_decode = 0
+    evict_slice = 0
     moe_mib = 0.0
     moe_ms = 0.0
     for line in (proc.stdout or "").splitlines():
@@ -118,12 +128,25 @@ def run_once(bench, model, args, timeout, memcap=None, trim_ms=0, trims=0, trace
         elif st.startswith("decode ") and " tokens " in st:
             tokens += int(st.split()[1])
             decode_tokens += int(st.split()[1])
-        elif st.startswith("memcap:") and "page_faults=" in st:
+        elif st.startswith("memcap:"):
             for f in st.split():
                 if f.startswith("page_faults="):
                     faults = int(f.split("=", 1)[1])
                 elif f.startswith("peak_commit_mb="):
                     commit = float(f.split("=", 1)[1])
+        elif st.startswith("evict "):
+            # Both phases: the load/prefill flushes are what keep a 32K KV ring
+            # out of the peak, and they are a function of the prompt length and
+            # the slice, so they are predictable and therefore gateable.
+            for f in st.split():
+                if f.startswith("trims="):
+                    trims_applied = int(f.split("=", 1)[1])
+                elif f.startswith("slice="):
+                    evict_slice = int(f.split("=", 1)[1])
+                elif f.startswith("prefill="):
+                    trims_prefill = int(f.split("=", 1)[1])
+                elif f.startswith("decode="):
+                    trims_decode = int(f.split("=", 1)[1])
     # The engine's per-stage trace rows go to stderr (print_kernel in engine.cpp),
     # so they are parsed from there and not from the JSON stream above. The MoE
     # row is the only source of weight bytes actually read per decoded token.
@@ -153,10 +176,24 @@ def run_once(bench, model, args, timeout, memcap=None, trim_ms=0, trims=0, trace
             if moe_mib > 0.0 and moe_ms > 0.0:
                 obj["moe_mib"] = moe_mib
                 obj["moe_ms"] = moe_ms
+            if trim_every:
+                obj["trims_prefill"] = trims_prefill
+                obj["trims_decode"] = trims_decode
+                obj["evict_slice"] = evict_slice
+                obj["prefill_tokens"] = max(0, tokens - decode_tokens)
             if memcap:
                 obj["page_faults"] = faults
                 obj["peak_commit_mb"] = round(commit, 1)
-                obj["faults_per_token"] = round(faults / tokens, 1) if tokens else None
+                obj["trims"] = trims_applied
+                # Eviction cost per decoded token. What used to move this was
+                # the number of evictions: trimming on a timer applied 80 cycles
+                # to a 205 s recording and 61 to a 174 s gate, which read ~15%
+                # high on unchanged code. Evictions now happen every N decoded
+                # tokens, so the same token count pays the same number of them
+                # and the rate describes the engine, not the stopwatch.
+                n_tok = decode_tokens or tokens
+                obj["faults_per_token"] = (round(faults / n_tok, 1)
+                                          if n_tok and trims_applied else None)
             return obj, None
     tail = ((proc.stderr or "").strip().splitlines() or ["(no stderr)"])[-1]
     return None, f"no bench JSON on stdout (exit {proc.returncode}): {tail}"
@@ -222,11 +259,12 @@ def main():
     if not entries:
         sys.exit(f"error: no {args.profile} profile entry matches {args.only!r}")
 
-    # A trimmed fault rate is recorded as the worst of the reps, so a single-run
-    # comparison sits low by construction and can brush the ceiling.
-    if args.reps < 2 and any(e.get("pressure") for e in entries):
-        print("note: pressured entries are recorded over 2 reps; a single rep "
-              "compares the best case against the worst case")
+    # The gate's ceiling for a trimmed fault rate is the spread the recording
+    # observed, so a recording over one rep has nothing to derive one from and
+    # would fall back to a round number -- the thing this replaced.
+    if args.update and args.reps < 2 and any(e.get("pressure") for e in entries):
+        sys.exit("error: a trimmed entry must be recorded over at least 2 reps: "
+                 "their spread is what sets its gate tolerance")
 
     print(f"baseline {args.baseline}  ({len(entries)} entries, {args.reps} reps)")
     print(f"tolerances: decode {100*defaults['decode_tol']:.0f}%  "
@@ -260,10 +298,11 @@ def main():
         for _ in range(max(1, args.reps)):
             # A real 8K prefill takes minutes, so an entry may raise its own limit.
             pres = e.get("pressure") or {}
+            trim_every = int(pres.get("trim_every_tokens", 0))
             obj, err = run_once(args.bench, model, e.get("args", []),
                                 e.get("timeout_s", args.timeout),
-                                memcap=args.memcap, trim_ms=int(pres.get("trim_ms", 0)),
-                                trims=int(pres.get("trims", 0)), trace=bool(e.get("moe")))
+                                memcap=args.memcap, trim_every=trim_every,
+                                trace=bool(e.get("moe")))
             if err:
                 break
             reps.append(obj)
@@ -292,7 +331,14 @@ def main():
         # Store activity, for proving an entry claiming paging actually paged.
         # Eviction cost. Faults per token is the gateable form: total faults
         # scale with run length, the rate does not.
-        fpt = max(float(r.get("faults_per_token") or 0.0) for r in reps)
+        # Centre, not worst case. A max over reps is by construction the high
+        # side of its own spread: recording the max and later comparing a gate's
+        # max to it compares two draws of an extreme. The median is the same
+        # statistic on both sides, which is what "does this still measure the
+        # same" needs. It is now a stable number to take the median of: the rate
+        # is divided by the evictions actually applied (see run_once), so how
+        # long the run took no longer moves it.
+        fpt = statistics.median(float(r.get("faults_per_token") or 0.0) for r in reps)
         commit_peak = max(float(r.get("peak_commit_mb") or 0.0) for r in reps)
         page_faults = max(int(r.get("page_faults") or 0) for r in reps)
         loads = max(int(r.get("loads", 0) or 0) for r in reps)
@@ -352,6 +398,23 @@ def main():
                 e["moe_phase_gb_s"] = (round(moe_phase_gb_s, 3)
                                        if moe_phase_gb_s is not None else None)
             e["peak_rss_mb"] = rss_peak
+            if trim_every:
+                # The prefill slice is part of the configuration the cadence is
+                # predicted from, so a changed default has to show up as a
+                # mismatch rather than quietly redefining the number of flushes.
+                pres = e.setdefault("pressure", {})
+                pres["trim_slice_tokens"] = max(int(r.get("evict_slice") or 0) for r in reps)
+            # Which estimator the numbers came from, so a gate taken over a
+            # different rep count is visible rather than silently wider.
+            e["recorded_reps"] = max(1, args.reps)
+            # How far the trimmed fault rate moved between reps. The gate's
+            # ceiling for that number comes from this, so a quiet machine gates
+            # tightly and a noisy one says so instead of implying precision it
+            # does not have.
+            fpt_reps = [float(r.get("faults_per_token") or 0.0) for r in reps]
+            if args.memcap and len(fpt_reps) > 1 and fpt > 0:
+                e["faults_per_token_spread_pct"] = round(
+                    100.0 * (max(fpt_reps) - min(fpt_reps)) / fpt, 1)
             e["fp"] = sorted(f for f in fps if f)[0] if any(fps) else None
             e["fpn"] = sorted(f for f in fpns if f)[0] if any(fpns) else None
             e["recorded_with"] = args.bench
@@ -481,9 +544,48 @@ def main():
             gate_ceiling("commit_mb", commit_peak, e.get("peak_commit_mb"), tol_rss)
             cbudget, cwaived = budget_for("commit_budget_mb")
             gate_budget(cbudget, commit_peak, cwaived, label="commit")
-            # Layout regressions move this while RSS stays put.
-            gate_ceiling("faults/tok", fpt, e.get("faults_per_token"),
-                         defaults["decode_tol"])
+            # Layout regressions move this while RSS stays put, so it is gated.
+            # The ceiling is the spread the recording itself saw between reps,
+            # not a round number: 12% was a guess whose cushion mostly covered a
+            # worst-of-reps recording, which is how a real 12% regression could
+            # have passed. The 2% floor keeps a lucky stable pair of reps from
+            # making the gate stricter than the clock.
+            spread = e.get("faults_per_token_spread_pct")
+            tol_fpt = (max(0.02, spread / 100.0) if spread is not None
+                       else defaults["decode_tol"])
+            note = (f"ceiling from the recording ({e.get('recorded_reps')} reps, "
+                    f"spread {spread}%)" if spread is not None
+                    else "no recorded spread: default ceiling")
+            print(f"{name:28} {'fault tol':9} {'':>10} {tol_fpt * 100:9.1f}% {'':>8}  {note}")
+            gate_ceiling("faults/tok", fpt, e.get("faults_per_token"), tol_fpt)
+            # The cadence is what makes the rate comparable, so a run that applied
+            # fewer evictions than its token count demands did not measure the
+            # same thing, whatever its fault number says. Both phases are
+            # checked: decode flushes every trim_every tokens, prefill flushes
+            # once before the first token and once per slice, so the total a run
+            # applies is fixed by the prompt length and the slice.
+            dtok = max(int(r.get("decode_tokens") or 0) for r in reps)
+            trims_run = max(int(r.get("trims_decode") or 0) for r in reps)
+            want_trims = dtok // trim_every if trim_every else 0
+            cadence_ok = want_trims > 0 and trims_run == want_trims
+            print(f"{name:28} {'evict':9} {want_trims:10d} {trims_run:10d} {'':>8}  "
+                  f"{'ok' if cadence_ok else 'FAIL (evictions not on the token cadence)'}")
+            if not cadence_ok:
+                failures += 1
+            ptok = max(int(r.get("prefill_tokens") or 0) for r in reps)
+            slice_tok = max(int(r.get("evict_slice") or 0) for r in reps)
+            ptrim_run = max(int(r.get("trims_prefill") or 0) for r in reps)
+            want_ptrim = (((ptok + slice_tok - 1) // slice_tok)
+                          if slice_tok and ptok else 0)
+            rec_slice = (e.get("pressure") or {}).get("trim_slice_tokens")
+            slice_ok = rec_slice is None or int(rec_slice) == slice_tok
+            prefill_ok = want_ptrim > 0 and ptrim_run == want_ptrim and slice_ok
+            detail = (f"slice {slice_tok} (recorded {rec_slice}), prompt {ptok}")
+            print(f"{name:28} {'evict-pf':9} {want_ptrim:10d} {ptrim_run:10d} {'':>8}  "
+                  f"{'ok' if prefill_ok else 'FAIL (prefill not trimmed on the slice)'}"
+                  f"  {detail}")
+            if not prefill_ok:
+                failures += 1
         else:
             print(f"{name:28} {'commit':9} {'':>10} {'':>10} {'':>8}  "
                   f"not measured (memcap_run not found: no commit, no fault count)")
