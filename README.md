@@ -105,8 +105,9 @@ CLI twice at temperature 0 and requires `--spec` to commit exactly the token ids
 plain greedy decode commits — taken from the `[ids]` line the CLI prints when
 `MOKSHA_DUMP_IDS` is set, not from the decoded text, because two different ids can
 decode to the same bytes. Set `MOKSHA_TEST_MODEL`/`MOKSHA_TEST_DRAFTER` in the
-environment or pass `-DMOKSHA_TEST_MODEL=… -DMOKSHA_TEST_DRAFTER=…` once at
-configure time to get it into `ctest`. Neither gate can pass vacuously.
+environment, pass `--model`/`--drafter`/`--cli` when running it by hand, or pass
+`-DMOKSHA_TEST_MODEL=… -DMOKSHA_TEST_DRAFTER=…` once at configure time to get it
+into `ctest`. Neither gate can pass vacuously.
 
 On Windows the same commands work with MinGW-w64 (or MSYS2) in `PATH`:
 `make` emits `*.exe` and links the C++ runtime statically, and CMake needs a

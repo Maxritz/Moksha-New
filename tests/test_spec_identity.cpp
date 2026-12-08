@@ -108,12 +108,62 @@ void report(const char* what, const std::string& out) {
     std::printf("---- end %s ----\n", what);
 }
 
+// Same calling convention as test_logits_ref: flags with env fallbacks, plus
+// positional arguments so the CMake add_test line stays a plain path list.
+void usage() {
+    std::fprintf(stderr,
+                 "usage: test_spec_identity [cli] [model] [drafter]\n"
+                 "                            [--cli PATH] [--model PATH] [--drafter PATH]\n"
+                 "                            [--tokens N] [--threads N]\n"
+                 "  cli:     --cli, positional 1, else $MOKSHA_SPEC_CLI\n"
+                 "  model:   --model, positional 2, else $MOKSHA_TEST_MODEL\n"
+                 "  drafter: --drafter, positional 3, else $MOKSHA_TEST_DRAFTER\n"
+                 "  exits 77 (skip) when any of the three is absent\n");
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
-    const char* cli = argc > 1 ? argv[1] : std::getenv("MOKSHA_SPEC_CLI");
-    const char* model = argc > 2 ? argv[2] : std::getenv("MOKSHA_TEST_MODEL");
-    const char* drafter = argc > 3 ? argv[3] : std::getenv("MOKSHA_TEST_DRAFTER");
+    const char* cli = nullptr;
+    const char* model = nullptr;
+    const char* drafter = nullptr;
+    int tokens = kTokens;
+    int threads = 32;
+
+    for (int i = 1; i < argc; ++i) {
+        const char* k = argv[i];
+        auto val = [&]() -> const char* { return i + 1 < argc ? argv[++i] : nullptr; };
+        if (std::strcmp(k, "--cli") == 0) {
+            cli = val();
+        } else if (std::strcmp(k, "--model") == 0) {
+            model = val();
+        } else if (std::strcmp(k, "--drafter") == 0) {
+            drafter = val();
+        } else if (std::strcmp(k, "--tokens") == 0) {
+            const char* v = val();
+            if (v) tokens = std::atoi(v);
+        } else if (std::strcmp(k, "--threads") == 0) {
+            const char* v = val();
+            if (v) threads = std::atoi(v);
+        } else if (std::strcmp(k, "-h") == 0 || std::strcmp(k, "--help") == 0) {
+            usage();
+            return 0;
+        } else if (k[0] == '-' && k[1] == '-') {
+            usage();
+            return 2;
+        } else if (!cli) {
+            cli = k;
+        } else if (!model) {
+            model = k;
+        } else if (!drafter) {
+            drafter = k;
+        }
+    }
+    if (!cli) cli = std::getenv("MOKSHA_SPEC_CLI");
+    if (!model) model = std::getenv("MOKSHA_TEST_MODEL");
+    if (!drafter) drafter = std::getenv("MOKSHA_TEST_DRAFTER");
+    if (tokens < 1) tokens = kTokens;
+    if (threads < 1) threads = 32;
     if (!model || !drafter || !cli) {
         std::printf("SKIP: set MOKSHA_TEST_MODEL and MOKSHA_TEST_DRAFTER (and pass the CLI path) "
                     "to run the --spec identity gate\n");
@@ -141,10 +191,12 @@ int main(int argc, char** argv) {
 #endif
     const auto make_cmd = [&](const std::string& extra) {
         return "\"" + env_prefix + quote(cli_abs) + " --model " + quote(model) +
-               " --bake 4 --threads 32 --tokens " + std::to_string(kTokens) +
-               " --temp 0 --seed 1 --prompt " + quote(kPrompt) + extra + " 2>&1\"";
+               " --bake 4 --threads " + std::to_string(threads) + " --tokens " +
+               std::to_string(tokens) + " --temp 0 --seed 1 --prompt " + quote(kPrompt) + extra +
+               " 2>&1\"";
     };
-    std::printf("spec identity gate: %d greedy tokens, prompt \"%s\"\n", kTokens, kPrompt);
+    std::printf("spec identity gate: %d greedy tokens, %d threads, prompt \"%s\"\n", tokens,
+                threads, kPrompt);
 
     const std::string plain_out = run_command(make_cmd(""));
     const std::string spec_out = run_command(make_cmd(" --drafter " + quote(drafter) + " --spec"));
