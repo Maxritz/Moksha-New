@@ -3842,6 +3842,11 @@ void Engine::inkling_moe(u32 l, const f32* x, f32* out) {
         }
     }
 
+    if (!expert_hits_.empty()) {
+        for (u32 i = 0; i < k; ++i)
+            ++expert_hits_[static_cast<u64>(l) * cfg_.n_expert + sel[i]];
+    }
+
     if (tr) tr->linear_aux += now_s() - t_route;
     const u32 e_ff = static_cast<u32>(L.gate_up_exps->ne[1] / 2);
     // Baked runs execute the resident Q4_0/Q8_0 copy of every slab instead of the
@@ -4706,15 +4711,21 @@ void Engine::apply_expert_pins() {
             counts[static_cast<u64>(l) * ne + e] = static_cast<u32>(c);
     }
     std::fclose(f);
+    // A looped model runs its span more than once, so the experts a span layer
+    // chose on the first pass are the best guess for its later passes: pin the
+    // span only and leave the single-pass layers to turn the ring over.
+    const bool looped = loops_ > 1 && loop_end_ > loop_begin_;
+    const u32 first = looped ? loop_begin_ : 0u;
+    const u32 last = looped ? std::min(loop_end_, cfg_.n_layer) : cfg_.n_layer;
     // Never take more than 85% of the ring: the rest must turn over, or every
     // allocation is a protected eviction and the keep list buys nothing.
     const u64 room = static_cast<u64>(store_.slot_count()) * 85 / 100;
-    const u32 per_layer =
-        static_cast<u32>(std::max<u64>(1, std::min<u64>(want, room / std::max<u32>(1, cfg_.n_layer))));
+    const u32 per_layer = static_cast<u32>(
+        std::max<u64>(1, std::min<u64>(want, room / std::max<u32>(1, last - first))));
     u32 pinned = 0;
     std::vector<u32> ids;
     std::vector<std::pair<u32, u32>> order;
-    for (u32 l = 0; l < cfg_.n_layer; ++l) {
+    for (u32 l = first; l < last; ++l) {
         const u32* row = counts.data() + static_cast<u64>(l) * ne;
         order.clear();
         for (u32 e = 0; e < ne; ++e)
@@ -4733,8 +4744,10 @@ void Engine::apply_expert_pins() {
             ++pinned;
         }
     }
-    std::fprintf(stderr, "pins: %u experts kept resident (%u per layer) in a %u-slot ring\n", pinned,
-                 per_layer, store_.slot_count());
+    std::fprintf(stderr,
+                 "pins: %u experts kept resident (%u per layer, layers %u..%u%s) in a %u-slot ring\n",
+                 pinned, per_layer, first, last - 1, looped ? ", looped span" : "",
+                 store_.slot_count());
 }
 
 void Engine::dump_expert_counts() const {

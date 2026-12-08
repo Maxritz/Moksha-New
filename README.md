@@ -299,6 +299,26 @@ slots also shrink the rotating part of the ring (2 364 → 364 slots at pin 50).
 The in-sample coverage of the picks explains the shape: the top 16 of a layer
 carry 56.3% of its selections, the top 32 74.3%, the top 50 85.8%.
 
+**The same lever on a looped model pins only the loop span.** Inkling-2-Mini runs
+layers 6..17 three times per token over the same expert tensors, so a slot that a
+span layer filled on the first pass is still the right slot on passes 2 and 3.
+When `--loops` is above 1 the pin only marks the span (single-pass layers keep
+turning the ring over). 26.4B UD-Q2_K_XL, `--ram-gb 6` (886 slots), 32 decoded
+tokens, 16 threads:
+
+| kept per span layer | pins | misses | evictions | bytes read | decode | prefill |
+| --- | --- | --- | --- | --- | --- | --- |
+| 0 | 0 | 3 123 | 2 237 | 8.00 GB | 4.84 tok/s | 4.92 |
+| 16 | 192 | 2 859 | 2 165 | 7.82 GB | 4.90 | 4.94 |
+| 32 | 384 | **2 506** | **2 004** | **7.32 GB** | **4.90** | **5.24** |
+
+Pin 32 removes 19.8% of the misses and 8.7% of the bytes, but only 1.2% of decode
+time, and the reason is visible in the same table: 3 123 misses against 3 072 expert
+slabs is one cold pass over the whole file, so this run was never disk-bound. The
+logits fingerprint is identical in all three rows (`f7d13cd293309bc8`), which is
+what a residency change has to show. The loop span is the right place to pin, but
+at this budget the bytes are not what a token waits on.
+
 **At `--ram-gb 16` there is nothing to pin.** The same prompt and model get a
 5 693-slot ring, load 4 574 experts once each and evict **zero**, at 8.25 tok/s
 decode and 16.1 GiB peak RSS: the misses are cold loads, not re-loads. The pin
