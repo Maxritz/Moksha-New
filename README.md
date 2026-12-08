@@ -113,8 +113,10 @@ vacuously. Both are configured here, and one of them is **red**: the
 `--spec` gate passes, while the logits gate on Llama-3.2-1B Q8_0 measures a worst
 |dlogp| of **6.58 nats** against a tolerance of 0.75, with the argmax wrong at 5
 of 12 positions. The dump came from this box's own `llama-server`; §12 of
-`docs/AUDIT_AND_ROADMAP.md` records the shape of the divergence and where to look
-first.
+`docs/AUDIT_AND_ROADMAP.md` records the shape of the divergence, including the
+measurement that ruled out RoPE scaling (applying the model's `rope_freqs.weight`
+moves the worst error by 0.006 nats, and by ±0.035 even at position 46 of a
+47-position dump) and the fact that the error tracks the number of cached keys.
 
 On Windows the same commands work with MinGW-w64 (or MSYS2) in `PATH`:
 `make` emits `*.exe` and links the C++ runtime statically, and CMake needs a

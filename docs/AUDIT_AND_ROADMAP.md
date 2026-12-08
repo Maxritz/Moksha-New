@@ -606,10 +606,22 @@ worst |dlogp| **6.58 nats** at position 11 of a 12-token prefix, argmax wrong at
 drifting to 0.45, 2.2, 4.2, … as the prefix grows. Feeding the prefix as one
 prefill batch or as `prefill(1)` + `eval` gives identical numbers, so it is not a
 prefill/decode inconsistency, and an older 1.1.1-dev dump from 8 positions shows
-the same growth, so it is not the oracle. The engine reads `llama.rope.freq_base`
-(500000 here) but applies `rope_freqs.weight` only on the Gemma 4 path, while
-this GGUF carries that 32-entry table — the first thing to check is whether the
-llama attention path should be dividing its inverse frequencies by it. Then: what
+the same growth, so it is not the oracle. **RoPE scaling is ruled out.** The GGUF
+carries a 32-entry `rope_freqs.weight` (1.0 for entries 0–14, a ramp of
+1.65/3.29/9.67, then 32.0 — i.e. llama-3 scaling folded into a per-dimension
+divisor on the inverse frequency, and `inv/table[i]` reproduces llama.cpp's
+scaled frequencies exactly). The llama attention path did not apply it, so it was
+implemented and measured: on this dump the worst |dlogp| moves 6.5772 → 6.5833,
+and on a 47-position dump generated the same way the per-position change is
+±0.035 nats even at position 46 while the error there is 8.6 nats. The table only
+rescales the long-wavelength dims (18–31), whose angles are ~1e-6 at these
+lengths, so it cannot be the cause; the change was reverted rather than shipped
+unmeasured. What the numbers do point at is the number of cached keys: error is
+0.033 nats at 1 key, 0.453 at 2, then 2.246 at 3, 1.720 at 4, 4.246 at 5, with
+argmax flipping from 3 keys on, and 45 of 47 positions fail on the long dump
+(worst 8.63 nats). One key means attention output is `v` whatever the scores, so
+the fault is in attention over ≥2 keys — the score computation, the softmax or
+the KV layout — not in RoPE and not in prefill-vs-decode. Then: what
 the block still spends outside its
 projections — 10.2 ms/block of norms, rope and a scalar swiglu over 8 × 9216 × 3
 rows — then the dense GEMV gap: 240 small GEMVs per token at 19 GB/s, to be split
