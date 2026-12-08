@@ -598,7 +598,19 @@ the box's 40 GB/s ceiling (the narrowest ones) are a two-matrix L3 replay, not a
 streaming rate, and are not used as evidence. The 1.4× per-projection figure
 (1.0–1.3 → 0.72–0.95 ms) is therefore the narrow-column ops.
 
-**Open work, in order of payoff:** what the block still spends outside its
+**Open work, in order of payoff:** the logits differential gate is now wired up
+(`-DMOKSHA_LOGITS_MODEL=… -DMOKSHA_LOGITS_GOLDEN=…`) and it **fails** on
+Llama-3.2-1B Q8_0 against a dump this box's `llama-server` 0.5.0-dev produced:
+worst |dlogp| **6.58 nats** at position 11 of a 12-token prefix, argmax wrong at
+5 of 12 positions, and two logprobs matching at position 0 (0.03 nats) then
+drifting to 0.45, 2.2, 4.2, … as the prefix grows. Feeding the prefix as one
+prefill batch or as `prefill(1)` + `eval` gives identical numbers, so it is not a
+prefill/decode inconsistency, and an older 1.1.1-dev dump from 8 positions shows
+the same growth, so it is not the oracle. The engine reads `llama.rope.freq_base`
+(500000 here) but applies `rope_freqs.weight` only on the Gemma 4 path, while
+this GGUF carries that 32-entry table — the first thing to check is whether the
+llama attention path should be dividing its inverse frequencies by it. Then: what
+the block still spends outside its
 projections — 10.2 ms/block of norms, rope and a scalar swiglu over 8 × 9216 × 3
 rows — then the dense GEMV gap: 240 small GEMVs per token at 19 GB/s, to be split
 between per-call overhead and the Q6_K unpack before anything is built.

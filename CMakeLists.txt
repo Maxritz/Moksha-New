@@ -83,6 +83,14 @@ endforeach()
 # SKIP and exits 77. Marking that as a skip keeps ctest honest instead of
 # either failing an unconfigured machine or reporting a vacuous pass.
 set_tests_properties(test_logits_ref PROPERTIES SKIP_RETURN_CODE 77)
+# Configure once (-DMOKSHA_LOGITS_MODEL=... -DMOKSHA_LOGITS_GOLDEN=...) to make the
+# differential gate run under ctest; otherwise it reports SKIP and exits 77.
+set(MOKSHA_LOGITS_MODEL "" CACHE FILEPATH "GGUF model for the logits differential gate")
+set(MOKSHA_LOGITS_GOLDEN "" CACHE FILEPATH "llama.cpp logit dump made from that model")
+if(MOKSHA_LOGITS_MODEL AND MOKSHA_LOGITS_GOLDEN)
+  set_tests_properties(test_logits_ref PROPERTIES
+    ENVIRONMENT "MOKSHA_LOGITS_MODEL=${MOKSHA_LOGITS_MODEL};MOKSHA_LOGITS_GOLDEN=${MOKSHA_LOGITS_GOLDEN}")
+endif()
 
 # test_spec_identity runs the shipped CLI twice (plain greedy decode and
 # --spec) and requires the same tokens. It takes the CLI binary from this build
