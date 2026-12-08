@@ -100,67 +100,95 @@ int main() {
         for (u32 nt = 1; nt <= 16; ++nt) ok = check_nt(nt, w, 512, 512, rng) && ok;
     }
 
-    // Streaming shape: the drafter's gate/up projection (2304 x 9216 Q8_0,
-    // 21.5 MiB), four matrices per sweep so the working set (86 MiB) exceeds the
-    // 32 MiB L3 and the read really comes from DRAM, as it does in decode.
-    const u32 rows = 2304, cols = 9216, nt = 8, nmat = 4;
-    std::vector<std::vector<block_q8_0>> w(nmat);
-    for (u32 m = 0; m < nmat; ++m) make_weights(w[m], rows, cols, rng);
-    std::vector<f32> x(static_cast<size_t>(nt) * cols), y(static_cast<size_t>(nt) * rows);
-    for (auto& v : x) v = rng.sym(0.5f);
-
-    const double bytes = double(nmat) * double(rows) * double(cols) * 1.0625;
-    const u32 nthreads = std::max<u32>(1, std::thread::hardware_concurrency());
-    const u32 want = nthreads * 4;
-    const u32 chunk = std::max<u32>(1, (rows + want - 1) / want);
-    const u32 tasks = (rows + chunk - 1) / chunk;
-
-    std::printf("streaming 2304 x 9216 Q8_0, nt = %u, %u matrices, %u threads, %u row tasks\n",
-                nt, nmat, nthreads, tasks);
-
-    GemmJob job{nullptr, x.data(), y.data(), rows, cols, nt, chunk};
-    ThreadPool pool;
-    pool.init(nthreads);
-
-    auto bench_threaded = [&]() {
-        double best = 1e9;
-        for (int r = 0; r < 3; ++r) {
-            const double t0 = now_ms();
-            for (u32 m = 0; m < nmat; ++m) {
-                job.w = w[m].data();
-                pool.run(gemm_chunk, &job, tasks);
-            }
-            const double dt = now_ms() - t0;
-            if (dt < best) best = dt;
-        }
-        return best;
+    // Streaming shape: the drafter's 21.5 MiB Q8_0 projections, four matrices
+    // per pass so the working set (86 MiB) exceeds the 32 MiB L3 and the read
+    // really comes from DRAM, as it does in decode. Every case prints the cost of ONE call and the GB/s of the unique
+    // weight bytes in it, so the tile question is answered per call rather than
+    // through a whole-prefill total dominated by per-process page faults.
+    //
+    // The sweep walks the whole 5..8 range the 8-token form covers: at nt = 8
+    // the tile-4 alternative needs two weight passes (4 + 4), at nt = 5 two
+    // (4 + 1) for barely more work, which is exactly the trade the rule makes.
+    // Building this file with op.tile forced to 4 in matmul_q8_0_batch_rows
+    // gives the other side of the comparison on the same shape.
+    // Both orientations of a 21.5 MiB projection are real in the drafter:
+    //   ffn_down     2304 rows x 9216 cols (wide x: 295 KiB per row at nt = 8)
+    //   ffn_gate/up  9216 rows x 2304 cols (narrow x: 74 KiB per row)
+    // so the sweep runs over both rather than one that happens to be named after
+    // the wrong tensor.
+    struct Case {
+        const char* name;
+        u32 rows, cols;
+        std::vector<std::vector<block_q8_0>> w;
+        std::vector<f32> x, y;
     };
-    auto bench_serial = [&](bool batch) {
-        double best = 1e9;
-        for (int r = 0; r < 3; ++r) {
-            const double t0 = now_ms();
-            for (u32 m = 0; m < nmat; ++m) {
-                if (batch) {
-                    kern::box::matmul_q8_0_batch(w[m].data(), x.data(), y.data(), rows, cols, nt);
-                } else {
-                    for (u32 t = 0; t < nt; ++t)
-                        kern::matvec(TensorType::Q8_0, w[m].data(), x.data() + static_cast<size_t>(t) * cols,
-                                     y.data() + static_cast<size_t>(t) * rows, rows, cols);
+    const u32 nmat = 4, maxnt = 8;
+    Case cases[2] = {{ "ffn_down     (2304x9216)", 2304, 9216, {}, {}, {} },
+                     { "ffn_gate/up  (9216x2304)", 9216, 2304, {}, {}, {} }};
+    for (auto& c : cases) {
+        c.w.resize(nmat);
+        for (u32 m = 0; m < nmat; ++m) make_weights(c.w[m], c.rows, c.cols, rng);
+        c.x.resize(static_cast<size_t>(maxnt) * c.cols);
+        c.y.resize(static_cast<size_t>(maxnt) * c.rows);
+        for (auto& v : c.x) v = rng.sym(0.5f);
+    }
+
+    const u32 hw = std::max<u32>(1, std::thread::hardware_concurrency());
+    std::printf("streaming per-call bandwidth (Q8_0, 21.5 MiB per matrix, %u matrices per pass)\n", nmat);
+    for (auto& c : cases) {
+        const double one_call_bytes = double(c.rows) * double(c.cols) * 1.0625;
+        std::printf("  %s\n", c.name);
+        for (u32 threads : {hw, 16u})
+            for (u32 nt = 5; nt <= 8; ++nt) {
+                const u32 chunk = std::max<u32>(1, (c.rows + threads * 4 - 1) / (threads * 4));
+                const u32 tasks = (c.rows + chunk - 1) / chunk;
+                ThreadPool pool;
+                pool.init(threads);
+                GemmJob job{c.w[0].data(), c.x.data(), c.y.data(), c.rows, c.cols, nt, chunk};
+                double best = 1e9;
+                for (int r = 0; r < 3; ++r) {
+                    const double t0 = now_ms();
+                    for (u32 m = 0; m < nmat; ++m) {
+                        job.w = c.w[m].data();
+                        pool.run(gemm_chunk, &job, tasks);
+                    }
+                    const double dt = now_ms() - t0;
+                    if (dt < best) best = dt;
                 }
+                const double per_call = best / nmat;
+                std::printf("    nt=%u thr=%2u tasks=%3u | %6.3f ms/call  %5.1f GB/s\n", nt, threads, tasks,
+                            per_call, one_call_bytes / (per_call * 1e6));
             }
-            const double dt = now_ms() - t0;
-            if (dt < best) best = dt;
-        }
-        return best;
-    };
+    }
 
-    const double tt = bench_threaded();
-    const double tb = bench_serial(true);
-    const double tp = bench_serial(false);
-    std::printf("  batched, %2u threads   %7.3f ms  (%.1f GB/s unique)\n", nthreads, tt, bytes / (tt * 1e6));
-    std::printf("  batched, 1 thread     %7.3f ms  (%.1f GB/s unique)\n", tb, bytes / (tb * 1e6));
-    std::printf("  per-token, 1 thread   %7.3f ms  (%.1f GB/s unique)  tiled/plain %.2fx\n",
-                tp, bytes / (tp * 1e6), tp / tb);
+    // Single-thread reference at nt = 8: the tiled form against plain matvec,
+    // on the wide-x shape.
+    {
+        Case& c = cases[0];
+        const double one_call_bytes = double(c.rows) * double(c.cols) * 1.0625;
+        auto serial = [&](bool batch) {
+            double best = 1e9;
+            for (int r = 0; r < 3; ++r) {
+                const double t0 = now_ms();
+                for (u32 m = 0; m < nmat; ++m) {
+                    if (batch) {
+                        kern::box::matmul_q8_0_batch(c.w[m].data(), c.x.data(), c.y.data(), c.rows, c.cols, maxnt);
+                    } else {
+                        for (u32 t = 0; t < maxnt; ++t)
+                            kern::matvec(TensorType::Q8_0, c.w[m].data(),
+                                         c.x.data() + static_cast<size_t>(t) * c.cols,
+                                         c.y.data() + static_cast<size_t>(t) * c.rows, c.rows, c.cols);
+                    }
+                }
+                const double dt = now_ms() - t0;
+                if (dt < best) best = dt;
+            }
+            return best;
+        };
+        const double tb = serial(true), tp = serial(false);
+        std::printf("  %s nt=8 1 thread: batched %6.2f ms/call (%.1f GB/s), per-token %.2fx slower\n", c.name,
+                    tb / nmat, one_call_bytes / (tb / nmat * 1e6), tp / tb);
+    }
 
     std::printf(ok ? "test_batch: PASSED\n" : "test_batch: FAILED\n");
     return ok ? 0 : 1;

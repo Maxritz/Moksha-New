@@ -588,13 +588,13 @@ this bounds a GEMM penalty at a few percent instead of proving equality; the rul
 stays because tile 8 covers 5–8 tokens in one weight pass where tile 4 needs two. Output byte-identical to an A/B build of the same
 source with the tile forced to 4. The 2× the replay removal should have bought is not reached, and the
 cause is activation traffic, not DRAM: the one-row form re-reads x once per weight
-row, so the rate tracks a row's x footprint — 20.9 GB/s at 9216 cols (295 KiB per
-row), 27.8 at 4608, 29.5 at 2304 (74 KiB), 17.5 at nt = 16, 75 at nt = 4 where the
-two-row form halves the x loads. One 21.5 MiB matrix read repeatedly from L3 gives
-the same 20.5 GB/s as four from DRAM (20.2), so the wide-row case is load-bound
-with DRAM idle. The 1.4× per-projection figure (1.0–1.3 → 0.72–0.95 ms) is
-therefore the narrow-column ops; gate/up runs at ~21 GB/s at 32 threads and 24 at
-16 (SMT costs more than it buys on the wide rows).
+row, so the rate tracks a row's x footprint. Per call at nt = 8, 32 threads, on
+21.5 MiB matrices (test_batch's streaming sweep, nt 5–8): ffn_gate/up at 2304 cols
+(74 KiB of x) 33.3 GB/s, ffn_down at 9216 cols (295 KiB) 18.4 GB/s; the two-row
+4-token form takes down to 31.8 GB/s (1.7×) and leaves gate/up at 34.5. One 21.5
+MiB matrix read repeatedly from L3 gives the same 20.5 GB/s as four from DRAM
+(20.2), so the wide-column case is load-bound with DRAM idle. The 1.4×
+per-projection figure (1.0–1.3 → 0.72–0.95 ms) is therefore the narrow-column ops.
 
 **Open work, in order of payoff:** what the block still spends outside its
 projections — 10.2 ms/block of norms, rope and a scalar swiglu over 8 × 9216 × 3
