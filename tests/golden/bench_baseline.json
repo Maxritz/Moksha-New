@@ -577,14 +577,14 @@
       "profile": "pressured",
       "pressure": {
         "trim_ms": 100,
-        "trims": 40
+        "trims": 80
       },
       "model": "H:/OLLAMA-Models/GGUF/GIGABATEMAN-7B.Q8_0.gguf",
       "args": [
         "--threads",
         "16",
         "--steps",
-        "128",
+        "256",
         "--ctx",
         "32768",
         "--kvq4"
@@ -592,51 +592,51 @@
       "note": "resident set discarded every 100 ms: the 16 GB box that cannot hold the run",
       "arena_mb": 1181.6,
       "kv_mb": 576.0,
-      "rss_mb": 4983.3,
+      "rss_mb": 5449.0,
       "loads": 0,
       "evictions": 0,
-      "peak_rss_mb": 7209.2,
+      "peak_rss_mb": 7211.9,
       "recorded_with": "./build-cmake/moksha_bench.exe",
-      "prefill_tok_s": 10.8,
-      "decode_tok_s": 1.52,
+      "prefill_tok_s": 11.05,
+      "decode_tok_s": 1.39,
       "peak_commit_mb": 1340.7,
-      "faults_per_token": 1089264.1,
-      "page_faults": 153586236,
-      "fp": "bdb1188624e54544",
-      "fpn": "88747ee0955fef7e"
+      "faults_per_token": 1175415.5,
+      "page_faults": 316186761,
+      "fp": "d9142009215b0329",
+      "fpn": "eee678cda999e26e"
     },
     {
       "name": "gigabatem-7b-q8_0-32k-trim",
       "profile": "pressured",
       "pressure": {
         "trim_ms": 100,
-        "trims": 40
+        "trims": 80
       },
       "model": "H:/OLLAMA-Models/GGUF/GIGABATEMAN-7B.Q8_0.gguf",
       "args": [
         "--threads",
         "16",
         "--steps",
-        "128",
+        "256",
         "--ctx",
         "32768"
       ],
       "note": "resident set discarded every 100 ms: the 16 GB box that cannot hold the run",
       "arena_mb": 8221.6,
       "kv_mb": 4096.0,
-      "rss_mb": 5664.6,
+      "rss_mb": 5173.9,
       "loads": 0,
       "evictions": 0,
-      "peak_rss_mb": 7228.0,
+      "peak_rss_mb": 7254.6,
       "recorded_with": "./build-cmake/moksha_bench.exe",
       "commit_budget_mb": null,
-      "prefill_tok_s": 10.0,
-      "decode_tok_s": 1.48,
+      "prefill_tok_s": 10.15,
+      "decode_tok_s": 1.35,
       "peak_commit_mb": 8394.5,
-      "faults_per_token": 1095132.2,
-      "page_faults": 154413637,
-      "fp": "a65627a611fa68b5",
-      "fpn": "72615af6e40f0de5"
+      "faults_per_token": 1204964.9,
+      "page_faults": 324135571,
+      "fp": "34a912fb85a629a4",
+      "fpn": "3f17f3187fe6a980"
     }
   ],
   "commit_budget_mb": 8192
