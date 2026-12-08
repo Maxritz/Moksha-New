@@ -219,13 +219,29 @@ on 32 tokens for both `IQ3_S` and `Q2_K_XL`.
 | `--spec`, prose prompt | 3.66 | 273 |
 
 So it is **not yet a speedup**: verification is one target forward per
-committed token, and with the batched path (`--spec-batch`, below) still losing:
-speculative decode pays the full undecoded prompt cost plus the drafter. The
+committed token, so speculative decode pays the full undecoded prompt cost plus
+the drafter. The
 draft block itself is 60 ms (block 30, LM head 18, Markov head 12): the block's
 attention runs one task per (block row, head) and the Markov GEMV is split by
 row across the target's worker pool. Both split without any reduction — every
 output element is still produced by one task in the serial order — so the
 proposals are bit-identical to the single-threaded path.
+
+**A batched target forward was built, measured and removed.** One pass over a
+whole block is implementable — batched dense projections, per-position
+attention, short conv, router and experts — and it ran at 1436 ms for a
+7-position block against 7 × 242 ms sequential, 1.18× cheaper per position. It
+still lost: a block commits only ~4–5 tokens and every round owes one sequential
+forward for the bonus token, so it measured **0.61–0.66× plain decode** —
+2.70 vs 4.12 tok/s (Q2_K_XL, code), 2.71 vs 4.13 (prose), 1.60 vs 2.27 and
+1.37 vs 2.24 (IQ3_S). `MOKSHA_TRACE=1` says why: only ~25% of a decode token is
+shareable dense work (`linear-projections` 14.3% + `linear-output` 11.0%), while
+`ffn-down` 31.1%, `ffn-gate-up` 23.8% and the SITU activation 12.3% are per
+position and are paid for rejected candidates too. It also broke the
+token-identity guarantee — batched projections round differently from the
+per-token GEMV, so it matched plain decode on the code prompts and diverged on
+the prose prompts — so the machinery was reverted instead of being kept behind a
+flag. Batching cannot pay while two thirds of decode is per-position expert work.
 
 Acceptance over those 7 greedy prompts: **36.0% of 455 proposals**, per slot
 (hits/tries) 1: 48/65 (74%), 2: 35/47 (74%), 3: 28/34 (82%), 4: 19/26 (73%),
@@ -243,30 +259,6 @@ along with `[spec blocks]` and `[draft split]`.
 | BF16 mask rows read through `dequant_row` | required | they are BF16, not F32 |
 | context row 0 = anchor **before** the block | required | not one of the block's own rows |
 | `markov_w2` re-packed to Q8_0 in RAM (51.9 MiB, 0.2 s at load) | unchanged | Markov phase 46 → 33 ms/block; 546 proposals, per-slot counts identical |
-
-**Batched verification** (`--spec-batch`, implemented and measured, off by default).
-`Engine::verify_inkling` runs a whole draft block in one target pass — batched dense
-projections over the block, per-position attention, short conv and MoE — and the
-loop accepts the longest matching prefix. It is **slower than plain decode**, and
-the target's own profile says why: only ~25% of a decode token is dense weight work
-the pass can share, while `ffn-down` (31%), `ffn-gate-up` (24%) and the SITU
-activation (12%) are per position and are paid for every candidate, rejected ones
-included (`MOKSHA_TRACE=1`).
-
-| tok/s, greedy 32 tokens | plain | `--spec` | `--spec-batch` |
-|---|---|---|---|
-| Q2_K_XL, code | 4.12 | 3.92 | 2.70 |
-| Q2_K_XL, prose | 4.13 | 3.69 | 2.71 |
-| IQ3_S, code | 2.27 | 2.19 | 1.60 |
-| IQ3_S, prose | 2.24 | 2.03 | 1.37 |
-
-The pass itself is ~1.18× cheaper per position than sequential eval (1436 ms for 7
-positions against 7 × 242 ms), but a 7-candidate block commits only ~4-5 tokens and
-each round owes one sequential forward for the bonus token. It also costs the
-token-identity guarantee: the batched dense projections round differently from the
-per-token GEMV, so where the model's top two logits are close an argmax flips.
-`--spec-batch` matched plain decode on both code prompts and diverged on both prose
-prompts; `--spec` matched on all four. Hence a flag rather than the default.
 
 **Past the sliding window.** The drafter's layers attend with `|q-k| < 1025` and a
 per-query window, where upstream instead lets the whole block share the anchor's

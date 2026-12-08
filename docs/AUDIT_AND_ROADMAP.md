@@ -480,22 +480,23 @@ was re-packed to Q8_0 in RAM and the monotone-logit softcap dropped from the
 argmax, 82 ms before the block's attention and the Markov GEMV were split
 across the target's pool. Plain decode 241–244 ms/token, so `--spec` is 0.94×
 (code) and 0.89× (prose): verification costs one target forward per committed
-token, and the batched verification path (`--spec-batch`, below) measured slower
-still.
+token, and the batched alternative measured 0.61–0.66× (below), so it was removed.
 
-**Batched verify, implemented and measured (closed question).** `--spec-batch`
-runs a whole draft block in one target pass (`Engine::verify_inkling`): batched
-dense projections, per-position attention/conv/MoE, longest-prefix acceptance. It
-is slower: 2.70 vs 4.12 tok/s (Q2_K_XL code), 2.71 vs 4.13 (prose), 1.60 vs 2.27
-and 1.37 vs 2.24 (IQ3_S), i.e. 0.61–0.66× plain and 0.68–0.74× sequential `--spec`.
-The trace explains it: per decode token only 25% is shareable dense work (linear
-projections 14.3% + output 11.0%), while ffn-down 31.1%, ffn-gate-up 23.8% and the
-SITU activation 12.3% are per position and are paid for rejected candidates too. The
-pass is 1.18× cheaper per position (1436 ms / 7 vs 7 x 242 ms), but a block commits
-~4–5 tokens and each round owes one sequential bonus forward. It also loses token
-identity: the batched projections round differently from the per-token GEMV, so
-prose prompts (close top-2 logits) diverged from plain decode while code prompts
-matched. Kept behind the flag; the default `--spec` still matches plain decode.
+**Batched target forward: tried, measured, removed.** A whole-block verification
+pass (`forward_inkling_batch` + `inkling_apply_batch`: batched dense projections,
+per-position attention, short conv, router and experts, longest-prefix
+acceptance) measured 0.61–0.66× plain decode — 2.70 vs 4.12 tok/s (Q2_K_XL code),
+2.71 vs 4.13 (prose), 1.60 vs 2.27 and 1.37 vs 2.24 (IQ3_S). The pass is 1.18×
+cheaper per position (1436 ms for 7 positions against 7 x 242 ms), but only ~25%
+of a decode token is shareable dense work: `linear-projections` 14.3% +
+`linear-output` 11.0% against per-position `ffn-down` 31.1%, `ffn-gate-up` 23.8%
+and SITU activation 12.3%, and a block commits ~4–5 tokens while each round owes a
+sequential bonus forward. It also lost token identity, because batched projections
+round differently from the per-token GEMV: prose prompts diverged from plain
+decode while code prompts matched. The machinery was reverted rather than kept
+behind a flag — the reasoning is the durable part: batching cannot pay while two
+thirds of decode is per-position expert work, and grouping a block's expert picks
+is the lever that could.
 
 **Open work, in order of payoff:** the drafter's own projection pass —
 the three block layers' q/k/v/o/gate/up/down are ~248 MB of Q8_0 weights per
