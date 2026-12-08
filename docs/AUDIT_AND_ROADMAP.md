@@ -621,7 +621,29 @@ unmeasured. What the numbers do point at is the number of cached keys: error is
 argmax flipping from 3 keys on, and 45 of 47 positions fail on the long dump
 (worst 8.63 nats). One key means attention output is `v` whatever the scores, so
 the fault is in attention over ≥2 keys — the score computation, the softmax or
-the KV layout — not in RoPE and not in prefill-vs-decode. Then: what
+the KV layout — not in RoPE and not in prefill-vs-decode.
+
+**The two-key trace exonerates attention.** Dumping `q`, the KV rows and the
+attention output from the engine and recomputing them by hand reproduces the
+engine's own per-head output to **≤1.7e-7** at all 16 layers, at both the 2-key
+and the 3-key position: scores are `dot(q,k)/8`, the softmax is over exactly the
+`t0..pos` rows, and the GQA mapping is `kv = h / 4`. The KV layout is consistent
+with itself — `load_k`/`load_v` return distinct, monotonic rows per position, and
+feeding them back through the hand computation reproduces the stored values. Going
+one stage deeper, layer 0 was rebuilt from scratch in numpy straight from the
+GGUF (Q8_0 dequant, rmsnorm eps 1e-5, rope base 500000) and matches the engine
+exactly at position 1: `q` 2e-6, `k`/`v` 1e-6/0, attention output **0**, the
+post-attention residual **0**, `ffn_norm` **0**, and the post-MLP residual **0**.
+So for a two-key prefix the whole layer — projections, rope, scores, softmax, KV
+read, both residuals, SwiGLU MLP — is arithmetically what it should be. The
+0.45-nat gap against llama.cpp is therefore not a layout or a score/softmax bug;
+it is either a convention difference both implementations share with my reference
+(the next candidates are the rope pairing/scale convention and plain f32
+accumulation across 16 layers) or something outside the attention stage.
+The per-token detail supports "convention, not corruption": at position 1 all
+eight reference tokens are off by a *uniform* -0.1 to -0.45 nats (the whole
+distribution is slightly flatter), while at position 5 the disagreement is large
+and sign-mixed (-4.7 nat on the reference's top token, its argmax lost). Then: what
 the block still spends outside its
 projections — 10.2 ms/block of norms, rope and a scalar swiglu over 8 × 9216 × 3
 rows — then the dense GEMV gap: 240 small GEMVs per token at 19 GB/s, to be split
