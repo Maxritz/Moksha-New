@@ -271,7 +271,10 @@ shares each x load across two weight rows, takes `down` to **31.8 GB/s** (1.7×
 faster) and leaves `gate`/`up` unchanged at 34.5 — the trade inverts with the x
 width, not with the bytes. Reading one 21.5 MiB matrix repeatedly out of L3 gives
 the same 20.5 GB/s as four read from DRAM (20.2), so the wide-column case is
-load-throughput-bound with DRAM idle. The 1.4× is therefore a **per-projection
+load-throughput-bound with DRAM idle. The sweep's narrowest rows read above the
+box's 40 GB/s streaming ceiling for the same reason -- a two-matrix replay leaves
+one 21.5 MiB matrix in L3 -- so those rows measure a cached replay, not a
+weight-streaming rate, and none of them is cited as evidence here. The 1.4× is therefore a **per-projection
 figure for the narrow-column ops only** — 0.72–0.95 ms — while the block average
 is 1.17×. Dense prefill keeps the 4-token tile above
 `nt` = 8, so a wider prompt takes exactly the path the old build took — 4

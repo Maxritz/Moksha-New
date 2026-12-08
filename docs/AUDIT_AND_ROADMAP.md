@@ -593,8 +593,10 @@ row, so the rate tracks a row's x footprint. Per call at nt = 8, 32 threads, on
 (74 KiB of x) 33.3 GB/s, ffn_down at 9216 cols (295 KiB) 18.4 GB/s; the two-row
 4-token form takes down to 31.8 GB/s (1.7×) and leaves gate/up at 34.5. One 21.5
 MiB matrix read repeatedly from L3 gives the same 20.5 GB/s as four from DRAM
-(20.2), so the wide-column case is load-bound with DRAM idle. The 1.4×
-per-projection figure (1.0–1.3 → 0.72–0.95 ms) is therefore the narrow-column ops.
+(20.2), so the wide-column case is load-bound with DRAM idle. Rows reading above
+the box's 40 GB/s ceiling (the narrowest ones) are a two-matrix L3 replay, not a
+streaming rate, and are not used as evidence. The 1.4× per-projection figure
+(1.0–1.3 → 0.72–0.95 ms) is therefore the narrow-column ops.
 
 **Open work, in order of payoff:** what the block still spends outside its
 projections — 10.2 ms/block of norms, rope and a scalar swiglu over 8 × 9216 × 3

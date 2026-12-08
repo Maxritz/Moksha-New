@@ -133,6 +133,10 @@ int main() {
         for (auto& v : c.x) v = rng.sym(0.5f);
     }
 
+    // GB/s is unique bytes per call, so a row print above the host's DRAM
+    // ceiling (~40 GB/s here) means those weights were still in L3 -- a cached
+    // replay, not a weight-streaming rate. Read the rows below the ceiling when
+    // arguing about streamed bytes.
     const u32 hw = std::max<u32>(1, std::thread::hardware_concurrency());
     std::printf("streaming per-call bandwidth (Q8_0, 21.5 MiB per matrix, %u matrices per pass)\n", nmat);
     for (auto& c : cases) {
