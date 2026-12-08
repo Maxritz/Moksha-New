@@ -756,6 +756,26 @@ bool Engine::load(const char* path, const EngineOpts& opts, char* err, u64 err_l
         kv_dim_max = std::max(kv_dim_max, nkv * hd);
     }
     kv_dim_ = kv_dim_max;
+    // Sliding-window applications only read the last n_swa keys, so their slot
+    // holds a window ring instead of the context. inkling2_loop writes one slot
+    // per application and 36 of its 48 applications are sliding; every other
+    // family keeps the full ring.
+    std::vector<u32> slot_win(kv_slots_, 0);
+    if (cfg_.is_inkling) {
+        const u32 span = loop_end_ - loop_begin_;
+        for (u32 s = 0; s < kv_slots_; ++s) {
+            u32 l;
+            if (s < loop_begin_) {
+                l = s;
+            } else if (s < loop_begin_ + span * loops_) {
+                // forward_inkling enumerates pass-major: pass, then layer.
+                l = loop_begin_ + (s - loop_begin_) % span;
+            } else {
+                l = loop_end_ + (s - (loop_begin_ + span * loops_));
+            }
+            slot_win[s] = cfg_.layer_sliding[l] ? cfg_.n_swa : 0;
+        }
+    }
 
     // Context budget. KV is FP32 by default, or Q4_0-compressed (7.1x smaller)
     // when --kvq4 is set; either way fit it to a third of free memory.
@@ -776,8 +796,21 @@ bool Engine::load(const char* path, const EngineOpts& opts, char* err, u64 err_l
     if (n_ctx < 16) return fail("context too small for available RAM");
     n_ctx_ = n_ctx;
 
+    // Exact cache bytes: per-slot positions, so a windowed slot costs the
+    // window and not the context.
+    u64 kv_bytes = 0;
+    if (mla) {
+        kv_bytes = mla_row * kv_slots_ * n_ctx_ * sizeof(f32);
+    } else {
+        for (u32 s = 0; s < kv_slots_; ++s) {
+            const u32 np = slot_win[s] && slot_win[s] < n_ctx_ ? slot_win[s] : n_ctx_;
+            kv_bytes += kvq ? 2ull * slot_nkv[s] * (slot_hd[s] / QK) * np * sizeof(block_q4_0)
+                            : 2ull * slot_nkv[s] * slot_hd[s] * np * sizeof(f32);
+        }
+    }
+
     u64 need = 0;
-    need += kv_per_pos * n_ctx_;
+    need += kv_bytes;
     need += align64((u64)slots * slot_bytes) + (u64)slots * 128ull;
     need += align64((u64)cfg_.n_vocab * sizeof(f32));
     need += align64((u64)(n_ctx_ + 1) * sizeof(f32) * nt);  // scores (+1 sink slot)
@@ -843,8 +876,8 @@ bool Engine::load(const char* path, const EngineOpts& opts, char* err, u64 err_l
     for (u32 i = 0; i < cfg_.n_layer; ++i) layers_[i] = Layer{};
 
     if (!mla) {
-        if (!kv_.init(arena_, kv_slots_, n_ctx_, slot_nkv.data(), slot_hd.data(), kvq, err,
-                      err_len)) {
+        if (!kv_.init(arena_, kv_slots_, n_ctx_, slot_nkv.data(), slot_hd.data(),
+                      slot_win.data(), kvq, err, err_len)) {
             return fail("kv cache init failed");
         }
     } else {

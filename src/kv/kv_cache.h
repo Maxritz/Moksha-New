@@ -23,24 +23,38 @@ namespace moksha {
 
 class KvCache {
   public:
-    // n_head_kv/head_dim are per slot (length n_slots). head_dim must be a
-    // multiple of QK when compressed.
+    // n_head_kv/head_dim/window are per slot (length n_slots). head_dim must be
+    // a multiple of QK when compressed. A non-zero window makes the slot a ring
+    // of that many positions: position p lives at p % window, because nothing
+    // ever reads further back than the window.
     bool init(Arena& arena, u32 n_slots, u32 n_ctx, const u32* n_head_kv,
-              const u32* head_dim, bool compressed, char* err, u64 err_len);
+              const u32* head_dim, const u32* window, bool compressed, char* err,
+              u64 err_len);
+
+    // Positions the slot can hold: the window when it has one, else the context.
+    u32 positions(u32 slot) const { return npos_ ? npos_[slot] : n_ctx_; }
+    u32 slot_pos(u32 slot, u32 pos) const {
+        const u32 np = positions(slot);
+        return np ? pos % np : pos;
+    }
     void reset();
 
     // FP32 accessors (valid only in uncompressed mode; nullptr otherwise).
     f32* k(u32 slot, u32 pos) {
-        return k_ ? k_ + off_[slot] + static_cast<u64>(pos) * kvdim_[slot] : nullptr;
+        return k_ ? k_ + off_[slot] + static_cast<u64>(slot_pos(slot, pos)) * kvdim_[slot]
+                  : nullptr;
     }
     f32* v(u32 slot, u32 pos) {
-        return v_ ? v_ + off_[slot] + static_cast<u64>(pos) * kvdim_[slot] : nullptr;
+        return v_ ? v_ + off_[slot] + static_cast<u64>(slot_pos(slot, pos)) * kvdim_[slot]
+                  : nullptr;
     }
     const f32* k(u32 slot, u32 pos) const {
-        return k_ ? k_ + off_[slot] + static_cast<u64>(pos) * kvdim_[slot] : nullptr;
+        return k_ ? k_ + off_[slot] + static_cast<u64>(slot_pos(slot, pos)) * kvdim_[slot]
+                  : nullptr;
     }
     const f32* v(u32 slot, u32 pos) const {
-        return v_ ? v_ + off_[slot] + static_cast<u64>(pos) * kvdim_[slot] : nullptr;
+        return v_ ? v_ + off_[slot] + static_cast<u64>(slot_pos(slot, pos)) * kvdim_[slot]
+                  : nullptr;
     }
 
     // Store one position's K/V (all kv heads) from the contiguous q/k/v buffers.
@@ -70,6 +84,7 @@ class KvCache {
     u32* hd_ = nullptr;    // [n_slots] head dim
     u32* kvdim_ = nullptr; // [n_slots] nkv * hd
     u32* blocks_ = nullptr;// [n_slots] hd / QK
+    u32* npos_ = nullptr;  // [n_slots] positions held (window, or n_ctx)
     u64* off_ = nullptr;   // [n_slots] fp32 element offset of the slot
     u64* offb_ = nullptr;  // [n_slots] compressed block offset of the slot
     u32 n_slots_ = 0;

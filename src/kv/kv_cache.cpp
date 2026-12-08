@@ -9,7 +9,8 @@
 namespace moksha {
 
 bool KvCache::init(Arena& arena, u32 n_slots, u32 n_ctx, const u32* n_head_kv,
-                   const u32* head_dim, bool compressed, char* err, u64 err_len) {
+                   const u32* head_dim, const u32* window, bool compressed, char* err,
+                   u64 err_len) {
     if (err && err_len) err[0] = 0;
     auto fail = [&](const char* msg) {
         if (err && err_len) std::snprintf(err, err_len, "kv-cache: %s", msg);
@@ -26,7 +27,8 @@ bool KvCache::init(Arena& arena, u32 n_slots, u32 n_ctx, const u32* n_head_kv,
     blocks_ = arena.alloc_array<u32>(n_slots);
     off_ = arena.alloc_array<u64>(n_slots);
     offb_ = arena.alloc_array<u64>(n_slots);
-    if (!nkv_ || !hd_ || !kvdim_ || !blocks_ || !off_ || !offb_)
+    npos_ = arena.alloc_array<u32>(n_slots);
+    if (!nkv_ || !hd_ || !kvdim_ || !blocks_ || !off_ || !offb_ || !npos_)
         return fail("out of arena for geometry");
 
     u64 off = 0, offb = 0;
@@ -40,10 +42,15 @@ bool KvCache::init(Arena& arena, u32 n_slots, u32 n_ctx, const u32* n_head_kv,
         hd_[s] = hd;
         kvdim_[s] = nkv * hd;
         blocks_[s] = hd / QK;
+        // A windowed slot only ever receives reads inside its window, so it is
+        // sized for the window and addressed modulo it. The rest keep the full
+        // context.
+        const u32 npos = window && window[s] && window[s] < n_ctx ? window[s] : n_ctx;
+        npos_[s] = npos;
         off_[s] = off;
         offb_[s] = offb;
-        off += static_cast<u64>(kvdim_[s]) * n_ctx;
-        offb += static_cast<u64>(nkv) * blocks_[s] * n_ctx;
+        off += static_cast<u64>(kvdim_[s]) * npos;
+        offb += static_cast<u64>(nkv) * blocks_[s] * npos;
     }
     bytes_ = compressed ? offb * sizeof(block_q4_0) : off * sizeof(f32);
 
@@ -71,11 +78,13 @@ void KvCache::reset() {
 }
 
 const u8* KvCache::block_k(u32 slot, u32 pos, u32 head) const {
-    const u64 base = offb_[slot] + (static_cast<u64>(pos) * nkv_[slot] + head) * blocks_[slot];
+    const u64 base =
+        offb_[slot] + (static_cast<u64>(slot_pos(slot, pos)) * nkv_[slot] + head) * blocks_[slot];
     return kq_ + base * sizeof(block_q4_0);
 }
 const u8* KvCache::block_v(u32 slot, u32 pos, u32 head) const {
-    const u64 base = offb_[slot] + (static_cast<u64>(pos) * nkv_[slot] + head) * blocks_[slot];
+    const u64 base =
+        offb_[slot] + (static_cast<u64>(slot_pos(slot, pos)) * nkv_[slot] + head) * blocks_[slot];
     return vq_ + base * sizeof(block_q4_0);
 }
 
