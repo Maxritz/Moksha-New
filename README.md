@@ -247,12 +247,16 @@ x vectors in the 16 ymm registers, where the two-row form would need sixteen
 accumulators) and the batch entry tiles 8 tokens when the call is that narrow and
 4 for wider prefill batches, where re-loading x per row costs more than the replay
 saves. Measured on 48 greedy tokens (16 blocks): projections 14.2 → 12.1 ms/block
-(18.5 → 21.8 GB/s), block 24.9 → 22.6 ms, draft 51.6 → 49.1 ms/block, `--spec`
-157.3 → 154.4 ms/token. Per-projection steady state is 1.0–1.3 → 0.72–0.95 ms
-(21 → 27–31 GB/s); the aggregate shows ~1.4× rather than the full 2× because the
-first block is fault-bound. Dense prefill is unchanged within noise (113.0 vs
-115.4 tok/s on a 33-token Llama-3.2-1B Q8_0 prompt) and 48 greedy tokens of
-`--spec` output are byte-identical to the previous binary. What is left of the
+(18.5 → 21.8 GB/s), which is **1.17× on the block's projection pass**, and block
+24.9 → 22.6 ms, draft 51.6 → 49.1 ms/block, `--spec` 157.3 → 154.4 ms/token. That
+is short of the 2× the replay removal should have been worth: the single-row form
+reads each row once but streams at 27–31 GB/s where the two-row form had reached
+the 40 GB/s ceiling. So the 1.4× is a **per-projection steady-state figure only**
+— 1.0–1.3 → 0.72–0.95 ms — while the block average is 1.17×, diluted by the first
+block and the narrower `k`/`v` GEMMs. Dense prefill is unchanged within noise
+(113.0 vs 115.4 tok/s on a 33-token Llama-3.2-1B Q8_0 prompt) and 48 greedy tokens
+of `--spec` output are byte-identical to an A/B build of the same source with the
+tile forced back to 4. What is left of the
 block is 10.2 ms/block outside its projections: norms, rope and a scalar swiglu
 over 8 × 9216 × 3 rows.
 

@@ -549,7 +549,8 @@ precision-preserving subset (Q6_K → Q8_0 at `--bake 8`, 0.12 GiB) measured
 left is not bytes: it streams at ≈19 GB/s against the baked experts' 33.7 GB/s
 and the box's 40.2 GB/s ceiling.
 
-**The drafter's projection pass: measured, fixed, 1.4×.** The "≈8 GB/s" that
+**The drafter's projection pass: measured, fixed (1.17× on the block, 1.4× per
+projection).** The "≈8 GB/s" that
 used to sit here was two artifacts. First-touch faults on the drafter's mappings
 make the first block of a process run its 21 projections at 6.0–6.4 GB/s
 against 20–31 for later blocks, and that one-off was averaged in. And
@@ -559,9 +560,13 @@ every weight row twice — 2× issued bytes for one useful pass, sitting on the
 8-token form (one row per pass, eight accumulators + four weight + four x
 vectors) and the batch entry tiles 8 when the call is that narrow, 4 for wider
 prefill. 48 greedy tokens, 16 blocks: projections 14.2 → 12.1 ms/block (18.5 →
-21.8 GB/s), block 24.9 → 22.6, draft 51.6 → 49.1 ms, `--spec` 157.3 → 154.4
-ms/token, output byte-identical; dense prefill unchanged (113.0 vs 115.4 tok/s,
-Llama-3.2-1B Q8_0).
+21.8 GB/s, **1.17×**), block 24.9 → 22.6, draft 51.6 → 49.1 ms, `--spec` 157.3 →
+154.4 ms/token; dense prefill unchanged (113.0 vs 115.4 tok/s, Llama-3.2-1B
+Q8_0); output byte-identical to an A/B build of the same source with the tile
+forced to 4. The 2× the replay removal should have bought is not reached because
+the single-row form streams at 27–31 GB/s where the two-row form ran at the
+40 GB/s ceiling — that is the 1.4× per-projection steady state (1.0–1.3 → 0.72–
+0.95 ms), not a block-level figure.
 
 **Open work, in order of payoff:** what the block still spends outside its
 projections — 10.2 ms/block of norms, rope and a scalar swiglu over 8 × 9216 × 3
