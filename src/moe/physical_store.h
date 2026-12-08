@@ -13,6 +13,7 @@
 #define MOKSHA_MOE_PHYSICAL_STORE_H
 
 #include <atomic>
+#include <vector>
 
 #include "core/arena.h"
 #include "core/threadpool.h"
@@ -67,6 +68,10 @@ class PhysicalStore {
     // victim. Used by the fused expert GEMV, which holds all k experts at once.
     void pin(u32 layer, u32 expert);
     void unpin(u32 layer, u32 expert);
+    // Permanent residence for a (layer,expert): a kept expert is never chosen as
+    // an eviction victim for the whole run. Separate from pin()/unpin(), which the
+    // fused GEMV holds for one layer, so an unpin cannot drop a keep.
+    void set_keep(u32 layer, u32 expert, bool on);
     // Warms the given experts for a layer, reading across `pool` workers.
     // Synchronous: the caller waits for the bytes.
     void prefetch(u32 layer, const u32* experts, u32 n, ThreadPool* pool);
@@ -116,6 +121,7 @@ class PhysicalStore {
     Slot* slots_ = nullptr;
     u32 resident_ = 0;
     u64 stamp_ = 0;   // eviction clock; one tick per eviction, drives LFU aging
+    std::vector<u8> keep_;    // n_layer * n_expert; 1 = never evict (empty = off)
     u8* hint_ = nullptr;      // one byte per expert id; only in copy mode
     u32 hint_layer_ = 0;
     bool hint_set_ = false;

@@ -1085,6 +1085,12 @@ bool Engine::load(const char* path, const EngineOpts& opts, char* err, u64 err_l
 
     if (!resolve_tensors(err, err_len)) return fail("tensor binding failed");
 
+    // Expert-residence experiment (env-gated, cache-only). Counting is free when
+    // the table is empty; pinning keeps the most-selected experts resident.
+    if (std::getenv("MOKSHA_EXPERT_COUNT") || std::getenv("MOKSHA_EXPERT_PIN"))
+        expert_hits_.assign(static_cast<u64>(cfg_.n_layer) * std::max<u32>(1, cfg_.n_expert), 0);
+    if (std::getenv("MOKSHA_EXPERT_PIN")) apply_expert_pins();
+
     // Activations. x_ holds the whole prefill batch: forward_batch() writes
     // x_ + t*n_embd for every token in the chunk, so sizing it for one token
     // let a 60-token chunk run hundreds of KB past its end -- straight through
@@ -2436,6 +2442,10 @@ bool Engine::moe(u32 layer, const f32* xin) {
     }
     if (cfg_.expert_weights_scale != 0.0f && cfg_.expert_weights_scale != 1.0f) {
         for (u32 i = 0; i < k; ++i) w[i] *= cfg_.expert_weights_scale;
+    }
+    if (!expert_hits_.empty()) {
+        for (u32 i = 0; i < k; ++i)
+            ++expert_hits_[static_cast<u64>(layer) * cfg_.n_expert + sel[i]];
     }
     LogicalCache::order_ascending(sel, w, k);
     if (prof_on()) g_prof.router += now_s() - t_r0;
@@ -4662,6 +4672,92 @@ bool Engine::prefill(const u32* ids, u32 n, char* err, u64 err_len) {
     if (trace_on()) trace_stage(true).wall_s += elapsed;
     telemetry().event("prefill", "tokens", static_cast<f64>(n));
     return true;
+}
+
+// Expert-residence diagnostics (see engine.h). Both are cache-only: they change
+// which slots hold what, never what a forward pass computes.
+void Engine::apply_expert_pins() {
+    const char* spec = std::getenv("MOKSHA_EXPERT_PIN");
+    if (!spec || cfg_.n_expert == 0) return;
+    if (!store_.paged() || store_.zero_copy() || store_.slot_count() == 0) {
+        std::fprintf(stderr, "pins: no slot ring in this mode (resident load), nothing pinned\n");
+        return;
+    }
+    std::string path(spec);
+    u32 want = 8;
+    const size_t colon = path.rfind(':');
+    if (colon != std::string::npos) {
+        want = static_cast<u32>(std::atoi(path.c_str() + colon + 1));
+        path.resize(colon);
+    }
+    std::FILE* f = std::fopen(path.c_str(), "r");
+    if (!f) {
+        std::fprintf(stderr, "pins: cannot read %s\n", path.c_str());
+        return;
+    }
+    const u32 ne = cfg_.n_expert;
+    std::vector<u32> counts(static_cast<u64>(cfg_.n_layer) * ne, 0);
+    char line[256];
+    while (std::fgets(line, sizeof line, f)) {
+        if (line[0] == '#' || line[0] == '\n') continue;
+        unsigned l = 0, e = 0;
+        unsigned long long c = 0;
+        if (std::sscanf(line, "%u %u %llu", &l, &e, &c) == 3 && l < cfg_.n_layer && e < ne)
+            counts[static_cast<u64>(l) * ne + e] = static_cast<u32>(c);
+    }
+    std::fclose(f);
+    // Never take more than 85% of the ring: the rest must turn over, or every
+    // allocation is a protected eviction and the keep list buys nothing.
+    const u64 room = static_cast<u64>(store_.slot_count()) * 85 / 100;
+    const u32 per_layer =
+        static_cast<u32>(std::max<u64>(1, std::min<u64>(want, room / std::max<u32>(1, cfg_.n_layer))));
+    u32 pinned = 0;
+    std::vector<u32> ids;
+    std::vector<std::pair<u32, u32>> order;
+    for (u32 l = 0; l < cfg_.n_layer; ++l) {
+        const u32* row = counts.data() + static_cast<u64>(l) * ne;
+        order.clear();
+        for (u32 e = 0; e < ne; ++e)
+            if (row[e]) order.emplace_back(row[e], e);
+        if (order.empty()) continue;
+        const size_t take = std::min<size_t>(per_layer, order.size());
+        std::partial_sort(order.begin(), order.begin() + take, order.end(),
+                          [](const std::pair<u32, u32>& a, const std::pair<u32, u32>& b) {
+                              return a.first > b.first;
+                          });
+        ids.clear();
+        for (size_t i = 0; i < take; ++i) ids.push_back(order[i].second);
+        store_.prefetch(l, ids.data(), static_cast<u32>(ids.size()), &pool_);
+        for (u32 e : ids) {
+            store_.set_keep(l, e, true);
+            ++pinned;
+        }
+    }
+    std::fprintf(stderr, "pins: %u experts kept resident (%u per layer) in a %u-slot ring\n", pinned,
+                 per_layer, store_.slot_count());
+}
+
+void Engine::dump_expert_counts() const {
+    const char* path = std::getenv("MOKSHA_EXPERT_COUNT");
+    if (!path || expert_hits_.empty() || cfg_.n_expert == 0) return;
+    std::FILE* f = std::fopen(path, "w");
+    if (!f) {
+        std::fprintf(stderr, "counts: cannot write %s\n", path);
+        return;
+    }
+    std::fprintf(f, "# layer expert selections\n");
+    u64 total = 0;
+    for (u32 l = 0; l < cfg_.n_layer; ++l) {
+        for (u32 e = 0; e < cfg_.n_expert; ++e) {
+            const u32 c = expert_hits_[static_cast<u64>(l) * cfg_.n_expert + e];
+            if (!c) continue;
+            std::fprintf(f, "%u %u %u\n", l, e, c);
+            total += c;
+        }
+    }
+    std::fclose(f);
+    std::fprintf(stderr, "counts: %llu selections -> %s\n", static_cast<unsigned long long>(total),
+                 path);
 }
 
 // Post-prefill expert warm-up. Loads every expert the prompt selected into free

@@ -112,7 +112,7 @@ class Engine {
     Engine() = default;
     Engine(const Engine&) = delete;
     Engine& operator=(const Engine&) = delete;
-    ~Engine() { unload(); }
+    ~Engine() { dump_expert_counts(); unload(); }
 
     bool load(const char* path, const EngineOpts& opts, char* err, u64 err_len);
     void unload();
@@ -283,6 +283,13 @@ class Engine {
     bool forward_qwen4exp(u32 token, u32 pos);
     // Settle the experts the prompt used into the slot ring (post-prefill).
     void warm_experts();
+    // Expert-residence diagnostics (env-gated, cache-only): MOKSHA_EXPERT_COUNT=<path>
+    // writes the per-(layer,expert) selection counts, MOKSHA_EXPERT_PIN=<path>:<N>
+    // pins the N most-selected experts of every layer so the ring never evicts them.
+    // Residency never reaches routing or reduction order, so logits cannot change.
+    std::vector<u32> expert_hits_;  // n_layer * n_expert
+    void apply_expert_pins();
+    void dump_expert_counts() const;
     void fwht_transform(f32* x, u32 n);  // prism.hadamard activation rotation for input width n
     void fwht_inverse(f32* x, u32 n);    // inverse (FWHT then signs)
     u32 hadamard_sign_offset(u32 width) const;

@@ -153,6 +153,15 @@ void PhysicalStore::unpin(u32 layer, u32 expert) {
     if (s >= 0) slots_[s].pinned = false;
 }
 
+void PhysicalStore::set_keep(u32 layer, u32 expert, bool on) {
+    if (!idx_) return;
+    if (layer >= idx_->n_layer() || expert >= idx_->n_expert()) return;
+    const u64 n = static_cast<u64>(idx_->n_layer()) * idx_->n_expert();
+    if (on && keep_.empty()) keep_.assign(n, 0);
+    if (keep_.empty()) return;
+    keep_[static_cast<u64>(layer) * idx_->n_expert() + expert] = on ? 1 : 0;
+}
+
 void PhysicalStore::hint(u32 layer, const u32* experts, u32 n) {
     // Regime A has no slots to protect, and a zero-copy run never evicts.
     if (!hint_ || !cfg_.paged || cfg_.zero_copy || !experts || !n) return;
@@ -193,10 +202,14 @@ u32 PhysicalStore::pick_victim() {
             victim = i;
         }
     };
+    auto kept = [&](u32 i) {
+        return !keep_.empty() &&
+               keep_[static_cast<u64>(slots_[i].layer) * idx_->n_expert() + slots_[i].expert];
+    };
     if (cfg_.evict == EvictPolicy::NextUse && hint_ && hint_set_) {
         for (u32 i = 0; i < cfg_.n_slots; ++i) {
             if (!slots_[i].valid) continue;
-            if (slots_[i].pinned) continue;
+            if (slots_[i].pinned || kept(i)) continue;
             if (slots_[i].layer == hint_layer_ && hint_[slots_[i].expert]) continue;
             consider(i);
         }
@@ -210,7 +223,7 @@ u32 PhysicalStore::pick_victim() {
     }
     for (u32 i = 0; i < cfg_.n_slots; ++i) {
         if (!slots_[i].valid) continue;
-        if (slots_[i].pinned) continue;
+        if (slots_[i].pinned || kept(i)) continue;
         consider(i);
     }
     return victim < cfg_.n_slots ? victim : 0;

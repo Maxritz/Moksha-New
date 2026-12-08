@@ -270,6 +270,41 @@ The path stays removed. A retry would have to reserve a small window of slots
 for guesses to land in (or evict for them), and use the router guess; that is a
 different design, not a better table.
 
+**Measured: residency pinning works where prefetch did not, and it has a floor.**
+Prediction is dead because a full ring cannot take speculative reads, but a
+pinned expert is never evicted, so it does not need a free slot. The experiment
+dumps the per-layer selection counts of a run (`MOKSHA_EXPERT_COUNT=<path>`) and
+then keeps the N most-selected experts of every layer resident
+(`MOKSHA_EXPERT_PIN=<path>:<N>`; the store skips a kept expert when it picks a
+victim, and residency never reaches routing or reduction order).
+21.2 GB MiniCPM-V-4.7-35B-A3B, `--ram-gb 8` (2 364 slots), 71-token prose
+prompt, 64 decoded tokens, 16 threads:
+
+| kept per layer | slots kept | misses | evictions | bytes read | decode | prefill |
+| --- | --- | --- | --- | --- | --- | --- |
+| 0 (today) | 0 | 8 756 | 6 396 | 16.74 GB | 7.11 / 7.08 tok/s | 9.11 |
+| 16 | 640 | 7 729 | 6 007 | 16.01 GB | 7.31 | 9.41 |
+| 32 | 1 280 | 6 669 | 5 585 | 15.22 GB | 7.45 | 9.71 |
+| 50 | 2 000 | **5 495** | **5 131** | **14.40 GB** | **7.66** | **10.13** |
+
+Pin 50 removes 78% of the repeat loads (3 261 of 4 179) and 37% of all misses,
+for +7.7% decode and −14% bytes. The logits fingerprint is identical in all four
+runs (`658d81e56aaf37df`), as a cache-only change must be.
+
+The floor is the cold pass. The 64 decoded tokens plus the prompt touched 4 577
+distinct (layer, expert) pairs, and each one has to be read at least once, so
+4 577 of the 8 756 misses cannot be removed by any residency policy; the ceiling
+for an infinite pin is 47.7%, and the table reaches 37.2% while the pinned
+slots also shrink the rotating part of the ring (2 364 → 364 slots at pin 50).
+The in-sample coverage of the picks explains the shape: the top 16 of a layer
+carry 56.3% of its selections, the top 32 74.3%, the top 50 85.8%.
+
+**At `--ram-gb 16` there is nothing to pin.** The same prompt and model get a
+5 693-slot ring, load 4 574 experts once each and evict **zero**, at 8.25 tok/s
+decode and 16.1 GiB peak RSS: the misses are cold loads, not re-loads. The pin
+lever only exists on a budget where the ring turns over, which is `--ram-gb 6`
+to `--ram-gb 8` for this file.
+
 `--loops N` (optionally bounded by `--loop-begin`/`--loop-end`) applies
 weight-tied looping: every layer in the span is executed N times over the same
 weights, which is how looped / Universal-Transformer-style checkpoints are
