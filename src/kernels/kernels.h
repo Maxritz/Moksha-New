@@ -120,6 +120,10 @@ void rmsnorm(f32* out, const f32* x, const f32* w, u32 n, f32 eps);
 void softmax_inplace(f32* x, u32 n);
 void swiglu(f32* out, const f32* gate, const f32* up, u32 n);
 void swiglu_oai(f32* out, const f32* gate, const f32* up, u32 n);
+// SITU (Inkling's expert activation): (gb*tanh(g/gb) * sigmoid(g)) * (ub*tanh(u/ub)),
+// with g = gate*scale and u = up*scale. Two tanh and one exp per element, which is
+// why it is a kernel and not an inline loop.
+void situ(f32* out, const f32* gate, const f32* up, u32 n, f32 scale, f32 gate_beta, f32 up_beta);
 }  // namespace box
 
 // Shared math -----------------------------------------------------------------
@@ -128,6 +132,7 @@ void rmsnorm(f32* out, const f32* x, const f32* w, u32 n, f32 eps);
 void softmax_inplace(f32* x, u32 n);
 void swiglu(f32* out, const f32* gate, const f32* up, u32 n);
 void swiglu_oai(f32* out, const f32* gate, const f32* up, u32 n);
+void situ(f32* out, const f32* gate, const f32* up, u32 n, f32 scale, f32 gate_beta, f32 up_beta);
 void rope_inplace(f32* q, f32* k, u32 n_head, u32 n_head_kv, u32 head_dim, u32 pos,
                   f32 theta);
 void rope_inplace_yarn(f32* q, f32* k, u32 n_head, u32 n_head_kv, u32 head_dim, u32 pos,

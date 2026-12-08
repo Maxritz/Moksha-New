@@ -297,6 +297,24 @@ void gemv_task(void* raw, u32 idx, u32) {
     kern::matvec(j->t, wc, j->x, j->y + r0, nr, j->cols);
 }
 
+// SITU split across the pool. The body is the exact scalar formula, so every
+// element lands on the same bits as the single-threaded loop; only the ownership
+// of ranges changes.
+struct SituJob {
+    f32* out = nullptr;
+    const f32* g = nullptr;
+    const f32* u = nullptr;
+    u32 n = 0, chunk = 1;
+    f32 scale = 1.0f, gate_beta = 4.0f, up_beta = 25.0f;
+};
+void situ_task(void* raw, u32 idx, u32) {
+    SituJob* j = static_cast<SituJob*>(raw);
+    const u32 s = idx * j->chunk;
+    if (s >= j->n) return;
+    const u32 e = j->chunk >= j->n - s ? j->n : s + j->chunk;
+    kern::situ(j->out + s, j->g + s, j->u + s, e - s, j->scale, j->gate_beta, j->up_beta);
+}
+
 // Parallel-for over nt tokens: spreads the per-token work (rope/norm/swiglu)
 // across the pool so the token GROUP scales with cores, not just the GEMM rows.
 void parallel_tokens_impl(const std::function<void(u32)>& fn, u32 nt, ThreadPool& pool) {
@@ -3784,14 +3802,21 @@ void Engine::inkling_moe(u32 l, const f32* x, f32* out) {
         gemv(tg, wg, x, gu_, e_ff, n);
         gemv(tg, wu, x, uu_, e_ff, n);
         const f64 t_act = tr ? now_s() : 0.0;
-        const f32 gb = cfg_.ink_gate_beta, ub = cfg_.ink_up_beta;
-        for (u32 j = 0; j < e_ff; ++j) {
-            const f32 g = gu_[j] * sg;
-            const f32 u = uu_[j] * sg;
-            // SITU: 4 tanh(g/4) sigmoid(g) * 25 tanh(u/25)
-            act_[j] = (gb * std::tanh(g / gb) / (1.0f + std::exp(-g))) *
-                      (ub * std::tanh(u / ub));
-        }
+        // SITU (two tanh and an exp per element) was 12% of decode as one scalar
+        // loop, so the element range is shared out across the pool. Small slabs
+        // dispatch fewer tasks than threads rather than paying hand-off cost.
+        SituJob sj;
+        sj.out = act_;
+        sj.g = gu_;
+        sj.u = uu_;
+        sj.n = e_ff;
+        sj.scale = sg;
+        sj.gate_beta = cfg_.ink_gate_beta;
+        sj.up_beta = cfg_.ink_up_beta;
+        const u32 want = std::min<u32>(pool_.size(), std::max<u32>(1, e_ff / 64));
+        sj.chunk = (e_ff + want - 1) / want;
+        const u32 situ_tasks = (e_ff + sj.chunk - 1) / sj.chunk;
+        pool_.run(situ_task, &sj, situ_tasks);
         const f64 t_down = tr ? now_s() : 0.0;
         gemv(td, wd, act_, down_, n, e_ff);
         const f32 ww = w[i] * sd;

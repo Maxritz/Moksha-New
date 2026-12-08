@@ -218,6 +218,10 @@ on 32 tokens for both `IQ3_S` and `Q2_K_XL`.
 | `--spec`, code prompts | 3.89 | 257 |
 | `--spec`, prose prompt | 3.66 | 273 |
 
+Those figures predate the SITU change below (plain decode is now 5.2–5.3 tok/s,
+`--spec` 4.37 and 3.99); `--spec` is still 0.82× and 0.77× plain, so the
+conclusion is unchanged.
+
 So it is **not yet a speedup**: verification is one target forward per
 committed token, so speculative decode pays the full undecoded prompt cost plus
 the drafter. The
@@ -226,6 +230,18 @@ attention runs one task per (block row, head) and the Markov GEMV is split by
 row across the target's worker pool. Both split without any reduction — every
 output element is still produced by one task in the serial order — so the
 proposals are bit-identical to the single-threaded path.
+
+**The expert activation is now split across the pool.** SITU — two `tanh` and an
+`exp` per element of every routed expert's gate/up output — was 12.3% of decode
+as one scalar loop. It now runs through `kern::situ` with the element range shared
+out over the worker pool (`situ_task`), which took decode from 4.47–4.57 to
+5.22–5.33 tok/s on Q2_K_XL (219 → 188 ms/token, ~1.17×) and 2.22 → 2.38–2.41 on
+IQ3_S (451 → 417 ms), and it is down to 1.8% of the profile. The loop is still
+the exact scalar formula on purpose: an AVX2 exp lowering in the swiglu style
+shifted logits enough to flip greedy tokens on 1 of 3 prose prompts, which breaks
+`--spec`'s identity guarantee, whereas splitting the range across threads cannot
+change a single bit. Verified by byte-identical greedy output against the
+previous binary on 12 prompt/model runs (24–40 tokens each, code and prose).
 
 **A batched target forward was built, measured and removed.** One pass over a
 whole block is implementable — batched dense projections, per-position

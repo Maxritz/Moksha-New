@@ -1557,6 +1557,21 @@ MOKSHA_BOX void swiglu(f32* out, const f32* gate, const f32* up, u32 n) {
     for (; i < n; ++i) { f32 g = gate[i]; out[i] = (g / (1.0f + std::exp(-g))) * up[i]; }
 }
 
+// SITU: (gate_beta*tanh(g/gate_beta) * sigmoid(g)) * (up_beta*tanh(u/up_beta)).
+// Deliberately exact and deliberately not vectorised: an AVX2 exp lowering here
+// (the swiglu style above) shifted logits enough to flip greedy tokens on 1 of 3
+// prose prompts, which --spec's identity guarantee cannot absorb. The win comes
+// from the caller splitting the loop across the pool instead, which is
+// bit-identical because every element is computed by the same scalar formula.
+MOKSHA_BOX void situ(f32* out, const f32* gate, const f32* up, u32 n, f32 scale, f32 gate_beta,
+                     f32 up_beta) {
+    for (u32 i = 0; i < n; ++i) {
+        const f32 g = gate[i] * scale, u = up[i] * scale;
+        out[i] = (gate_beta * std::tanh(g / gate_beta) / (1.0f + std::exp(-g))) *
+                 (up_beta * std::tanh(u / up_beta));
+    }
+}
+
 MOKSHA_BOX void swiglu_oai(f32* out, const f32* gate, const f32* up, u32 n) {
     if (scalar_math() || scalar_exp()) {
         for (u32 i = 0; i < n; ++i) {

@@ -498,6 +498,16 @@ behind a flag — the reasoning is the durable part: batching cannot pay while t
 thirds of decode is per-position expert work, and grouping a block's expert picks
 is the lever that could.
 
+**Activation cost** was the one component that was pure single-core scalar work:
+SITU, two `tanh` and an `exp` per element over every routed expert, 12.3% of
+decode. Sharing the element range across the pool (`kern::situ` + `situ_task`)
+took Q2_K_XL decode 4.47–4.57 → 5.22–5.33 tok/s (219 → 188 ms/token) and IQ3_S
+2.22 → 2.38–2.41 (451 → 417 ms), with `ffn-activation` down to 1.8% of the
+profile. It stays exact scalar math: vectorising it with the same exp lowering
+swiglu uses flipped a greedy token on one of three prose prompts, which `--spec`
+cannot absorb, so the only change is which thread computes which element. Greedy
+output was byte-identical to the previous binary on 12 model/prompt runs.
+
 **Open work, in order of payoff:** the drafter's own projection pass —
 the three block layers' q/k/v/o/gate/up/down are ~248 MB of Q8_0 weights per
 block and are now the largest slice of the 60 ms draft (30 ms, ≈8 GB/s), so the

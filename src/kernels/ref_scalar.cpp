@@ -1200,6 +1200,18 @@ void swiglu(f32* out, const f32* gate, const f32* up, u32 n) {
     }
 }
 
+void situ(f32* out, const f32* gate, const f32* up, u32 n, f32 scale, f32 gate_beta, f32 up_beta) {
+#if defined(__x86_64__) || defined(_M_X64)
+    box::situ(out, gate, up, n, scale, gate_beta, up_beta);  // AVX2 exp lowering
+    return;
+#endif
+    for (u32 i = 0; i < n; ++i) {
+        const f32 g = gate[i] * scale, u = up[i] * scale;
+        out[i] = (gate_beta * std::tanh(g / gate_beta) / (1.0f + std::exp(-g))) *
+                 (up_beta * std::tanh(u / up_beta));
+    }
+}
+
 // gpt-oss (LLM_FFN_SWIGLU_OAI_MOE): x = min(gate, limit); y = clamp(up, -limit, limit);
 // glu = x * sigmoid(alpha*x); out = glu * (y + 1). alpha = 1.702, limit = 7.0.
 void swiglu_oai(f32* out, const f32* gate, const f32* up, u32 n) {
