@@ -508,6 +508,23 @@ swiglu uses flipped a greedy token on one of three prose prompts, which `--spec`
 cannot absorb, so the only change is which thread computes which element. Greedy
 output was byte-identical to the previous binary on 12 model/prompt runs.
 
+**Expert stream: bandwidth-bound, and the answer is bytes.** Measured decode
+expert bandwidth is 34.2 GB/s at `--bake 8` and 33.7 GB/s at `--bake 4`, against
+40.2 GB/s that a 3 GiB sequential read reaches on this box at 4–32 threads: the
+resident expert GEMV is within 15% of the machine, so a faster int-dot kernel has
+~1.18× left in it at most, while halving the bytes (`--bake 4` over `--bake 8`)
+is 1.30× on Q2_K_XL and 1.40× on IQ3_S, and 1.55×/3.3× over the unbaked source
+formats (whose 8.1 GB/s is ALU-bound grid decode, not bandwidth). Rejected with
+measurements: the fused `gemv_gate_up`/`gemv_down` route for Inkling (bit-identical
+text, 0–1.3% — 24 dispatches and 16 redundant x-quantizes per application are not
+where the time goes), gathers/TLB (85% of achievable bandwidth on contiguous
+slabs), and routing overlap (two independent top-8-of-128 draws share 0.5 experts
+on average, and the multi-position version of the idea, speculative verification,
+measured 0.61×). After baking, the largest remaining slices are
+`linear-projections` 27.0% and `linear-output` 21.1% against the experts' 38.2%,
+and those dense tensors are still executed in the checkpoint's format — extending
+the bake to them is the next lever.
+
 **Open work, in order of payoff:** the drafter's own projection pass —
 the three block layers' q/k/v/o/gate/up/down are ~248 MB of Q8_0 weights per
 block and are now the largest slice of the 60 ms draft (30 ms, ≈8 GB/s), so the

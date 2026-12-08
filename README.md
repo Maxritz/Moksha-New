@@ -298,6 +298,58 @@ sequence instead of leaving proposals at stale positions.
 > reason: `--model` on a draft file is still refused, because a draft is not a
 > decoder.
 
+## The expert stream: what actually limits Inkling decode
+
+At `--bake 8` the routed experts are `ffn-gate-up` 35.9% + `ffn-down` 17.6% of
+decode wall, so "the experts are slow" is the right question to ask. It is the
+wrong question to answer with a faster kernel — the resident expert GEMV is
+already within 15% of what this box can read:
+
+| config | expert GEMV | Q2_K_XL tok/s | IQ3_S tok/s |
+|---|---|---|---|
+| source formats, no bake | 8.1 GB/s (`Q2_K`) | 4.5–4.7 | 2.4 |
+| `--bake 8` (Q8_0, 24.2 GiB) | 34.2 GB/s | 5.4–5.5 | 5.9 |
+| `--bake 4` (Q4_0, 12.8 GiB) | 33.7 GB/s | 7.0–7.1 | 7.9 |
+| box ceiling (sequential read, 32 threads) | 40.2 GB/s | — | — |
+
+Greedy, 16–32 tokens, 32 threads. Bandwidths are expert bytes per token over the
+traced `ffn-gate-up` + `ffn-down` time (3.25 GB/token at Q8_0, 1.72 GB at Q4_0
+for 48 applications × 8 experts); the ceiling is a 3 GiB sequential sum at 4, 8,
+16 and 32 threads, all 40.2 ± 0.7 GB/s.
+
+So, in order of the questions asked:
+
+- **The int-dot GEMV is what runs.** `qpath()` accepts Q8_0/Q4_0/Q2_K at these
+  widths, so `gemv()` and the fused expert jobs go through `kern::box::gemv_q`;
+  the trace just files those under `other GEMV` rather than a MoE row. It is not
+  the limitation at 34 GB/s, and at the *source* formats it is slow for a
+  different reason (Q2_K/IQ3 grid decode is ALU-heavy: 8.1 GB/s), which is
+  exactly what the bake removes by re-packing to a cheap 32-element format.
+- **The gathers are not TLB- or prefetch-bound.** The baked slabs live in one
+  arena and each expert part is 2.8 MB read sequentially by 32 threads; 85% of
+  the machine's achievable read bandwidth is what a transparent sequential read
+  gets, and TLB thrash would not leave 15% on the table.
+- **Dispatch is not the problem either.** Inkling used to issue 24 pool jobs and
+  16 quantizes of the same input per layer-application (3 × 8 experts, plus
+  gate/up each re-quantizing x) while the generic MoE path does 2 jobs with one
+  shared quantize. Routing it through `gemv_gate_up`/`gemv_down` gave
+  bit-identical text and 0–1.3% (5.43–5.48 vs 5.36–5.45 at bake 8, 7.00 vs 7.05
+  at bake 4), so it was reverted rather than kept.
+- **Routing overlap cannot pay here.** Two independent top-8 draws from 128
+  experts share 8·8/128 = 0.5 experts on average, so one expert stream serving
+  several tokens saves a few percent at best; and single-stream decode has only
+  one token in flight. The way to get several positions resident is speculative
+  verification, which measured 0.61× plain decode (see the drafter section).
+
+**What that leaves is bytes: use `--bake 4`.** It halves the expert payload
+against `--bake 8` and is still a *higher* precision than either source
+checkpoint (Q4_0 4.5 bpw against Q2_K's 2.6 and IQ3_S's 3.4), so it is bought
+with RAM (12.8 GiB), not accuracy: 1.55× on Q2_K_XL and 3.3× on IQ3_S. The same
+diagnosis then moves on to the dense weights, which the bake does not cover:
+`linear-projections` is 27.0% and `linear-output` 21.1% of decode at `--bake 4`
+against the experts' 38.2%, and those tensors are still read in their
+checkpoint's format.
+
 ## Architecture support
 
 Executable today (llama-style decoder: full attention + dense FFN + top-k MoE FFN):
