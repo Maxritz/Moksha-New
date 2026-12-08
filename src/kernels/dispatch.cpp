@@ -51,11 +51,11 @@ const KernelTable& table() {
         // The IQ2 family and Q2_0 decode a grid index per eight weights, which
         // is why they were left on the scalar oracle; the sign flip and the
         // dot are vector now, and inkling2_loop's experts are all of these.
-        t.gemv[static_cast<u32>(TensorType::IQ2_S)] = avx2::gemv_iq2_s;
+        t.gemv[static_cast<u32>(TensorType::IQ2_S)] = box::gemv_iq2_s;
         t.gemv[static_cast<u32>(TensorType::IQ2_XS)] = avx2::gemv_iq2_xs;
         t.gemv[static_cast<u32>(TensorType::IQ2_XXS)] = avx2::gemv_iq2_xxs;
         t.gemv[static_cast<u32>(TensorType::IQ1_S)] = avx2::gemv_iq1_s;
-        t.gemv[static_cast<u32>(TensorType::Q2_0)] = avx2::gemv_q2_0;
+        t.gemv[static_cast<u32>(TensorType::Q2_0)] = box::gemv_q2_0;
         t.gemv[static_cast<u32>(TensorType::IQ4_NL)] = avx2::gemv_iq4_nl;
         t.gemv[static_cast<u32>(TensorType::MXFP4)] = avx2::gemv_mxfp4;
         t.gemv[static_cast<u32>(TensorType::ROCMFP4)] = avx2::gemv_rocmfp4;

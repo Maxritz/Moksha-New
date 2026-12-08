@@ -209,7 +209,7 @@ int main() {
             w[r].d = float_to_half(0.03f);
             for (u32 j = 0; j < QK2_0 / 4; ++j) w[r].qs[j] = static_cast<u8>(rng.next() & 0xFF);
         }
-        parity("q2_0", TensorType::Q2_0, w.data(), x, rows, cols);
+        parity_q("q2_0", TensorType::Q2_0, w.data(), x, rows, cols);
     }
     {
         // K-quants: one super-block per row, so cols = 256.
@@ -403,7 +403,7 @@ int main() {
             for (auto& q : wss[r].qh) q = static_cast<u8>(rng.next() & 0xFF);
             for (auto& s : wss[r].scales) s = static_cast<u8>(rng.next() & 0xFF);
         }
-        parity("iq2_s", TensorType::IQ2_S, wss.data(), kx, krows, kcols);
+        parity_q("iq2_s", TensorType::IQ2_S, wss.data(), kx, krows, kcols);
 
         std::vector<block_iq3_xxs> w3x(krows);
         for (u32 r = 0; r < krows; ++r) {

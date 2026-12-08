@@ -187,7 +187,8 @@ int main(int argc, char** argv) {
         else {
             std::printf("usage: bench_gemv [--type TYPE|all] [--reps N] [--spread N] [--shuffle] "
                         "[--scalar]\n"
-                        "  TYPE: q2_K q4_K q8_0 q4_0 iq2_s iq2_xs iq2_xxs iq1_s q2_0 nvfp4\n"
+                        "  TYPE: q2_K q4_K q8_0 q4_0 iq2_s iq2_s_old iq2_xs iq2_xxs iq1_s\n"
+                        "        q2_0 q2_0_old nvfp4\n"
                         "  --scalar runs the reference path matvec() used to fall back to\n");
             return 2;
         }
@@ -199,7 +200,8 @@ int main(int argc, char** argv) {
         {"down", 2048, 768},     // ... expert down_proj: 2048x768 Q2_K
         {"large", 2048, 2048},   // steady-state streaming, long rows
         {"ink_gu", 1152, 2304},  // inkling2_loop expert gate/up: e_ff x n
-        {"ink_dn", 2304, 1152},  // inkling2_loop expert down: n x e_ff
+        {"ink_dn", 2304, 1152},
+        {"ink_task", 29, 2304},   // one engine task chunk of a 1152-row GEMV  // inkling2_loop expert down: n x e_ff
     };
 
     struct Type {
@@ -213,12 +215,16 @@ int main(int argc, char** argv) {
         {"q8_0", TensorType::Q8_0, &moksha::kern::box::gemv_q8_0},
         {"q4_0", TensorType::Q4_0, &moksha::kern::box::gemv_q4_0},
         // The formats inkling2_loop's experts and its Q2_0 down projections use.
-        {"iq2_s", TensorType::IQ2_S, &moksha::kern::avx2::gemv_iq2_s},
+        {"iq2_s", TensorType::IQ2_S, &moksha::kern::box::gemv_iq2_s},
         {"iq2_xs", TensorType::IQ2_XS, &moksha::kern::avx2::gemv_iq2_xs},
         {"iq2_xxs", TensorType::IQ2_XXS, &moksha::kern::avx2::gemv_iq2_xxs},
         {"iq1_s", TensorType::IQ1_S, &moksha::kern::avx2::gemv_iq1_s},
-        {"q2_0", TensorType::Q2_0, &moksha::kern::avx2::gemv_q2_0},
+        {"q2_0", TensorType::Q2_0, &moksha::kern::box::gemv_q2_0},
         {"nvfp4", TensorType::NVFP4, &moksha::kern::avx2::gemv_nvfp4},
+        // The f32 kernels iq2_s / q2_0 used before the integer lowering, kept
+        // here so a change can be A/B'd on the same shapes in one binary.
+        {"iq2_s_old", TensorType::IQ2_S, &moksha::kern::avx2::gemv_iq2_s},
+        {"q2_0_old", TensorType::Q2_0, &moksha::kern::avx2::gemv_q2_0},
     };
 
     std::printf("kernel-only GEMV, 1 thread, %s, %u reps/case, spread %u\n",

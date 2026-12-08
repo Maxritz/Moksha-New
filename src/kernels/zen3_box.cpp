@@ -28,6 +28,7 @@
 #include <vector>
 
 #include "core/topology.h"
+#include "kernels/iq_tables.h"
 #include "kernels/kernels.h"
 
 #if defined(_MSC_VER)
@@ -1173,6 +1174,30 @@ MOKSHA_BOX void gemv_q4_0(const void* w, const f32* x, f32* y, u32 rows, u32 col
     gemv_q4_0_q(w, s.xq.data(), s.sums.data(), y, rows, cols);
 }
 
+// Pre-quantized kernels live with the other Lowering::MADD_Q8_0 emitters.
+void gemv_iq2_s_q(const void* w, const block_q8_0* xq, const i32* sums16, f32* y,
+                  u32 rows, u32 cols);
+void gemv_q2_0_q(const void* w, const block_q8_0* xq, const i32* sums16, f32* y,
+                 u32 rows, u32 cols);
+
+MOKSHA_BOX void gemv_iq2_s(const void* w, const f32* x, f32* y, u32 rows, u32 cols) {
+    if (cols % QK_K != 0) { matvec_scalar(TensorType::IQ2_S, w, x, y, rows, cols); return; }
+    QScratch& s = qscratch();
+    s.xq.resize(cols / QK);
+    s.sums.resize(cols / 16);
+    quantize_q8_0_sums_impl(x, s.xq.data(), s.sums.data(), cols);
+    gemv_iq2_s_q(w, s.xq.data(), s.sums.data(), y, rows, cols);
+}
+
+MOKSHA_BOX void gemv_q2_0(const void* w, const f32* x, f32* y, u32 rows, u32 cols) {
+    if (cols % QK2_0 != 0) { matvec_scalar(TensorType::Q2_0, w, x, y, rows, cols); return; }
+    QScratch& s = qscratch();
+    s.xq.resize(cols / QK);
+    s.sums.resize(cols / 16);
+    quantize_q8_0_sums_impl(x, s.xq.data(), s.sums.data(), cols);
+    gemv_q2_0_q(w, s.xq.data(), s.sums.data(), y, rows, cols);
+}
+
 MOKSHA_BOX void gemv_q4_K(const void* w, const f32* x, f32* y, u32 rows, u32 cols) {
     if (cols % QK_K != 0) { matvec_scalar(TensorType::Q4_K, w, x, y, rows, cols); return; }
     QScratch& s = qscratch();
@@ -1249,8 +1274,122 @@ MOKSHA_BOX void quantize_q8_0_sums(const f32* x, block_q8_0* out, i32* sums16, u
     quantize_q8_0_sums_impl(x, out, sums16, n);
 }
 
+// IQ2_S / Q2_0 integer GEMV. Both were scalar until this lowering; in
+// inkling2_loop they are the bulk of the routed-expert bytes (IQ2_S gate/up and
+// Q2_0 down), and they measure 0.098 / 0.48 GB/s through the reference path
+// against 2.2 / 2.7 through the f32 vector kernel. Same shape as q4_0/q2_K:
+// the activation is quantized once per GEMV, the codes stay unsigned and feed
+// vpmaddubsw, and the scale lands on one FMA per 16 elements.
+MOKSHA_BOX inline __m128i sign_ctrl(u8 signs, __m128i masks) {
+    const __m128i bits = _mm_and_si128(_mm_set1_epi8(static_cast<char>(signs)), masks);
+    const __m128i clear = _mm_cmpeq_epi8(bits, _mm_setzero_si128());
+    return _mm_or_si128(_mm_and_si128(clear, _mm_set1_epi8(1)),
+                        _mm_andnot_si128(clear, _mm_set1_epi8(-1)));
+}
+
+MOKSHA_BOX void gemv_iq2_s_q(const void* w, const block_q8_0* xq, const i32* sums16,
+                             f32* y, u32 rows, u32 cols) {
+    const block_iq2_s* W = static_cast<const block_iq2_s*>(w);
+    const u32 nb = cols / QK_K;
+    hoist_dx(xq, sums16, cols / QK);
+    const f32* dx = qscratch().dx.data();
+    const __m128i masks = _mm_loadl_epi64(reinterpret_cast<const __m128i*>(iqt::kmask_iq2xs));
+    for (u32 r = 0; r < rows; ++r) {
+        const block_iq2_s* row = W + static_cast<u64>(r) * nb;
+        __m256 acc0 = _mm256_setzero_ps(), acc1 = _mm256_setzero_ps();
+        for (u32 b = 0; b < nb; ++b) {
+            const f32 d = half_fast(row[b].d);
+            const u8* qs = row[b].qs;
+            const u8* signs = qs + QK_K / 8;
+            const u32 qb = b * (QK_K / QK);
+            for (u32 ib = 0; ib < QK_K / 32; ++ib) {
+                const f32 s_ab = dx[qb + ib];
+                // 16-element weight scales: two nibbles, applied as the FMA
+                // scale vector so the inner loop never touches a scalar again.
+                const __m256 sv = _mm256_set_m128(
+                    _mm_set1_ps(d * (0.5f + f32(row[b].scales[ib] >> 4)) * 0.25f * s_ab),
+                    _mm_set1_ps(d * (0.5f + f32(row[b].scales[ib] & 0x0F)) * 0.25f * s_ab));
+                const u8* aq = reinterpret_cast<const u8*>(xq[qb + ib].qs);
+                const u32 ghi = u32(row[b].qh[ib]) << 8;
+                // One 256-bit madd per 32 elements: two grid lookups per 16-lane
+                // half, signs on the activation so the grids stay unsigned, and
+                // the two 16-element weight scales as the FMA scale vector.
+                const __m128i g0 =
+                    _mm_loadl_epi64(reinterpret_cast<const __m128i*>(iqt::iq2s_grid + (u32(qs[0]) | (ghi & 0x300))));
+                const __m128i g1 =
+                    _mm_loadl_epi64(reinterpret_cast<const __m128i*>(iqt::iq2s_grid + (u32(qs[1]) | ((ghi >> 2) & 0x300))));
+                const __m128i g2 =
+                    _mm_loadl_epi64(reinterpret_cast<const __m128i*>(iqt::iq2s_grid + (u32(qs[2]) | ((ghi >> 4) & 0x300))));
+                const __m128i g3 =
+                    _mm_loadl_epi64(reinterpret_cast<const __m128i*>(iqt::iq2s_grid + (u32(qs[3]) | ((ghi >> 6) & 0x300))));
+                const __m256i w32 = _mm256_set_m128i(_mm_unpacklo_epi64(g2, g3),
+                                                     _mm_unpacklo_epi64(g0, g1));
+                const __m256i ctrl = _mm256_set_m128i(
+                    _mm_unpacklo_epi64(sign_ctrl(signs[2], masks), sign_ctrl(signs[3], masks)),
+                    _mm_unpacklo_epi64(sign_ctrl(signs[0], masks), sign_ctrl(signs[1], masks)));
+                const __m256i q32 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(aq));
+                const __m256i p = _mm256_maddubs_epi16(w32, _mm256_sign_epi8(q32, ctrl));
+                const __m256i di = _mm256_madd_epi16(p, _mm256_set1_epi16(1));
+                // Two accumulators: the FMA chain alone is 4 cycles per 32
+                // elements, which a single accumulator cannot hide.
+                if (ib & 1)
+                    acc1 = _mm256_fmadd_ps(_mm256_cvtepi32_ps(di), sv, acc1);
+                else
+                    acc0 = _mm256_fmadd_ps(_mm256_cvtepi32_ps(di), sv, acc0);
+                qs += 4;
+                signs += 4;
+            }
+        }
+        y[r] = hsum256(_mm256_add_ps(acc0, acc1));
+    }
+}
+
+MOKSHA_BOX void gemv_q2_0_q(const void* w, const block_q8_0* xq, const i32* sums16,
+                            f32* y, u32 rows, u32 cols) {
+    const block_q2_0* W = static_cast<const block_q2_0*>(w);
+    const u32 nb = cols / QK2_0;
+    hoist_dx(xq, sums16, cols / QK);
+    const f32* dx = qscratch().dx.data();
+    const __m128i two = _mm_set1_epi8(3);
+    for (u32 r = 0; r < rows; ++r) {
+        const block_q2_0* row = W + static_cast<u64>(r) * nb;
+        __m128 acc = _mm_setzero_ps();
+        f32 corr = 0.0f;
+        for (u32 b = 0; b < nb; ++b) {
+            const f32 d = half_fast(row[b].d);
+            // (code - 1) * d: the codes stay unsigned for maddubs and the -1 is
+            // taken out of the sum via the activation's own block sum.
+            const __m128i q = _mm_loadu_si128(reinterpret_cast<const __m128i*>(row[b].qs));
+            const __m128i t0 = _mm_and_si128(q, two);
+            const __m128i t1 = _mm_and_si128(_mm_srli_epi16(q, 2), two);
+            const __m128i t2 = _mm_and_si128(_mm_srli_epi16(q, 4), two);
+            const __m128i t3 = _mm_and_si128(_mm_srli_epi16(q, 6), two);
+            const __m128i lo01 = _mm_unpacklo_epi8(t0, t1), hi01 = _mm_unpackhi_epi8(t0, t1);
+            const __m128i lo23 = _mm_unpacklo_epi8(t2, t3), hi23 = _mm_unpackhi_epi8(t2, t3);
+            const __m128i parts[4] = {_mm_unpacklo_epi16(lo01, lo23),
+                                      _mm_unpackhi_epi16(lo01, lo23),
+                                      _mm_unpacklo_epi16(hi01, hi23),
+                                      _mm_unpackhi_epi16(hi01, hi23)};
+            const u32 qb = b * 2;  // 64 weight elems = two 32-elem activation blocks
+            const f32 s0 = d * dx[qb], s1 = d * dx[qb + 1];
+            for (u32 k = 0; k < 4; ++k) {
+                const u32 ab = qb + (k >> 1);
+                const f32 s = (k < 2) ? s0 : s1;
+                const __m128i aq = _mm_loadu_si128(reinterpret_cast<const __m128i*>(
+                    reinterpret_cast<const u8*>(xq[ab].qs) + (k & 1) * 16));
+                acc = dot16(acc, parts[k], aq, s);
+                corr += s * f32(sums16[2 * ab + (k & 1)]);
+            }
+        }
+        const __m128 s = _mm_add_ps(acc, _mm_movehl_ps(acc, acc));
+        y[r] = _mm_cvtss_f32(_mm_add_ss(s, _mm_shuffle_ps(s, s, 1))) - corr;
+    }
+}
+
 MOKSHA_BOX bool supports_q(TensorType t) {
     switch (t) {
+        case TensorType::IQ2_S:
+        case TensorType::Q2_0:
         case TensorType::Q4_0:
         case TensorType::Q4_1:
         case TensorType::Q5_0:
@@ -1269,6 +1408,14 @@ MOKSHA_BOX bool supports_q(TensorType t) {
 MOKSHA_BOX bool gemv_q(TensorType t, const void* w, const block_q8_0* xq,
                        const i32* sums16, f32* y, u32 rows, u32 cols) {
     switch (t) {
+        case TensorType::IQ2_S:
+            if (cols % QK_K != 0) return false;
+            gemv_iq2_s_q(w, xq, sums16, y, rows, cols);
+            return true;
+        case TensorType::Q2_0:
+            if (cols % QK2_0 != 0) return false;
+            gemv_q2_0_q(w, xq, sums16, y, rows, cols);
+            return true;
         case TensorType::Q4_0:
             if (cols % QK != 0) return false;
             gemv_q4_0_q(w, xq, sums16, y, rows, cols);

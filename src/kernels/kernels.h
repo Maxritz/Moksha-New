@@ -89,6 +89,8 @@ void gemv_q5_K(const void* w, const f32* x, f32* y, u32 rows, u32 cols);
 void gemv_q6_K(const void* w, const f32* x, f32* y, u32 rows, u32 cols);
 void gemv_q2_K(const void* w, const f32* x, f32* y, u32 rows, u32 cols);
 void gemv_q3_K(const void* w, const f32* x, f32* y, u32 rows, u32 cols);
+void gemv_iq2_s(const void* w, const f32* x, f32* y, u32 rows, u32 cols);
+void gemv_q2_0(const void* w, const f32* x, f32* y, u32 rows, u32 cols);
 
 // Pre-quantized integer GEMV: the caller quantizes the activation ONCE with
 // quantize_q8_0_sums() and every row-chunk (thread task) reuses it. This is
