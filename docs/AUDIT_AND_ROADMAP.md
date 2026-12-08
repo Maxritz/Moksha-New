@@ -532,11 +532,24 @@ candidate work plus a bonus forward and measured 0.61×; the 2.23× applies to t
 expert component alone (58%), so it recovers ~0.45× of it and cannot close a
 1.53× deficit. After baking, the largest remaining slices are
 `linear-projections` 27.0% and `linear-output` 21.1% against the experts' 38.2%,
-and those dense tensors are still executed in the checkpoint's format — extending
-the bake to them is the next lever.
+and those dense tensors are still executed in the checkpoint's format.
+
+**The dense bake was built, measured, and reverted.** Re-packing every dense
+matrix into Q4_0 (0.34 GiB resident, 0.19 s at load) halves 1.13 GiB/token of
+Q6_K/Q8_0 attention traffic and is 1.16–1.17× decode: 134.7 → 115.8 and
+135.3 → 116.3 ms/token (7.4 → 8.6 tok/s) on a code and a prose prompt. It also
+changes the greedy text on both (`#include`→`struct`, "Why a compiler inlines
+small functions?"→"Why does a compiler inline small functions?"), because
+Q6_K/Q8_0 → Q4_0 lowers precision where the expert bake raises it, so it cannot
+ship while `--spec` must stay byte-identical to plain greedy. The
+precision-preserving subset (Q6_K → Q8_0 at `--bake 8`, 0.12 GiB) measured
+176.1 vs 179.6 and 178.3 vs 182.8 ms/token — no win. What the dense side has
+left is not bytes: it streams at ≈19 GB/s against the baked experts' 33.7 GB/s
+and the box's 40.2 GB/s ceiling.
 
 **Open work, in order of payoff:** the drafter's own projection pass —
 the three block layers' q/k/v/o/gate/up/down are ~248 MB of Q8_0 weights per
 block and are now the largest slice of the 60 ms draft (30 ms, ≈8 GB/s), so the
 question is why the multi-row GEMM path is not reaching the bandwidth the plain
-GEMV gets.
+GEMV gets. Then the dense GEMV gap: 240 small GEMVs per token at 19 GB/s, to be
+split between per-call overhead and the Q6_K unpack before anything is built.

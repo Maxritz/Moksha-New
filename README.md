@@ -368,11 +368,29 @@ prompts, grouped by (layer, application) over consecutive-position windows.
 **What that leaves is bytes: use `--bake 4`.** It halves the expert payload
 against `--bake 8` and is still a *higher* precision than either source
 checkpoint (Q4_0 4.5 bpw against Q2_K's 2.6 and IQ3_S's 3.4), so it is bought
-with RAM (12.8 GiB), not accuracy: 1.55× on Q2_K_XL and 3.3× on IQ3_S. The same
-diagnosis then moves on to the dense weights, which the bake does not cover:
-`linear-projections` is 27.0% and `linear-output` 21.1% of decode at `--bake 4`
-against the experts' 38.2%, and those tensors are still read in their
-checkpoint's format.
+with RAM (12.8 GiB), not accuracy: 1.55× on Q2_K_XL and 3.3× on IQ3_S.
+
+**The dense weights do not bake.** The bake covers only the expert slabs, so
+`linear-projections` is still 27.0% and `linear-output` 21.1% of decode at
+`--bake 4` against the experts' 38.2%: 48 applications × 24.0 MiB of Q6_K
+`attn_q`/`attn_gate` plus Q8_0 `attn_k`/`attn_v`/`attn_output`/`attn_rel` is
+1.13 GiB per token, and it streams at ≈19 GB/s where the *baked* expert GEMV
+reaches 33.7 GB/s on the same threads. Extending the bake to every dense matrix
+(0.34 GiB resident, 0.19 s at load) does halve that traffic and is **1.16–1.17×**
+— 134.7 → 115.8 and 135.3 → 116.3 ms/token, 7.4 → 8.6 tok/s — but it changes the
+greedy text on both prompts used: `#include` becomes `struct` on the code prompt
+and "Why a compiler inlines small functions?" becomes "Why does a compiler
+inline small functions?" on the prose one. Q6_K/Q8_0 → Q4_0 is a precision cut on
+the dense side, unlike the expert bake, which *raises* precision over IQ1_S/Q2_0,
+so it is not shippable behind `--bake` while the drafter has to stay
+byte-identical to plain greedy. The precision-preserving subset is worth nothing:
+converting only where the destination is at least a bit wider and costs at most
+~1.35× the bytes (`attn_q`/`attn_gate` Q6_K → Q8_0 at `--bake 8`, 0.12 GiB)
+measured 176.1 vs 179.6 and 178.3 vs 182.8 ms/token, i.e. 0% inside run-to-run
+noise. Since 19 GB/s is nowhere near the box's 40.2 GB/s ceiling, what the dense
+side has left is not bytes but whatever costs the other 15 GB/s: 240 small GEMVs
+per token, or the Q6_K unpack. Both dense-bake variants were reverted; the
+numbers are the result.
 
 ## Architecture support
 
