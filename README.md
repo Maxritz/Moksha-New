@@ -215,13 +215,17 @@ on 32 tokens for both `IQ3_S` and `Q2_K_XL`.
 | | tokens/s | ms/token |
 |---|---|---|
 | plain decode, Q2_K_XL | 4.10–4.15 | 241–244 |
-| `--spec`, code prompts | 3.82 | 261 |
-| `--spec`, prose prompt | 3.59 | 278 |
+| `--spec`, code prompts | 3.89 | 257 |
+| `--spec`, prose prompt | 3.66 | 273 |
 
 So it is **not yet a speedup**: verification is one target forward per
 committed token and the Inkling path in this engine has no batched forward, so
 speculative decode pays the full undecoded prompt cost plus the drafter. The
-draft block itself is 82 ms (block 29, LM head 19, Markov head 33).
+draft block itself is 60 ms (block 30, LM head 18, Markov head 12): the block's
+attention runs one task per (block row, head) and the Markov GEMV is split by
+row across the target's worker pool. Both split without any reduction — every
+output element is still produced by one task in the serial order — so the
+proposals are bit-identical to the single-threaded path.
 
 Acceptance over those 7 greedy prompts: **36.0% of 455 proposals**, per slot
 (hits/tries) 1: 48/65 (74%), 2: 35/47 (74%), 3: 28/34 (82%), 4: 19/26 (73%),
@@ -249,8 +253,9 @@ sits at positions 1432–1560, past the window, against the same text truncated 
 `block_uniform` stays unimplemented and the per-query window is kept. Deeper slots
 past the window are thin (32, 17, 11, 6, 4, 3 tries), so slot 1 and the totals are
 the load-bearing numbers there. The cost does grow with the window: the block
-phase is 49 ms in-window on that text and 86 ms once attention spans 1025+ keys
-(draft 100 → 139 ms/block, decode 299 → 329 ms/token).
+phase is 33 ms in-window on that text and 41 ms once attention spans 1025+ keys
+(draft 66 → 70 ms/block, decode 283 → 300 ms/token). Before the block was
+threaded those were 49 and 86 ms (draft 100 → 139 ms/block).
 
 The rope order and the anchor norm are fixed at the measured-best setting, so
 there are no switches to turn. `Engine::reset()` (including the CLI's `/reset`)

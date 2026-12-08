@@ -39,6 +39,7 @@
 #include <vector>
 
 #include "core/arena.h"
+#include "core/threadpool.h"
 #include "core/types.h"
 #include "gguf/gguf_reader.h"
 
@@ -82,6 +83,10 @@ class Dflash {
         void (*gemm)(void* ctx, TensorType t, const void* w, const f32* x, f32* y, u32 rows,
                      u32 cols, u32 nt) = nullptr;
         void* gemm_ctx = nullptr;
+        // The target's worker pool. A block is 8 rows x 24 heads of attention
+        // over the whole window plus one 200058-row GEMV per slot, all of which
+        // split by row/head without any reduction, so the pool can take them.
+        ThreadPool* pool = nullptr;
     };
 
     // Accumulated propose() time by phase, for "where did the block go".
@@ -137,6 +142,18 @@ class Dflash {
     void mm(const W& w, const f32* x, f32* y, u32 nt) const;
     void rope(f32* v, u32 heads, u32 pos) const;
     void head_norm(f32* v, u32 heads, const f32* w) const;
+    // Both split by output row(s), so every element is still produced by exactly
+    // one task in the same order as the serial path: bit-identical, no reduction.
+    void mv_rows(const W& w, const f32* x, f32* y) const;
+    void attn_head(u32 l, u32 r, u32 h, u32 pos0, u32 total, f32* scores);
+    static void attn_task(void* raw, u32 idx, u32 worker);
+    void run_tasks(void (*fn)(void*, u32, u32), void* arg, u32 count) const {
+        if (src_.pool && src_.pool->size() > 1 && count > 1) {
+            src_.pool->run(fn, arg, count);
+            return;
+        }
+        for (u32 i = 0; i < count; ++i) fn(arg, i, 0);
+    }
 
     // propose() phases.
     void pack_markov_w2();          // Q8_0 re-pack of the 256 x n_vocab bias
@@ -173,7 +190,10 @@ class Dflash {
     // Rope frequencies and the per-position cos/sin table they feed.
     std::vector<f32> inv_freq_;
     mutable std::vector<f32> rope_c_, rope_s_;
-    std::vector<f32> scores_;
+    // One score buffer per attention task (block row x head), each as long as a
+    // full window, so no task shares a cache line with another.
+    std::vector<f32> attn_scores_;
+    u32 attn_stride_ = 0;
 };
 
 }  // namespace moksha

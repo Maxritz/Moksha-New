@@ -9,10 +9,39 @@
 #include <cstdio>
 #include <cstring>
 
+#include "core/threadpool.h"
 #include "kernels/kernels.h"
 
 namespace moksha {
 namespace {
+
+// Attention is dispatched one task per (block row, head): each task writes only
+// its own slice of att_ and reads the layer's context rows read-only.
+struct AttnJob {
+    Dflash* self;
+    u32 l, pos0, total, n_head, stride;
+    f32* scores;
+};
+
+// A row-split GEMV: rows are contiguous, so each task streams its own slice of
+// the weight matrix and writes its own slice of `y`.
+struct GemvRowsJob {
+    const void* w = nullptr;
+    TensorType t = TensorType::Unknown;
+    const f32* x = nullptr;
+    f32* y = nullptr;
+    u32 rows = 0, cols = 0, chunk = 0;
+};
+
+void gemv_rows_task(void* raw, u32 idx, u32) {
+    const GemvRowsJob* j = static_cast<const GemvRowsJob*>(raw);
+    const u32 r0 = idx * j->chunk;
+    if (r0 >= j->rows) return;
+    const u32 rn = std::min(j->chunk, j->rows - r0);
+    kern::matvec(j->t,
+                 static_cast<const u8*>(j->w) + static_cast<u64>(r0) * type_row_bytes(j->t, j->cols),
+                 j->x, j->y + r0, rn, j->cols);
+}
 
 template <class ClockPoint>
 f64 secs(ClockPoint a, ClockPoint b) {
@@ -237,7 +266,8 @@ void Dflash::reset() {
     inv_freq_.clear();
     rope_c_.clear();
     rope_s_.clear();
-    scores_.clear();
+    attn_scores_.clear();
+    attn_stride_ = 0;
     f_ctx_.clear();
     cap_ctx_ = 0;
     n_ctx_rows_ = 0;
@@ -288,7 +318,9 @@ bool Dflash::reserve(u32 max_ctx, char* err, u64 err_len) {
         inv_freq_[i] = std::pow(p_.rope_base, -2.0f * static_cast<f32>(i) / static_cast<f32>(p_.head_dim));
     rope_c_.assign(half, 0.0f);
     rope_s_.assign(half, 0.0f);
-    scores_.assign(static_cast<u64>(cap_ctx_) + rows, 0.0f);
+    // One score buffer per (row, head) task, each as long as a full window.
+    attn_stride_ = cap_ctx_ + rows;
+    attn_scores_.assign(static_cast<u64>(rows) * p_.n_head * attn_stride_, 0.0f);
     if (base_.size() != static_cast<u64>(rows) * p_.n_vocab) {
         if (err && err_len) std::snprintf(err, err_len, "dflash: out of memory for the block");
         return false;
@@ -308,6 +340,74 @@ void Dflash::mm(const W& w, const f32* x, f32* y, u32 nt) const {
     }
     for (u32 i = 0; i < nt; ++i)
         mv(w, x + static_cast<u64>(i) * w.cols, y + static_cast<u64>(i) * w.rows);
+}
+
+// Row-split GEMV over the target's pool. Each output row is produced by exactly
+// one task in the serial order, so the result is bit-identical either way; only
+// the dispatch exists to use more than one core.
+void Dflash::mv_rows(const W& w, const f32* x, f32* y) const {
+    const u32 threads = src_.pool ? src_.pool->size() : 1;
+    const u64 work = static_cast<u64>(w.rows) * w.cols;
+    if (threads <= 1 || work < (1ull << 17)) {
+        mv(w, x, y);
+        return;
+    }
+    const u32 want = std::min<u32>(threads * 4, std::max<u32>(1, static_cast<u32>(work >> 15)));
+    GemvRowsJob job;
+    job.w = w.p;
+    job.t = w.t;
+    job.x = x;
+    job.y = y;
+    job.rows = w.rows;
+    job.cols = w.cols;
+    job.chunk = std::max<u32>(1, (w.rows + want - 1) / want);
+    run_tasks(gemv_rows_task, &job, (w.rows + job.chunk - 1) / job.chunk);
+}
+
+// One block row and one head over the visible window. Everything written here
+// is private to this (row, head): no reduction, so scheduling cannot change it.
+void Dflash::attn_head(u32 l, u32 r, u32 h, u32 pos0, u32 total, f32* scores) {
+    const u32 hd = p_.head_dim, nkv = p_.n_head_kv;
+    const u32 qdim = p_.n_head * hd, kvw = nkv * hd;
+    const u32 qpos = pos0 + r;
+    u32 j0 = 0, j1 = total;
+    if (p_.sliding[l] && p_.n_swa) {
+        j0 = qpos + 1 > p_.n_swa ? qpos + 1 - p_.n_swa : 0;
+        j1 = std::min(total, qpos + p_.n_swa);
+    }
+    const u32 nj = j1 - j0;
+    const u32 kvh = h * nkv / p_.n_head;
+    const f32 scale = 1.0f / std::sqrt(static_cast<f32>(hd));
+    const f32* qh = q_.data() + static_cast<u64>(r) * qdim + static_cast<u64>(h) * hd;
+    const f32* ck = ctx_k_[l].data();
+    const f32* cv = ctx_v_[l].data();
+    for (u32 j = 0; j < nj; ++j) {
+        const u32 kk = j0 + j;
+        const f32* kj = kk < pos0
+                            ? ck + static_cast<u64>(kk) * kvw + static_cast<u64>(kvh) * hd
+                            : k_.data() + static_cast<u64>(kk - pos0) * kvw +
+                                  static_cast<u64>(kvh) * hd;
+        scores[j] = kern::dot_f32(qh, kj, hd) * scale;
+    }
+    kern::softmax_inplace(scores, nj);
+    f32* dst = att_.data() + static_cast<u64>(r) * qdim + static_cast<u64>(h) * hd;
+    std::memset(dst, 0, static_cast<u64>(hd) * sizeof(f32));
+    for (u32 j = 0; j < nj; ++j) {
+        const f32 wgt = scores[j];
+        if (wgt == 0.0f) continue;
+        const u32 kk = j0 + j;
+        const f32* vj = kk < pos0
+                            ? cv + static_cast<u64>(kk) * kvw + static_cast<u64>(kvh) * hd
+                            : v_.data() + static_cast<u64>(kk - pos0) * kvw +
+                                  static_cast<u64>(kvh) * hd;
+        for (u32 d = 0; d < hd; ++d) dst[d] += wgt * vj[d];
+    }
+}
+
+void Dflash::attn_task(void* raw, u32 idx, u32) {
+    const AttnJob* j = static_cast<const AttnJob*>(raw);
+    j->self->attn_head(j->l, idx / j->n_head, idx % j->n_head, j->pos0, j->total,
+                       j->scores + static_cast<u64>(idx) * j->stride);
 }
 
 // Rotate-half (ggml NEOX order): pairs (i, i + head_dim/2). Measured far better
@@ -421,7 +521,6 @@ void Dflash::run_layer(u32 l, u32 pos0) {
     const u32 hd = p_.head_dim, nkv = p_.n_head_kv;
     const u32 qdim = p_.n_head * hd, kvw = nkv * hd;
     const u32 total = pos0 + rows;
-    const f32 scale = 1.0f / std::sqrt(static_cast<f32>(hd));
 
     // Every projection is one pass over the weights for all block rows.
     for (u32 r = 0; r < rows; ++r)
@@ -442,43 +541,17 @@ void Dflash::run_layer(u32 l, u32 pos0) {
     // positions more recent than the anchor. Upstream instead shares the
     // anchor's mask row across the block (`block_uniform`); measured past the
     // window both are equal within noise and this one is not worse, so the
-    // fresher per-query window is kept (numbers in the README).
-    const f32* ck = ctx_k_[l].data();
-    const f32* cv = ctx_v_[l].data();
-    for (u32 r = 0; r < rows; ++r) {
-        const u32 qpos = pos0 + r;
-        u32 j0 = 0, j1 = total;
-        if (p_.sliding[l] && p_.n_swa) {
-            j0 = qpos + 1 > p_.n_swa ? qpos + 1 - p_.n_swa : 0;
-            j1 = std::min(total, qpos + p_.n_swa);
-        }
-        const u32 nj = j1 - j0;
-        for (u32 h = 0; h < p_.n_head; ++h) {
-            const u32 kvh = h * nkv / p_.n_head;
-            const f32* qh = q_.data() + static_cast<u64>(r) * qdim + static_cast<u64>(h) * hd;
-            for (u32 j = 0; j < nj; ++j) {
-                const u32 kk = j0 + j;
-                const f32* kj = kk < pos0
-                                    ? ck + static_cast<u64>(kk) * kvw + static_cast<u64>(kvh) * hd
-                                    : k_.data() + static_cast<u64>(kk - pos0) * kvw +
-                                          static_cast<u64>(kvh) * hd;
-                scores_[j] = kern::dot_f32(qh, kj, hd) * scale;
-            }
-            kern::softmax_inplace(scores_.data(), nj);
-            f32* dst = att_.data() + static_cast<u64>(r) * qdim + static_cast<u64>(h) * hd;
-            std::memset(dst, 0, static_cast<u64>(hd) * sizeof(f32));
-            for (u32 j = 0; j < nj; ++j) {
-                const f32 w = scores_[j];
-                if (w == 0.0f) continue;
-                const u32 kk = j0 + j;
-                const f32* vj = kk < pos0
-                                    ? cv + static_cast<u64>(kk) * kvw + static_cast<u64>(kvh) * hd
-                                    : v_.data() + static_cast<u64>(kk - pos0) * kvw +
-                                          static_cast<u64>(kvh) * hd;
-                for (u32 d = 0; d < hd; ++d) dst[d] += w * vj[d];
-            }
-        }
-    }
+    // fresher per-query window is kept (numbers in the README). One task per
+    // (row, head): with a full window this is the block's largest cost.
+    AttnJob aj;
+    aj.self = this;
+    aj.l = l;
+    aj.pos0 = pos0;
+    aj.total = total;
+    aj.n_head = p_.n_head;
+    aj.stride = attn_stride_;
+    aj.scores = attn_scores_.data();
+    run_tasks(&Dflash::attn_task, &aj, rows * p_.n_head);
     mm(L.wo, att_.data(), o_.data(), rows);
     for (u64 i = 0; i < static_cast<u64>(rows) * n; ++i) x_[i] += o_[i];
 
@@ -535,7 +608,7 @@ u32 Dflash::markov(u32 anchor, u32* out) {
         std::memcpy(in + 2ull * rank, hn_.data() + static_cast<u64>(i) * n,
                     static_cast<u64>(n) * sizeof(f32));
         std::memcpy(in + 2ull * rank + n, f_ctx_.data(), static_cast<u64>(n) * sizeof(f32));
-        mv(joint_proj_, in, joint_out_.data());
+        mv_rows(joint_proj_, in, joint_out_.data());
         for (u32 e = 0; e < 3 * rank; ++e) joint_out_[e] += jb[e];
         for (u32 e = 0; e < rank; ++e) {
             const f32 g = 1.0f / (1.0f + std::exp(-joint_out_[e]));
@@ -543,7 +616,7 @@ u32 Dflash::markov(u32 anchor, u32* out) {
             markov_state_[e] = c + g * (markov_state_[e] - c);
             markov_prev_[e] = std::tanh(joint_out_[2ull * rank + e]);
         }
-        mv(w2, markov_prev_.data(), bias_v_.data());
+        mv_rows(w2, markov_prev_.data(), bias_v_.data());
         // The checkpoint's softcap (30 * tanh(x/30)) is strictly monotone, and a
         // proposal is only ever its argmax, so applying it per vocabulary entry
         // (~200k tanh calls per slot) cannot change a single token. Upstream

@@ -3998,6 +3998,7 @@ bool Engine::attach_drafter(const char* path, char* err, u64 err_len) {
     src.gemm = [](void* ctx, TensorType t, const void* w, const f32* x, f32* y, u32 rows, u32 cols,
                   u32 nt) { static_cast<Engine*>(ctx)->gemm_for_drafter(t, w, x, y, rows, cols, nt); };
     src.gemm_ctx = this;
+    src.pool = &pool_;
     drafter_.share(src);
     // Tap indices are 1-based target *application* indices; one that names the
     // last application is the goal's final normed row instead of a residual.

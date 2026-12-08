@@ -469,20 +469,23 @@ prompts; this drafter reproduces that range on code but not on open prose.
 window, and acceptance there was 75/378 (19.8%, slot 1 32/54) against 64/448
 (14.3%, slot 1 39/64) for the same text truncated to 368 tokens. No decay, so the
 per-query window stays and upstream's anchor-row sharing is not implemented.
-What does grow is cost: the block phase goes 49 → 86 ms because attention spans
-1025+ keys for every block row, which is the real long-context cost here.
+What does grow is cost: the block phase goes 33 → 41 ms because attention spans
+1025+ keys for every block row (49 → 86 ms before that phase was threaded),
+which is the real long-context cost here.
 
-**Cost** (same box, 32 threads): draft block 82 ms = block 29 + LM head 19 +
-Markov 33; 417 ms before the head/block batching, 104 ms before the rope
+**Cost** (same box, 32 threads): draft block 60 ms = block 30 + LM head 18 +
+Markov 12; 417 ms before the head/block batching, 104 ms before the rope
 cos/sin table was hoisted and masked scores skipped, 94 ms before `markov_w2`
 was re-packed to Q8_0 in RAM and the monotone-logit softcap dropped from the
-argmax. Plain decode 241–244 ms/token, so `--spec` is 0.93× (code) and 0.86×
-(prose): verification costs one target forward per committed token and
-`inkling2_loop` has no batched forward path.
+argmax, 82 ms before the block's attention and the Markov GEMV were split
+across the target's pool. Plain decode 241–244 ms/token, so `--spec` is 0.94×
+(code) and 0.89× (prose): verification costs one target forward per committed
+token and `inkling2_loop` has no batched forward path.
 
 **Open work, in order of payoff:** a batched Inkling verify (the only route to
 a speedup; per-token expert streaming caps the gain at roughly 1.1–1.2×, an
-estimate from measured components), then threading the Markov GEMV — it is one
-`kern::matvec` over 200058 rows on a single core seven times per block, now
-31 ms of the 82, and the split-across-rows shape the engine's pool already
-handles elsewhere.
+estimate from measured components), then the drafter's own projection pass —
+the three block layers' q/k/v/o/gate/up/down are ~248 MB of Q8_0 weights per
+block and are now the largest slice of the 60 ms draft (30 ms, ≈8 GB/s), so the
+question is why the multi-row GEMM path is not reaching the bandwidth the plain
+GEMV gets.
