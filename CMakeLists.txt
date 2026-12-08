@@ -109,6 +109,20 @@ endif()
 # Both cases are checked against that dense dump, and the paged case runs through
 # the bounded ring, so paging is measured against ground truth, not just against
 # the resident run.
+# qwen35moe parity target: MiniCPM-V-4.7-35B-A3B, the first hybrid-recurrent MoE
+# gate in the tree. It is registered only when the 21 GB file is configured, and
+# it FAILS today: worst |dlogp| 4.3196 nats, and the 1-key row (position 0, where
+# rotary is the identity) already fails at 3.6372, so the gap is not the rope
+# pairing and not the key count. Keep it as the recorded target: the test asserts
+# nothing weaker than the shared tolerance.
+set(MOKSHA_MINICPM_MODEL "" CACHE FILEPATH "MiniCPM-V-4_7-35B-A3B-Q4_K_M.gguf (qwen35moe)")
+if(MOKSHA_MINICPM_MODEL)
+  add_test(NAME test_logits_minicpm
+           COMMAND test_logits_ref ${CMAKE_CURRENT_SOURCE_DIR}/tests/golden/minicpm-v47-35b-a3b-q4km.logits
+                   --model "${MOKSHA_MINICPM_MODEL}")
+  set_tests_properties(test_logits_minicpm PROPERTIES SKIP_RETURN_CODE 77)
+endif()
+
 set(MOKSHA_MOE8_MODEL "" CACHE FILEPATH "Qwen3-4B-MoE8-exact-f16.gguf (exact dense-FFN reformat)")
 if(MOKSHA_MOE8_MODEL)
   set(_moe8_golden "${CMAKE_CURRENT_SOURCE_DIR}/tests/golden/qwen3-4b-instruct-2507-q4km-dense.logits")
