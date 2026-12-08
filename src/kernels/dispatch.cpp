@@ -48,6 +48,14 @@ const KernelTable& table() {
         t.gemv[static_cast<u32>(TensorType::Q6_K)] = box::gemv_q6_K;
         t.gemv[static_cast<u32>(TensorType::Q2_K)] = box::gemv_q2_K;
         t.gemv[static_cast<u32>(TensorType::Q3_K)] = box::gemv_q3_K;
+        // The IQ2 family and Q2_0 decode a grid index per eight weights, which
+        // is why they were left on the scalar oracle; the sign flip and the
+        // dot are vector now, and inkling2_loop's experts are all of these.
+        t.gemv[static_cast<u32>(TensorType::IQ2_S)] = avx2::gemv_iq2_s;
+        t.gemv[static_cast<u32>(TensorType::IQ2_XS)] = avx2::gemv_iq2_xs;
+        t.gemv[static_cast<u32>(TensorType::IQ2_XXS)] = avx2::gemv_iq2_xxs;
+        t.gemv[static_cast<u32>(TensorType::IQ1_S)] = avx2::gemv_iq1_s;
+        t.gemv[static_cast<u32>(TensorType::Q2_0)] = avx2::gemv_q2_0;
         t.gemv[static_cast<u32>(TensorType::IQ4_NL)] = avx2::gemv_iq4_nl;
         t.gemv[static_cast<u32>(TensorType::MXFP4)] = avx2::gemv_mxfp4;
         t.gemv[static_cast<u32>(TensorType::ROCMFP4)] = avx2::gemv_rocmfp4;
@@ -82,7 +90,7 @@ const KernelTable& table() {
                                                 ? "avx2+fma; PTQ1_0 AVX-512F/FMA row-2 GEMV + tile-4 GEMM (non-VNNI)"
                                                 : "avx2+fma; PTQ1_0 AVX-512F/FMA GEMV + tile-4 GEMM (non-VNNI)")
                                            : "avx2+fma; PTQ1_0 AVX-512F/FMA tile-2 (non-VNNI)")
-                                      : "avx2+fma int-dot (f32/f16/bf16/q8_0/q4_0/q4_1/q5_0/q5_1/q4_k/q5_k/q6_k/q2_k/q3_k/iq4_nl/iq4_xs/mxfp4/ptq1_0)";
+                                      : "avx2+fma int-dot (f32/f16/bf16/q8_0/q4_0/q4_1/q5_0/q5_1/q4_k/q5_k/q6_k/q2_k/q3_k/iq2_s/iq2_xs/iq2_xxs/iq1_s/q2_0/iq4_nl/iq4_xs/mxfp4/nvfp4/ptq1_0)";
     std::snprintf(isa_buf, sizeof(isa_buf), "%s | gemv: %s", isa, gemv_desc);
     t.isa = isa_buf;
     return t;

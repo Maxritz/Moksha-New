@@ -12,8 +12,11 @@
 
 #include <array>
 #include <cmath>
+#include <cstring>
 
 #include "kernels/kernels.h"
+#include "kernels/iq1s_grid.h"
+#include "kernels/iq_tables.h"
 
 // GCC/Clang get a per-function ISA attribute; cl.exe has no equivalent, so the
 // build enables /arch:AVX2 for this translation unit instead (CMakeLists.txt).
@@ -1230,6 +1233,194 @@ MOKSHA_AVX2 void gemv_rocmfp4_fast(const void* w, const f32* x, f32* y, u32 rows
             __m256 g1 = _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128(hv, 8))), dv);
             acc = _mm256_fmadd_ps(g0, _mm256_loadu_ps(xb + 16), acc);
             acc = _mm256_fmadd_ps(g1, _mm256_loadu_ps(xb + 24), acc);
+        }
+        y[r] = hsum256(acc);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// IQ2_S / IQ2_XS / IQ2_XXS / IQ1_S / Q2_0. None of these had a vector kernel:
+// every GEMV fell through to matvec_scalar, which dequantized a 256-element
+// block into f32 one element at a time. In inkling2_loop that is the whole
+// routed-expert path, 663 MiB of the 2670 MiB a token streams, and ~90% of its
+// time. The grid index is still one table lookup per 8 weights (that is the
+// format); the sign flip, the widening and the multiply-accumulate are vector.
+namespace {
+
+MOKSHA_AVX2 inline __m256 iq_dot8(__m256 acc, const u8* grid, u8 signs, f32 dl, const f32* xb) {
+    const __m128i g = _mm_loadl_epi64(reinterpret_cast<const __m128i*>(grid));
+    const __m128i masks = _mm_loadl_epi64(reinterpret_cast<const __m128i*>(iqt::kmask_iq2xs));
+    const __m128i bits = _mm_and_si128(_mm_set1_epi8(static_cast<char>(signs)), masks);
+    const __m128i zero = _mm_setzero_si128();
+    // pSignb control: 0x01 keeps a lane, 0xFF negates it.
+    const __m128i clear = _mm_cmpeq_epi8(bits, zero);
+    const __m128i ctrl = _mm_or_si128(_mm_and_si128(clear, _mm_set1_epi8(1)),
+                                      _mm_andnot_si128(clear, _mm_set1_epi8(-1)));
+    const __m256 fv = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_sign_epi8(g, ctrl)));
+    return _mm256_fmadd_ps(_mm256_mul_ps(fv, _mm256_set1_ps(dl)), _mm256_loadu_ps(xb), acc);
+}
+
+}  // namespace
+
+MOKSHA_AVX2 void gemv_iq2_s(const void* w, const f32* x, f32* y, u32 rows, u32 cols) {
+    if (cols % QK_K != 0) {
+        matvec_scalar(TensorType::IQ2_S, w, x, y, rows, cols);
+        return;
+    }
+    const block_iq2_s* W = static_cast<const block_iq2_s*>(w);
+    const u32 nb = cols / QK_K;
+    for (u32 r = 0; r < rows; ++r) {
+        const block_iq2_s* row = W + static_cast<u64>(r) * nb;
+        __m256 acc = _mm256_setzero_ps();
+        for (u32 b = 0; b < nb; ++b) {
+            const f32 d = half_to_float(row[b].d);
+            const u8* qs = row[b].qs;
+            const u8* signs = qs + QK_K / 8;
+            const f32* xb = x + static_cast<u64>(b) * QK_K;
+            for (u32 ib = 0; ib < QK_K / 32; ++ib) {
+                const f32 db0 = d * (0.5f + f32(row[b].scales[ib] & 0x0F)) * 0.25f;
+                const f32 db1 = d * (0.5f + f32(row[b].scales[ib] >> 4)) * 0.25f;
+                for (u32 l = 0; l < 4; ++l) {
+                    const u32 gi = u32(qs[l]) | ((u32(row[b].qh[ib]) << (8 - 2 * l)) & 0x300);
+                    acc = iq_dot8(acc, reinterpret_cast<const u8*>(iqt::iq2s_grid + gi), signs[l],
+                                  l < 2 ? db0 : db1, xb + ib * 32 + l * 8);
+                }
+                qs += 4;
+                signs += 4;
+            }
+        }
+        y[r] = hsum256(acc);
+    }
+}
+
+MOKSHA_AVX2 void gemv_iq2_xs(const void* w, const f32* x, f32* y, u32 rows, u32 cols) {
+    if (cols % QK_K != 0) {
+        matvec_scalar(TensorType::IQ2_XS, w, x, y, rows, cols);
+        return;
+    }
+    const block_iq2_xs* W = static_cast<const block_iq2_xs*>(w);
+    const u32 nb = cols / QK_K;
+    for (u32 r = 0; r < rows; ++r) {
+        const block_iq2_xs* row = W + static_cast<u64>(r) * nb;
+        __m256 acc = _mm256_setzero_ps();
+        for (u32 b = 0; b < nb; ++b) {
+            const f32 d = half_to_float(row[b].d);
+            const f32* xb = x + static_cast<u64>(b) * QK_K;
+            for (u32 ib = 0; ib < QK_K / 32; ++ib) {
+                const f32 db0 = d * (0.5f + f32(row[b].scales[ib] & 0x0F)) * 0.25f;
+                const f32 db1 = d * (0.5f + f32(row[b].scales[ib] >> 4)) * 0.25f;
+                for (u32 l = 0; l < 4; ++l) {
+                    const u16 q = row[b].qs[4 * ib + l];
+                    acc = iq_dot8(acc, reinterpret_cast<const u8*>(iqt::iq2xs_grid + (q & 511)),
+                                  iqt::ksigns_iq2xs[q >> 9], l < 2 ? db0 : db1,
+                                  xb + ib * 32 + l * 8);
+                }
+            }
+        }
+        y[r] = hsum256(acc);
+    }
+}
+
+MOKSHA_AVX2 void gemv_iq2_xxs(const void* w, const f32* x, f32* y, u32 rows, u32 cols) {
+    if (cols % QK_K != 0) {
+        matvec_scalar(TensorType::IQ2_XXS, w, x, y, rows, cols);
+        return;
+    }
+    const block_iq2_xxs* W = static_cast<const block_iq2_xxs*>(w);
+    const u32 nb = cols / QK_K;
+    for (u32 r = 0; r < rows; ++r) {
+        const block_iq2_xxs* row = W + static_cast<u64>(r) * nb;
+        __m256 acc = _mm256_setzero_ps();
+        for (u32 b = 0; b < nb; ++b) {
+            const f32 d = half_to_float(row[b].d);
+            const f32* xb = x + static_cast<u64>(b) * QK_K;
+            for (u32 ib = 0; ib < QK_K / 32; ++ib) {
+                u32 aux32[2];
+                std::memcpy(aux32, row[b].qs + 4 * ib, 2 * sizeof(u32));
+                const u8* aux8 = reinterpret_cast<const u8*>(aux32);
+                const f32 db = d * (0.5f + f32(aux32[1] >> 28)) * 0.25f;
+                for (u32 l = 0; l < 4; ++l) {
+                    acc = iq_dot8(acc, reinterpret_cast<const u8*>(iqt::iq2xxs_grid + aux8[l]),
+                                  iqt::ksigns_iq2xs[(aux32[1] >> (7 * l)) & 127], db,
+                                  xb + ib * 32 + l * 8);
+                }
+            }
+        }
+        y[r] = hsum256(acc);
+    }
+}
+
+MOKSHA_AVX2 void gemv_iq1_s(const void* w, const f32* x, f32* y, u32 rows, u32 cols) {
+    if (cols % QK_K != 0) {
+        matvec_scalar(TensorType::IQ1_S, w, x, y, rows, cols);
+        return;
+    }
+    const block_iq1_s* W = static_cast<const block_iq1_s*>(w);
+    const u8* grid_base = reinterpret_cast<const u8*>(kIq1sGrid);
+    const u32 nb = cols / QK_K;
+    for (u32 r = 0; r < rows; ++r) {
+        const block_iq1_s* row = W + static_cast<u64>(r) * nb;
+        __m256 acc = _mm256_setzero_ps();
+        for (u32 b = 0; b < nb; ++b) {
+            const f32 d = half_to_float(row[b].d);
+            const u8* qs = row[b].qs;
+            const f32* xb = x + static_cast<u64>(b) * QK_K;
+            for (u32 ib = 0; ib < QK_K / 32; ++ib) {
+                const u16 qh = row[b].qh[ib];
+                const f32 dl = d * (2.0f * f32((qh >> 12) & 7) + 1.0f);
+                const __m256 delta = _mm256_set1_ps((qh & 0x8000) ? -0.125f : 0.125f);
+                const __m256 dv = _mm256_set1_ps(dl);
+                for (u32 l = 0; l < 4; ++l) {
+                    const u32 gi = (u32(qs[l]) | ((u32(qh >> (3 * l)) & 7) << 8)) * 8u;
+                    const __m128i g = _mm_loadl_epi64(
+                        reinterpret_cast<const __m128i*>(grid_base + gi));
+                    const __m256 fv = _mm256_add_ps(
+                        _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(g)), delta);
+                    acc = _mm256_fmadd_ps(_mm256_mul_ps(fv, dv),
+                                          _mm256_loadu_ps(xb + ib * 32 + l * 8), acc);
+                }
+                qs += 4;
+            }
+        }
+        y[r] = hsum256(acc);
+    }
+}
+
+// Q2_0: 64 elements per 18-byte block, four 2-bit codes per byte, value
+// (code - 1) * d. The codes are unpacked to element order with three rounds of
+// interleave, then 64 int8 -> f32 in eight vector lanes.
+MOKSHA_AVX2 void gemv_q2_0(const void* w, const f32* x, f32* y, u32 rows, u32 cols) {
+    if (cols % QK2_0 != 0) {
+        matvec_scalar(TensorType::Q2_0, w, x, y, rows, cols);
+        return;
+    }
+    const block_q2_0* W = static_cast<const block_q2_0*>(w);
+    const u32 nb = cols / QK2_0;
+    const __m128i two = _mm_set1_epi8(3);
+    const __m128i one = _mm_set1_epi8(1);
+    for (u32 r = 0; r < rows; ++r) {
+        const block_q2_0* row = W + static_cast<u64>(r) * nb;
+        __m256 acc = _mm256_setzero_ps();
+        for (u32 b = 0; b < nb; ++b) {
+            const __m128i q = _mm_loadu_si128(reinterpret_cast<const __m128i*>(row[b].qs));
+            const __m128i t0 = _mm_and_si128(q, two);
+            const __m128i t1 = _mm_and_si128(_mm_srli_epi16(q, 2), two);
+            const __m128i t2 = _mm_and_si128(_mm_srli_epi16(q, 4), two);
+            const __m128i t3 = _mm_and_si128(_mm_srli_epi16(q, 6), two);
+            const __m128i lo01 = _mm_unpacklo_epi8(t0, t1), hi01 = _mm_unpackhi_epi8(t0, t1);
+            const __m128i lo23 = _mm_unpacklo_epi8(t2, t3), hi23 = _mm_unpackhi_epi8(t2, t3);
+            const __m128i parts[4] = {_mm_unpacklo_epi16(lo01, lo23), _mm_unpackhi_epi16(lo01, lo23),
+                                      _mm_unpacklo_epi16(hi01, hi23), _mm_unpackhi_epi16(hi01, hi23)};
+            const __m256 dv = _mm256_set1_ps(half_to_float(row[b].d));
+            const f32* xb = x + static_cast<u64>(b) * QK2_0;
+            for (u32 k = 0; k < 4; ++k) {
+                const __m128i v = _mm_sub_epi8(parts[k], one);
+                const __m256 f0 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(v));
+                acc = _mm256_fmadd_ps(_mm256_mul_ps(f0, dv), _mm256_loadu_ps(xb + k * 16), acc);
+                const __m256 f1 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128(v, 8)));
+                acc = _mm256_fmadd_ps(_mm256_mul_ps(f1, dv),
+                                      _mm256_loadu_ps(xb + k * 16 + 8), acc);
+            }
         }
         y[r] = hsum256(acc);
     }

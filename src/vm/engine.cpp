@@ -3624,6 +3624,13 @@ void Engine::inkling_attention(u32 app, u32 pos, u32 window, const f32* q, const
 void Engine::inkling_moe(u32 l, const f32* x, f32* out) {
     Layer& L = layers_[l];
     const u32 n = cfg_.n_embd, ne = cfg_.n_expert;
+    // Component attribution: every one of the 48 applications pays for a
+    // router, eight experts' gate/up, their SITU and their down. Without these
+    // rows the whole architecture traces as "unclassified" and "is the MoE or
+    // the attention the problem" is unanswerable.
+    TraceLayer* tr =
+        trace_on() && l < DeepTrace::kLayers ? &trace_stage(prefilling_).layer[l] : nullptr;
+    const f64 t_route = tr ? now_s() : 0.0;
     gemv(L.gate_inp.t, L.gate_inp.p, x, router_, ne, n);
     for (u32 e = 0; e < ne; ++e) router_[e] = 1.0f / (1.0f + std::exp(-router_[e]));
     u32 k = cfg_.n_expert_used;
@@ -3652,9 +3659,11 @@ void Engine::inkling_moe(u32 l, const f32* x, f32* out) {
     for (u32 i = 0; i < k; ++i) sum += w[i];
     for (u32 i = 0; i < k; ++i) w[i] = w[i] / (sum + 1e-20f) * cfg_.ink_route_scale;
 
+    if (tr) tr->linear_aux += now_s() - t_route;
     const u32 e_ff = static_cast<u32>(L.gate_up_exps->ne[1] / 2);
     const TensorType tg = L.gate_up_exps->type, td = L.down_exps->type;
     std::memset(out, 0, static_cast<u64>(n) * sizeof(f32));
+    if (tr) ++tr->ffn_calls;
     for (u32 i = 0; i < k; ++i) {
         const u32 e = sel[i];
         const u8* wg = store_.acquire(l, e, 0);
@@ -3663,8 +3672,10 @@ void Engine::inkling_moe(u32 l, const f32* x, f32* out) {
         if (!wg || !wu || !wd) return;
         const f32 sg = L.gate_up_scale ? L.gate_up_scale[e] : 1.0f;
         const f32 sd = L.down_scale ? L.down_scale[e] : 1.0f;
+        const f64 t_gu = tr ? now_s() : 0.0;
         gemv(tg, wg, x, gu_, e_ff, n);
         gemv(tg, wu, x, uu_, e_ff, n);
+        const f64 t_act = tr ? now_s() : 0.0;
         const f32 gb = cfg_.ink_gate_beta, ub = cfg_.ink_up_beta;
         for (u32 j = 0; j < e_ff; ++j) {
             const f32 g = gu_[j] * sg;
@@ -3673,9 +3684,15 @@ void Engine::inkling_moe(u32 l, const f32* x, f32* out) {
             act_[j] = (gb * std::tanh(g / gb) / (1.0f + std::exp(-g))) *
                       (ub * std::tanh(u / ub));
         }
+        const f64 t_down = tr ? now_s() : 0.0;
         gemv(td, wd, act_, down_, n, e_ff);
         const f32 ww = w[i] * sd;
         for (u32 d = 0; d < n; ++d) out[d] += ww * down_[d];
+        if (tr) {
+            tr->ffn_gateup += t_act - t_gu;
+            tr->ffn_act += t_down - t_act;
+            tr->ffn_down += now_s() - t_down;
+        }
     }
 }
 
@@ -3685,6 +3702,9 @@ bool Engine::inkling_apply(u32 l, u32 app, u32 pos, const f32* messages) {
     const u32 kvh = cfg_.n_head_kv, kvd = kvh * dim, qdim = heads * dim;
     const u32 rel_len = cfg_.ink_rel_len;
     const bool sliding = cfg_.layer_sliding[l] != 0;
+    TraceLayer* tr =
+        trace_on() && l < DeepTrace::kLayers ? &trace_stage(prefilling_).layer[l] : nullptr;
+    const f64 t_proj = tr ? now_s() : 0.0;
 
     std::memcpy(ink_in_, x_, static_cast<u64>(n) * sizeof(f32));
     std::memcpy(ink_in_ + n, x_, static_cast<u64>(n) * sizeof(f32));
@@ -3793,13 +3813,24 @@ bool Engine::inkling_apply(u32 l, u32 app, u32 pos, const f32* messages) {
         for (u32 d = 0; d < dim; ++d) v_[static_cast<u64>(h) * dim + d] = vh[d] * iv;
     }
     kv_.store(app, pos, k_, v_);
+    if (tr) {
+        tr->linear_proj += now_s() - t_proj;
+        ++tr->linear_calls;
+    }
 
+    const f64 t_attn = tr ? now_s() : 0.0;
     inkling_attention(app, pos, sliding ? cfg_.n_swa : 0, q_, ink_rel_, ink_sink_, ink_ctx_);
+    if (tr) {
+        tr->full_attn += now_s() - t_attn;
+        ++tr->full_calls;
+    }
+    const f64 t_out = tr ? now_s() : 0.0;
     gemv(L.attn_gate.t, L.attn_gate.p, ink_in_, ink_gate_, qdim, n);
     for (u32 i = 0; i < qdim; ++i)
         ink_ctx_[i] *= 1.0f / (1.0f + std::exp(-ink_gate_[i]));
     gemv(L.wo.t, L.wo.p, ink_ctx_, proj_, n, qdim);
     inkling_conv(app, 2, proj_, n, L.attn_post_conv, nullptr, 0, ink_mix_);
+    if (tr) tr->linear_out += now_s() - t_out;
 
     // A layer starting a block pushes its input and passes its attention output
     // on alone; any other adds it to the input.
@@ -3814,6 +3845,7 @@ bool Engine::inkling_apply(u32 l, u32 app, u32 pos, const f32* messages) {
     }
 
     {
+        const f64 t_prep = tr ? now_s() : 0.0;
         const f32* st[kMaxInkStates];
         const u32 ns = ink_stack_n_;
         for (u32 i = 0; i < ns; ++i) st[i] = ink_stack_ + static_cast<u64>(i) * n;
@@ -3824,9 +3856,14 @@ bool Engine::inkling_apply(u32 l, u32 app, u32 pos, const f32* messages) {
                                  L.loop_ctrl_forget[3], L.loop_ctrl_gain[3], ffn_in);
         f32* normed = ink_in_ + n;
         kern::rmsnorm(normed, ffn_in, L.ffn_norm, n, cfg_.rms_eps);
+        if (tr) tr->norm += now_s() - t_prep;
+        // inkling_moe credits its own gate/up, activation and down rows; this
+        // timer covers only the post-conv and the residual add around it.
         inkling_moe(l, normed, moe_out_);
+        const f64 t_post = tr ? now_s() : 0.0;
         inkling_conv(app, 3, moe_out_, n, L.ffn_post_conv, nullptr, 0, down_);
         for (u32 i = 0; i < n; ++i) x_[i] = ink_mix_[i] + down_[i];
+        if (tr) tr->residual += now_s() - t_post;
     }
     return true;
 }

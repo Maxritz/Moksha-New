@@ -48,6 +48,11 @@ void gemv_mxfp4(const void* w, const f32* x, f32* y, u32 rows, u32 cols);
 void gemv_rocmfp4(const void* w, const f32* x, f32* y, u32 rows, u32 cols);
 void gemv_rocmfp4_fast(const void* w, const f32* x, f32* y, u32 rows, u32 cols);
 void gemv_iq4_xs(const void* w, const f32* x, f32* y, u32 rows, u32 cols);
+void gemv_iq2_s(const void* w, const f32* x, f32* y, u32 rows, u32 cols);
+void gemv_iq2_xs(const void* w, const f32* x, f32* y, u32 rows, u32 cols);
+void gemv_iq2_xxs(const void* w, const f32* x, f32* y, u32 rows, u32 cols);
+void gemv_iq1_s(const void* w, const f32* x, f32* y, u32 rows, u32 cols);
+void gemv_q2_0(const void* w, const f32* x, f32* y, u32 rows, u32 cols);
 void gemv_nvfp4(const void* w, const f32* x, f32* y, u32 rows, u32 cols);
 // ARD Track A: sparse NVFP4 GEMV. Only the `nnz` listed (index,value) pairs of
 // the down-input are touched, so ~89% of the weight bytes / FMAs are skipped
