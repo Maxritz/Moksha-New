@@ -86,6 +86,12 @@ class Dflash {
     void reset();
     bool loaded() const { return ready_; }
     const Params& params() const { return p_; }
+    // Accumulated propose() time by phase, for "where did the block go".
+    struct Prof {
+        f64 block_s = 0, head_s = 0, markov_s = 0, total_s = 0;
+    };
+    const Prof& prof() const { return prof_; }
+    void clear_prof() { prof_ = Prof{}; }
     // Total applications the target runs; a tap equal to this is the final row.
     void shape_taps(u32 total_apps);
     void share(const Source& s) { src_ = s; }
@@ -143,6 +149,7 @@ class Dflash {
     u32 n_ctx_rows_ = 0;  // all pushed rows
     bool ready_ = false;
     f64 last_s_ = 0.0;
+    Prof prof_;
 
     // Block scratch, sized in reserve().
     std::vector<f32> x_, h_, hn_, hb_, q_, k_, v_, att_, o_, gate_, up_, base_;

@@ -441,6 +441,13 @@ bool speculate(moksha::Engine& e, moksha::Sampler& s, const std::string& prompt,
                 (unsigned long long)accepted,
                 proposed ? 100.0 * static_cast<double>(accepted) / static_cast<double>(proposed) : 0.0,
                 blocks ? 1000.0 * draft_s / static_cast<double>(blocks) : 0.0);
+    if (blocks) {
+        const moksha::Dflash::Prof& pf = e.drafter().prof();
+        std::printf("[draft split] block %.1f | lm head %.1f | markov %.1f ms/block\n",
+                    1000.0 * pf.block_s / static_cast<double>(blocks),
+                    1000.0 * pf.head_s / static_cast<double>(blocks),
+                    1000.0 * pf.markov_s / static_cast<double>(blocks));
+    }
     std::printf("[spec slots]");
     for (u32 k = 0; k < 8; ++k) {
         if (!slot_try[k]) continue;

@@ -62,6 +62,14 @@ void rope_row_norm(f32* v, u32 heads, u32 hd, u32 pos, f32 theta) {
 // Rotate-half measures far better than interleaved on the Inkling 2 DSpark
 // drafter (75% vs 10% slot acceptance on code); MOKSHA_DFLASH_ROPE=norm keeps
 // the interleaved ggml default available for comparison.
+// MOKSHA_DFLASH_NOBATCH=1 restores one GEMV per block row / head slot, which is
+// what the drafter did before the batched passes (A/B for measurement).
+bool batch_on() {
+    static const bool off = std::getenv("MOKSHA_DFLASH_NOBATCH") &&
+                            std::strcmp(std::getenv("MOKSHA_DFLASH_NOBATCH"), "1") == 0;
+    return !off;
+}
+
 // MOKSHA_DFLASH_TOKNORM=0 skips the anchor's embedding norm (upstream applies
 // it inside build_dspark_inp_block); kept switchable to measure its effect.
 bool anchor_norm_on() {
@@ -330,7 +338,7 @@ void Dflash::mv(const W& w, const f32* x, f32* y) const {
 }
 
 void Dflash::mm(const W& w, const f32* x, f32* y, u32 nt) const {
-    if (src_.gemm && nt > 1) {
+    if (src_.gemm && nt > 1 && batch_on()) {
         src_.gemm(src_.gemm_ctx, w.t, w.p, x, y, w.rows, w.cols, nt);
         return;
     }
@@ -397,6 +405,10 @@ u32 Dflash::propose(u32 anchor, u32* out) {
     const u32 total = count + rows;
     const f32 scale = 1.0f / std::sqrt(static_cast<f32>(hd));
 
+    const auto tp0 = std::chrono::steady_clock::now();
+    const auto secs = [](auto a, auto b) {
+        return std::chrono::duration<f64>(b - a).count();
+    };
     // Block rows: the anchor embedding followed by the learned mask rows.
     for (u32 r = 0; r < rows; ++r) {
         f32* xr = x_.data() + static_cast<u64>(r) * n;
@@ -489,6 +501,8 @@ u32 Dflash::propose(u32 anchor, u32* out) {
         for (u64 i = 0; i < static_cast<u64>(rows) * n; ++i) x_[i] += o_[i];
     }
 
+    const auto tp1 = std::chrono::steady_clock::now();
+    prof_.block_s += secs(tp0, tp1);
     // Final norm + the target's LM head, one row per block slot.
     W headw;
     headw.p = src_.head;
@@ -500,7 +514,7 @@ u32 Dflash::propose(u32 anchor, u32* out) {
         f32* hn = hn_.data() + static_cast<u64>(r) * n;
         kern::rmsnorm(hn, x_.data() + static_cast<u64>(r) * n, static_cast<const f32*>(out_norm_.p), n, p_.eps);
     }
-    if (src_.gemm && rows > 1) {
+    if (src_.gemm && rows > 1 && batch_on()) {
         // One pass over the head for every slot: the head is 460M weights, so a
         // serial GEMV per slot paid for it seven times.
         src_.gemm(src_.gemm_ctx, src_.head_type, src_.head, hn_.data(), base_.data(), nv, n, rows);
@@ -509,6 +523,8 @@ u32 Dflash::propose(u32 anchor, u32* out) {
             mv(headw, hn_.data() + static_cast<u64>(r) * n, base_.data() + static_cast<u64>(r) * nv);
     }
 
+    const auto tp2 = std::chrono::steady_clock::now();
+    prof_.head_s += secs(tp1, tp2);
     // Semi-autoregressive Markov head.
     const u32 rank = static_cast<u32>(markov_w1_.cols);
     std::fill(markov_state_.begin(), markov_state_.end(), 0.0f);
@@ -551,6 +567,9 @@ u32 Dflash::propose(u32 anchor, u32* out) {
         out[written++] = best;
         prev = best;
     }
+    const auto tp3 = std::chrono::steady_clock::now();
+    prof_.markov_s += secs(tp2, tp3);
+    prof_.total_s += secs(tp0, tp3);
     last_s_ = std::chrono::duration<f64>(std::chrono::steady_clock::now() - t_begin).count();
     return written;
 }
