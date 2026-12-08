@@ -84,6 +84,15 @@ endforeach()
 # either failing an unconfigured machine or reporting a vacuous pass.
 set_tests_properties(test_logits_ref PROPERTIES SKIP_RETURN_CODE 77)
 
+# test_spec_identity runs the shipped CLI twice (plain greedy decode and
+# --spec) and requires the same tokens. It takes the CLI binary from this build
+# so it gates the code that ships, not a copy of the verify loop, and it needs a
+# model plus a drafter: without them it prints SKIP and exits 77.
+add_executable(test_spec_identity tests/test_spec_identity.cpp)
+target_link_libraries(test_spec_identity PRIVATE moksha moksha_internal)
+add_test(NAME test_spec_identity COMMAND test_spec_identity $<TARGET_FILE:moksha_cli>)
+set_tests_properties(test_spec_identity PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 600)
+
 # The pool stress is the regression gate for the dispatch deadlock: a lost
 # update used to underflow the completion counter so the caller waited forever.
 # Arm the pool watchdog so a recurrence exits 3 instead of hanging until ctest's
