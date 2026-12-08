@@ -245,6 +245,11 @@ int main(int argc, char** argv) {
 
     int fails = 0;
     double worst = 0.0;
+    // Error bucketed by how many keys the attention had to look at: a fault that
+    // only appears once there are two or more cached rows shows up here as a jump
+    // between buckets, independently of where the prompt happens to go.
+    std::vector<double> worst_by_keys;
+    std::vector<u32> fails_by_keys;
     bool ok = engine.prefill(g.prompt.data(), 1, err, sizeof(err));
     if (!ok) {
         std::printf("FAIL: prefill failed: %s\n", err);
@@ -296,6 +301,13 @@ int main(int argc, char** argv) {
         const bool tol_ok = dmax <= tol;
         const bool pos_ok = argmax_ok && overlap_ok && tol_ok;
         if (!pos_ok) ++fails;
+        const size_t keys = static_cast<size_t>(gp.pos) + 1;
+        if (worst_by_keys.size() <= keys) {
+            worst_by_keys.resize(keys + 1, 0.0);
+            fails_by_keys.resize(keys + 1, 0);
+        }
+        if (dmax > worst_by_keys[keys]) worst_by_keys[keys] = dmax;
+        if (!pos_ok) ++fails_by_keys[keys];
 
         std::printf("  %-4zu %-8u %-8s %-11.4f %s%s%s\n", pi, mok_argmax,
                     (std::to_string(shared) + "/" + std::to_string(gp.toks.size())).c_str(), dmax,
@@ -306,6 +318,14 @@ int main(int argc, char** argv) {
 
     if (!ok && fails == 0) ++fails;
 
+    if (!worst_by_keys.empty()) {
+        std::printf("\nby key count (attention rows in play):\n");
+        for (size_t k = 1; k < worst_by_keys.size(); ++k) {
+            if (!worst_by_keys[k] && !fails_by_keys[k]) continue;
+            std::printf("  keys %zu: worst |dlogp| %8.4f nats, %u position(s) over tol\n", k,
+                        worst_by_keys[k], fails_by_keys[k]);
+        }
+    }
     std::printf("\nworst |dlogp| = %.4f nats (%.1f%% of tol %.3f)\n", worst,
                 tol > 0 ? 100.0 * worst / tol : 0.0, tol);
     if (fails) {

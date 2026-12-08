@@ -91,6 +91,17 @@ if(MOKSHA_LOGITS_MODEL AND MOKSHA_LOGITS_GOLDEN)
   set_tests_properties(test_logits_ref PROPERTIES
     ENVIRONMENT "MOKSHA_LOGITS_MODEL=${MOKSHA_LOGITS_MODEL};MOKSHA_LOGITS_GOLDEN=${MOKSHA_LOGITS_GOLDEN}")
 endif()
+# Same gate over a 3-token prompt: three positions, so the key-count buckets are
+# 1, 2 and 3 and the multi-key fault is visible in under a second.
+set(MOKSHA_LOGITS_GOLDEN_SHORT "${CMAKE_CURRENT_SOURCE_DIR}/tests/golden/llama32-1b-q8_0_short.logits"
+    CACHE FILEPATH "short llama.cpp logit dump for the fast differential case")
+add_test(NAME test_logits_ref_short
+         COMMAND test_logits_ref ${MOKSHA_LOGITS_GOLDEN_SHORT} --model "${MOKSHA_LOGITS_MODEL}")
+set_tests_properties(test_logits_ref_short PROPERTIES SKIP_RETURN_CODE 77)
+if(MOKSHA_LOGITS_MODEL)
+  set_tests_properties(test_logits_ref_short PROPERTIES
+    ENVIRONMENT "MOKSHA_LOGITS_MODEL=${MOKSHA_LOGITS_MODEL}")
+endif()
 
 # test_spec_identity runs the shipped CLI twice (plain greedy decode and
 # --spec) and requires the same tokens. It takes the CLI binary from this build

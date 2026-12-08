@@ -640,6 +640,14 @@ read, both residuals, SwiGLU MLP — is arithmetically what it should be. The
 it is either a convention difference both implementations share with my reference
 (the next candidates are the rope pairing/scale convention and plain f32
 accumulation across 16 layers) or something outside the attention stage.
+**The gate now reports this directly.** A 3-token golden
+(`tests/golden/llama32-1b-q8_0_short.logits`) runs the same comparison in about a
+second as `test_logits_ref_short`, and both runs print the worst |dlogp| bucketed
+by **how many keys the attention had to look at** (`keys 1`, `keys 2`, …) under
+the per-position table. On the short dump: 0.0333 nats at one key, 0.4527 at two,
+2.2450 at three — the jump between buckets is the fault, and a candidate fix can
+be shown to close a bucket (or not) instead of shifting one aggregate number.
+
 The per-token detail supports "convention, not corruption": at position 1 all
 eight reference tokens are off by a *uniform* -0.1 to -0.45 nats (the whole
 distribution is slightly flatter), while at position 5 the disagreement is large

@@ -116,7 +116,17 @@ of 12 positions. The dump came from this box's own `llama-server`; §12 of
 `docs/AUDIT_AND_ROADMAP.md` records the shape of the divergence, including the
 measurement that ruled out RoPE scaling (applying the model's `rope_freqs.weight`
 moves the worst error by 0.006 nats, and by ±0.035 even at position 46 of a
-47-position dump) and the fact that the error tracks the number of cached keys.
+47-position dump) and the fact that the error tracks the number of cached keys.
+
+A second, fast case runs the same gate over a 3-token prompt
+(`tests/golden/llama32-1b-q8_0_short.logits`, `test_logits_ref_short`, about a
+second): three positions, so the key counts are 1, 2 and 3 and the multi-key
+fault is isolated without waiting for a long dump — 0.033 nats at one key, 0.453
+at two, 2.245 at three, i.e. the first two buckets already fail. Both runs print
+the worst error **per key count** below the per-position table, so a fix can be
+shown to close a bucket rather than move an aggregate. The short golden's own
+configure switch is `-DMOKSHA_LOGITS_GOLDEN_SHORT=…` (the model is shared with
+the long case).
 
 On Windows the same commands work with MinGW-w64 (or MSYS2) in `PATH`:
 `make` emits `*.exe` and links the C++ runtime statically, and CMake needs a
