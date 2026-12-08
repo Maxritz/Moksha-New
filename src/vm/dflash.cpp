@@ -62,6 +62,14 @@ void rope_row_norm(f32* v, u32 heads, u32 hd, u32 pos, f32 theta) {
 // Rotate-half measures far better than interleaved on the Inkling 2 DSpark
 // drafter (75% vs 10% slot acceptance on code); MOKSHA_DFLASH_ROPE=norm keeps
 // the interleaved ggml default available for comparison.
+// MOKSHA_DFLASH_TOKNORM=0 skips the anchor's embedding norm (upstream applies
+// it inside build_dspark_inp_block); kept switchable to measure its effect.
+bool anchor_norm_on() {
+    static const bool off = std::getenv("MOKSHA_DFLASH_TOKNORM") &&
+                            std::strcmp(std::getenv("MOKSHA_DFLASH_TOKNORM"), "0") == 0;
+    return !off;
+}
+
 bool rope_is_neox() {
     static const bool norm = std::getenv("MOKSHA_DFLASH_ROPE") &&
                              std::strcmp(std::getenv("MOKSHA_DFLASH_ROPE"), "norm") == 0;
@@ -396,7 +404,7 @@ u32 Dflash::propose(u32 anchor, u32* out) {
             const u64 rb = type_row_bytes(src_.embd_type, n);
             kern::dequant_row(src_.embd_type, static_cast<const u8*>(src_.embd) + static_cast<u64>(anchor) * rb,
                               xr, n);
-            if (tok_norm_.p)
+            if (tok_norm_.p && anchor_norm_on())
                 kern::rmsnorm(xr, xr, static_cast<const f32*>(tok_norm_.p), n, p_.eps);
         } else {
             // slot r uses mask row r - 1 (stored BF16/F32, never assumed f32)
