@@ -18,6 +18,10 @@
 
 namespace moksha {
 
+// Block states one Inkling-2 application can stack; arch_resolve refuses a file
+// whose loop/block count would exceed it (the forward indexes a fixed array).
+inline constexpr u32 kMaxInkStates = 32;
+
 // Hard ceiling on weight-tied loop passes. Every extra pass costs KV storage
 // for the whole looped span, so a corrupt option cannot exhaust the arena.
 inline constexpr u32 kMaxLoops = 64;
@@ -179,10 +183,35 @@ class Engine {
         f32* ffn_pre_norm_2 = nullptr;
         f32* ffn_post_norm_1 = nullptr;
         f32* ffn_post_norm_2 = nullptr;
+        // inkling2_loop: block mixes, relative-bias attention, short
+        // convolutions, and the loop's message gates.
+        Mat attn_res_query;   // [n_embd, 1] or [n_embd, 3] (one query per input)
+        Mat ffn_res_query;    // [n_embd, 1]
+        Mat loop_msg_query;   // [n_embd, 4]: q, k, v, ffn messages
+        Mat loop_ctrl_down[4], loop_ctrl_forget[4], loop_ctrl_gain[4];
+        f32* attn_q_inp_norm = nullptr;  // full layers: one norm per input
+        f32* attn_k_inp_norm = nullptr;
+        f32* attn_v_inp_norm = nullptr;
+        Mat attn_q_clip;   // [head_dim, n_head] per-head/channel q scale
+        Mat attn_rel;      // [n_embd, n_head * relative_length]
+        Mat attn_rel_clip; // [relative_length, n_head]
+        f32* attn_rel_bias = nullptr;  // [relative_extent, relative_length]
+        Mat attn_sink_proj;            // [n_embd, n_head]
+        Mat attn_gate;                 // [n_embd, n_head * head_dim]
+        const GgufTensor* attn_k_conv = nullptr;  // [taps, kv_dim]
+        const GgufTensor* attn_v_conv = nullptr;
+        Mat attn_k_conv_proj;  // full layers: [n_embd, n_head_kv * taps]
+        Mat attn_v_conv_proj;
+        const GgufTensor* attn_post_conv = nullptr;  // [taps, n_embd]
+        const GgufTensor* ffn_post_conv = nullptr;
+        f32* exp_probs_b = nullptr;    // [n_expert] routing bias
+        f32* gate_up_scale = nullptr;  // per-expert [n_expert]
+        f32* down_scale = nullptr;
     };
 
     bool resolve_tensors(char* err, u64 err_len);
     bool resolve_gemma4_tensors(char* err, u64 err_len);
+    bool resolve_inkling_tensors(char* err, u64 err_len);
     bool forward(u32 token, u32 pos);
     // Batched prefill for the standard dense decoder (llama/mistral). Returns
     // false if the arch has no batch path (caller falls back to per-token).
@@ -190,6 +219,19 @@ class Engine {
     bool forward_qwen35_batch(const u32* ids, u32 nt, u32 pos0);
     bool forward_gemma4(u32 token, u32 pos);
     bool gemma4_moe(u32 layer, const f32* attn_out, f32* out);
+    bool forward_inkling(u32 token, u32 pos);
+    // One application of layer l, at loop pass position app, over x_.
+    bool inkling_apply(u32 l, u32 app, u32 pos, const f32* messages);
+    void inkling_attention(u32 app, u32 pos, u32 window, const f32* q, const f32* rel,
+                           const f32* sinks, f32* ctx);
+    void inkling_moe(u32 l, const f32* x, f32* out);
+    // softmax over [stack..., current] of queries . norm(state) / sqrt(n).
+    void inkling_mix(const f32* const* states, u32 ns, const f32* current, const Mat& query, u32 nq,
+                     f32* out);
+    void inkling_conv(u32 app, u32 which, const f32* x, u32 channels, const GgufTensor* taps,
+                      const f32* dynamic, u32 groups, f32* out);
+    void inkling_message_gate(const f32* x, const f32* message, const Mat& down, const Mat& forget,
+                              const Mat& gain, f32* out);
     bool forward_mla(u32 token, u32 pos);
     void mla_attention(u32 kv_slot, u32 pos, const Layer& L);
     bool forward_qwen35(u32 token, u32 pos);
@@ -247,6 +289,31 @@ class Engine {
     f32* g_ple_tok_ = nullptr;   // [n_embd_per_layer * n_layer]
     f32* g_ple_proj_ = nullptr;  // [n_embd_per_layer * n_layer]
     f32* g_pe_in_ = nullptr;     // [n_embd]
+    // inkling2_loop scratch: the block-state stack (restored to its prelude
+    // length every pass), the previous pass's bank, message gates and the
+    // per-application short-convolution histories.
+    Mat ink_tok_norm_;
+    Mat ink_out_res_query_;
+    f32* ink_stack_ = nullptr;  // [ink_states * n_embd]
+    f32* ink_bank_ = nullptr;   // [ink_states * n_embd] previous pass's states
+    f32* ink_hold_ = nullptr;   // [n_embd] prelude hidden
+    f32* ink_pre_ = nullptr;    // [ink_states * n_embd] prelude stack
+    f32* ink_msgs_ = nullptr;   // [4 * n_embd]
+    f32* ink_in_ = nullptr;     // [3 * n_embd] q/k/v inputs
+    f32* ink_mix_ = nullptr;    // [3 * n_embd] block-mix output
+    f32* ink_rel_ = nullptr;    // [n_head * ink_rel_len]
+    f32* ink_rel_bias_ = nullptr;  // this layer's [ink_rel_extent * ink_rel_len]
+    f32* ink_sink_ = nullptr;   // [n_head]
+    f32* ink_ctx_ = nullptr;    // [n_head * head_dim]
+    f32* ink_gate_ = nullptr;   // [n_head * head_dim]
+    f32* ink_tmp_ = nullptr;    // [2 * n_embd] message-gate scratch
+    f32* ink_scores_ = nullptr; // [n_head * n_ctx]
+    f32* ink_kbuf_ = nullptr;   // [n_head * head_dim] per-head K dequant scratch
+    f32* ink_vbuf_ = nullptr;   // [n_head * head_dim] per-head V dequant scratch
+    f32* ink_prev_ = nullptr;   // [n_embd] previous pass's output row
+    f32* ink_guc_ = nullptr;    // [ink_gate_rank] message-gate hidden row
+    u32 ink_stack_n_ = 0;       // block states on the stack right now
+    f32* ink_hist_ = nullptr;   // [n_apps * 4 * (taps-1) * n_embd]
     f32* g_qkv_ = nullptr;       // [max(q_dim + 2*kv_dim)] fused qkv scratch
     f32* g_tmp_ = nullptr;       // [n_embd] gemma4 router scratch
     u32* sidecar_hot_ = nullptr; // [n_layer * sidecar_n_] hot expert ids

@@ -45,7 +45,7 @@ void check(bool ok, const char* fmt, const char* a, const char* b = "") {
 // shape errors comes from.
 const char* kSeenInFiles[] = {
     "bitnet",   "deepseek2", "deepseek4", "deepseek4-dspark", "dflash",
-    "dspark",   "gemma4",    "gemma4-assistant", "laguna",    "lfm2moe",
+    "dspark",   "gemma4",    "gemma4-assistant", "inkling2_loop", "laguna", "lfm2moe",
     "limite",   "llama",     "mellum",    "muse-glimmer",     "nemotron_h",
     "nemotron_h_moe", "qwen2", "qwen3",   "qwen35",           "qwen35-dflash-draft",
     "qwen35moe", "qwen3moe", "qwen3vl",   "qwen4exp",         "spark2_5",

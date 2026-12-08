@@ -723,6 +723,15 @@ bool Engine::load(const char* path, const EngineOpts& opts, char* err, u64 err_l
     loop_begin_ = lb;
     loop_end_ = le;
     kv_slots_ = cfg_.n_layer + (loops - 1) * (le - lb);
+    if (cfg_.is_inkling) {
+        // One KV row per application, not per layer: the middle layers run
+        // ink_passes times and every application writes its own keys.
+        loops_ = cfg_.ink_passes;
+        loop_begin_ = cfg_.ink_loop_start;
+        loop_end_ = cfg_.ink_loop_end;
+        const u32 span = loop_end_ - loop_begin_;
+        kv_slots_ = span * loops_ + (cfg_.n_layer - span);
+    }
 
     // Per-slot KV geometry. Gemma 4 mixes sliding-window layers (small head_dim)
     // with full-attention layers (large head_dim); every other family uses one
@@ -817,6 +826,16 @@ bool Engine::load(const char* path, const EngineOpts& opts, char* err, u64 err_l
         need += (3ull * ple_w + cfg_.n_embd + qkv_max) * sizeof(f32);
         need += cfg_.n_embd * sizeof(f32);  // g_tmp_
     }
+    if (cfg_.is_inkling) {
+        const u64 apps = kv_slots_;
+        const u64 taps = cfg_.ink_conv_taps ? cfg_.ink_conv_taps - 1 : 0;
+        need += apps * 4ull * taps * cfg_.n_embd * sizeof(f32);  // convolution histories
+        need += (2ull * cfg_.ink_states + 2ull) * cfg_.n_embd * sizeof(f32);  // stack/prelude/bank/hold
+        need += 12ull * cfg_.n_embd * sizeof(f32);  // in/mix/msgs/prev
+        need += (cfg_.n_head * cfg_.ink_rel_len + 2ull * cfg_.n_head + 2ull * q_dim_) * sizeof(f32);
+        need += (cfg_.ink_gate_rank + 2ull * cfg_.n_head * cfg_.n_head_dim) * sizeof(f32);
+        need += (u64)n_ctx_ * cfg_.n_head * sizeof(f32);  // per-head attention scores
+    }
     if (!arena_.init(need)) return fail("cannot reserve engine arena");
 
     layers_ = arena_.alloc_array<Layer>(cfg_.n_layer);
@@ -904,6 +923,35 @@ bool Engine::load(const char* path, const EngineOpts& opts, char* err, u64 err_l
         if (!g_qkv_) return fail("out of arena for gemma4 qkv scratch");
         g_tmp_ = arena_.alloc_array<f32>(cfg_.n_embd);
         if (!g_tmp_) return fail("out of arena for gemma4 router scratch");
+    }
+
+    if (cfg_.is_inkling) {
+        const u32 n = cfg_.n_embd;
+        ink_stack_ = arena_.alloc_array<f32>(static_cast<u64>(cfg_.ink_states) * n);
+        ink_bank_ = arena_.alloc_array<f32>(static_cast<u64>(cfg_.ink_states) * n);
+        ink_pre_ = arena_.alloc_array<f32>(static_cast<u64>(cfg_.ink_states) * n);
+        ink_hold_ = arena_.alloc_array<f32>(n);
+        ink_prev_ = arena_.alloc_array<f32>(n);
+        ink_in_ = arena_.alloc_array<f32>(3ull * n);
+        ink_mix_ = arena_.alloc_array<f32>(3ull * n);
+        ink_msgs_ = arena_.alloc_array<f32>(4ull * n);
+        ink_tmp_ = arena_.alloc_array<f32>(4ull * n);
+        ink_rel_ = arena_.alloc_array<f32>(static_cast<u64>(cfg_.n_head) * cfg_.ink_rel_len);
+        ink_sink_ = arena_.alloc_array<f32>(cfg_.n_head);
+        ink_ctx_ = arena_.alloc_array<f32>(q_dim_);
+        ink_gate_ = arena_.alloc_array<f32>(q_dim_);
+        ink_guc_ = arena_.alloc_array<f32>(cfg_.ink_gate_rank);
+        ink_kbuf_ = arena_.alloc_array<f32>(q_dim_);
+        ink_vbuf_ = arena_.alloc_array<f32>(q_dim_);
+        ink_scores_ = arena_.alloc_array<f32>(static_cast<u64>(n_ctx_) * cfg_.n_head);
+        const u64 taps = cfg_.ink_conv_taps ? cfg_.ink_conv_taps - 1 : 0;
+        ink_hist_ = static_cast<f32*>(arena_.alloc0(
+            static_cast<u64>(kv_slots_) * 4ull * taps * n * sizeof(f32), 64));
+        if (!ink_stack_ || !ink_bank_ || !ink_pre_ || !ink_hold_ || !ink_prev_ || !ink_in_ ||
+            !ink_mix_ || !ink_msgs_ || !ink_tmp_ || !ink_rel_ || !ink_sink_ || !ink_ctx_ ||
+            !ink_gate_ || !ink_guc_ || !ink_kbuf_ || !ink_vbuf_ || !ink_scores_ || !ink_hist_)
+            return fail("out of arena for inkling scratch");
+        if (cfg_.ink_states > kMaxInkStates) return fail("inkling block stack is too deep");
     }
 
     if (!dense) {
@@ -1049,6 +1097,11 @@ void Engine::unload() {
     ssm_q_ = ssm_k_ = ssm_v_ = ssm_o_ = nullptr;
     conv_state_ = ssm_state_ = nullptr;
     nm_zxBCdt_ = nm_conv_ = nm_y_ = nm_state_ = nm_conv_state_ = nullptr;
+    ink_stack_ = ink_bank_ = ink_pre_ = ink_hold_ = ink_prev_ = nullptr;
+    ink_in_ = ink_mix_ = ink_msgs_ = ink_tmp_ = nullptr;
+    ink_rel_ = ink_sink_ = ink_rel_bias_ = nullptr;
+    ink_ctx_ = ink_gate_ = ink_guc_ = ink_kbuf_ = ink_vbuf_ = ink_scores_ = ink_hist_ = nullptr;
+    ink_stack_n_ = 0;
     hadamard_signs_ = nullptr;
     has_hadamard_ = false;
     q_dim_ = kv_dim_ = n_ctx_ = pos_ = 0;
@@ -1247,6 +1300,7 @@ bool Engine::resolve_gemma4_tensors(char* err, u64 err_len) {
 
 bool Engine::resolve_tensors(char* err, u64 err_len) {
     if (cfg_.is_gemma4) return resolve_gemma4_tensors(err, err_len);
+    if (cfg_.is_inkling) return resolve_inkling_tensors(err, err_len);
     auto fail = [&](const char* msg) {
         if (err && err_len) std::snprintf(err, err_len, "engine: %s", msg);
         return false;
@@ -3223,6 +3277,632 @@ bool Engine::gemma4_moe(u32 l, const f32* attn_out, f32* out) {
     return true;
 }
 
+// ---------------------------------------------------------------------------
+// inkling2_loop (Inkling-2-Mini)
+//
+// One token is 48 applications of 24 layers of weights: layers before
+// loop.start once, the loop's layers loop.count times, the layers after it
+// once. Every application has its own keys, values and short-convolution
+// states, which is why the KV slot is the application index. The residual
+// stream is a stack: a layer whose index starts a block pushes its input and
+// passes its attention output on alone, and both the attention inputs and the
+// FFN input are a block-mix softmax over [stack..., row] rather than the row
+// itself. A pass after the first restarts from the prelude state and mixes the
+// previous pass in through four message gates.
+// ---------------------------------------------------------------------------
+
+// Each application's short convolution history: 4 convolutions (k, v, the
+// attention output, the FFN output) of taps-1 rows over n_embd channels.
+namespace {
+inline u64 ink_hist_stride(const ModelConfig& cfg, u64 app, u32 which) {
+    const u64 rows = cfg.ink_conv_taps > 0 ? cfg.ink_conv_taps - 1 : 0;
+    return (((app * 4) + which) * rows) * cfg.n_embd;
+}
+}  // namespace
+
+bool Engine::resolve_inkling_tensors(char* err, u64 err_len) {
+    auto fail = [&](const char* msg) {
+        if (err && err_len) std::snprintf(err, err_len, "engine: %s", msg);
+        return false;
+    };
+    auto bind = [&](const GgufTensor* t, Mat& m, u32 cols, u32 rows, const char* what) -> bool {
+        if (!t) {
+            if (err && err_len) std::snprintf(err, err_len, "engine: missing %s", what);
+            return false;
+        }
+        const u64 got_rows = t->n_dims >= 2 ? t->ne[1] : 1;
+        if (t->n_dims < 1 || t->ne[0] != cols || got_rows != rows) {
+            if (err && err_len) {
+                std::snprintf(err, err_len, "engine: %s shape mismatch (got %llux%llu)", what,
+                              static_cast<unsigned long long>(t->ne[0]),
+                              static_cast<unsigned long long>(t->ne[1]));
+            }
+            return false;
+        }
+        m.p = t->data;
+        m.t = t->type;
+        m.cols = cols;
+        m.rows = rows;
+        return true;
+    };
+
+    const u32 n = cfg_.n_embd, heads = cfg_.n_head, dim = cfg_.n_head_dim;
+    const u32 kvh = cfg_.n_head_kv, kvd = kvh * dim;
+    const u32 qdim = heads * dim;
+
+    const GgufTensor* te = gguf_.tensor("token_embd.weight");
+    if (!te || te->ne[0] != n) return fail("missing token_embd.weight");
+    tok_embd_ = Mat{te->data, te->type, static_cast<u32>(te->ne[1]), n};
+    const GgufTensor* ow = gguf_.tensor("output.weight");
+    if (!ow || ow->ne[0] != n || ow->ne[1] != cfg_.n_vocab)
+        return fail("output.weight shape mismatch");
+    out_w_ = Mat{ow->data, ow->type, static_cast<u32>(ow->ne[1]), n};
+    out_tied_ = false;
+    if (!bind(gguf_.tensor("token_embd_norm.weight"), ink_tok_norm_, n, 1, "token_embd_norm"))
+        return false;
+    vector_from_tensor(gguf_.tensor("output_norm.weight"), out_norm_, n);
+    if (!out_norm_) return fail("missing output_norm.weight");
+    if (!bind(gguf_.tensor("output_res_query.weight"), ink_out_res_query_, n, 1, "output_res_query"))
+        return false;
+
+    for (u32 l = 0; l < cfg_.n_layer; ++l) {
+        Layer& L = layers_[l];
+        char nm[160];
+        const bool sliding = cfg_.layer_sliding[l] != 0;
+        std::snprintf(nm, sizeof(nm), "blk.%u.ffn_norm.weight", l);
+        vector_from_tensor(gguf_.tensor(nm), L.ffn_norm, n);
+        if (!L.ffn_norm) return fail("missing ffn_norm");
+        if (sliding) {
+            std::snprintf(nm, sizeof(nm), "blk.%u.attn_norm.weight", l);
+            vector_from_tensor(gguf_.tensor(nm), L.attn_norm, n);
+            if (!L.attn_norm) return fail("missing attn_norm");
+        } else {
+            std::snprintf(nm, sizeof(nm), "blk.%u.attn_q_inp_norm.weight", l);
+            vector_from_tensor(gguf_.tensor(nm), L.attn_q_inp_norm, n);
+            std::snprintf(nm, sizeof(nm), "blk.%u.attn_k_inp_norm.weight", l);
+            vector_from_tensor(gguf_.tensor(nm), L.attn_k_inp_norm, n);
+            std::snprintf(nm, sizeof(nm), "blk.%u.attn_v_inp_norm.weight", l);
+            vector_from_tensor(gguf_.tensor(nm), L.attn_v_inp_norm, n);
+            if (!L.attn_q_inp_norm || !L.attn_k_inp_norm || !L.attn_v_inp_norm)
+                return fail("missing full-layer input norms");
+        }
+
+        std::snprintf(nm, sizeof(nm), "blk.%u.attn_q.weight", l);
+        if (!bind(gguf_.tensor(nm), L.wq, n, qdim, "attn_q")) return false;
+        std::snprintf(nm, sizeof(nm), "blk.%u.attn_k.weight", l);
+        if (!bind(gguf_.tensor(nm), L.wk, n, kvd, "attn_k")) return false;
+        std::snprintf(nm, sizeof(nm), "blk.%u.attn_v.weight", l);
+        if (!bind(gguf_.tensor(nm), L.wv, n, kvd, "attn_v")) return false;
+        std::snprintf(nm, sizeof(nm), "blk.%u.attn_output.weight", l);
+        if (!bind(gguf_.tensor(nm), L.wo, qdim, n, "attn_output")) return false;
+        std::snprintf(nm, sizeof(nm), "blk.%u.attn_q_clip.weight", l);
+        if (!bind(gguf_.tensor(nm), L.attn_q_clip, dim, heads, "attn_q_clip")) return false;
+        std::snprintf(nm, sizeof(nm), "blk.%u.attn_rel.weight", l);
+        if (!bind(gguf_.tensor(nm), L.attn_rel, n, heads * cfg_.ink_rel_len, "attn_rel"))
+            return false;
+        std::snprintf(nm, sizeof(nm), "blk.%u.attn_rel_clip.weight", l);
+        if (!bind(gguf_.tensor(nm), L.attn_rel_clip, cfg_.ink_rel_len, heads, "attn_rel_clip"))
+            return false;
+        std::snprintf(nm, sizeof(nm), "blk.%u.attn_rel_bias.weight", l);
+        vector_from_tensor(gguf_.tensor(nm), L.attn_rel_bias, cfg_.ink_rel_len * cfg_.ink_rel_extent);
+        if (!L.attn_rel_bias) return fail("missing attn_rel_bias");
+        std::snprintf(nm, sizeof(nm), "blk.%u.attn_sink_proj.weight", l);
+        if (!bind(gguf_.tensor(nm), L.attn_sink_proj, n, heads, "attn_sink_proj")) return false;
+        std::snprintf(nm, sizeof(nm), "blk.%u.attn_gate.weight", l);
+        if (!bind(gguf_.tensor(nm), L.attn_gate, n, qdim, "attn_gate")) return false;
+
+        std::snprintf(nm, sizeof(nm), "blk.%u.attn_k_conv.weight", l);
+        L.attn_k_conv = gguf_.tensor(nm);
+        std::snprintf(nm, sizeof(nm), "blk.%u.attn_v_conv.weight", l);
+        L.attn_v_conv = gguf_.tensor(nm);
+        std::snprintf(nm, sizeof(nm), "blk.%u.attn_post_conv.weight", l);
+        L.attn_post_conv = gguf_.tensor(nm);
+        std::snprintf(nm, sizeof(nm), "blk.%u.ffn_post_conv.weight", l);
+        L.ffn_post_conv = gguf_.tensor(nm);
+        if (!L.attn_k_conv || !L.attn_v_conv || !L.attn_post_conv || !L.ffn_post_conv)
+            return fail("missing short-convolution taps");
+        for (const GgufTensor* c : {L.attn_k_conv, L.attn_v_conv}) {
+            // The forward reads the taps as fp32 rows: any other type would be
+            // reinterpreted as garbage.
+            if (!c || c->n_dims != 2 || c->ne[0] != cfg_.ink_conv_taps || c->ne[1] != kvd ||
+                c->type != TensorType::F32)
+                return fail("attention short-convolution shape/type mismatch");
+        }
+        for (const GgufTensor* c : {L.attn_post_conv, L.ffn_post_conv}) {
+            if (!c || c->n_dims != 2 || c->ne[0] != cfg_.ink_conv_taps || c->ne[1] != n ||
+                c->type != TensorType::F32)
+                return fail("output short-convolution shape/type mismatch");
+        }
+        if (!sliding) {
+            std::snprintf(nm, sizeof(nm), "blk.%u.attn_k_conv_proj.weight", l);
+            if (!bind(gguf_.tensor(nm), L.attn_k_conv_proj, n, kvh * cfg_.ink_conv_taps,
+                      "attn_k_conv_proj"))
+                return false;
+            std::snprintf(nm, sizeof(nm), "blk.%u.attn_v_conv_proj.weight", l);
+            if (!bind(gguf_.tensor(nm), L.attn_v_conv_proj, n, kvh * cfg_.ink_conv_taps,
+                      "attn_v_conv_proj"))
+                return false;
+        }
+
+        // Block mixes. Layer 0 has no stack to mix, so it carries no query; a
+        // sliding layer mixes once for q, k and v, a full one once per input.
+        std::snprintf(nm, sizeof(nm), "blk.%u.attn_res_query.weight", l);
+        if (const GgufTensor* q = gguf_.tensor(nm)) {
+            const u32 nq = static_cast<u32>(q->n_dims >= 2 ? q->ne[1] : 1);
+            if (nq != (sliding ? 1u : 3u)) return fail("attn_res_query row count mismatch");
+            if (!bind(q, L.attn_res_query, n, nq, "attn_res_query")) return false;
+        }
+        std::snprintf(nm, sizeof(nm), "blk.%u.ffn_res_query.weight", l);
+        if (!bind(gguf_.tensor(nm), L.ffn_res_query, n, 1, "ffn_res_query")) return false;
+
+        std::snprintf(nm, sizeof(nm), "blk.%u.ffn_gate_inp.weight", l);
+        if (!bind(gguf_.tensor(nm), L.gate_inp, n, cfg_.n_expert, "ffn_gate_inp")) return false;
+        std::snprintf(nm, sizeof(nm), "blk.%u.exp_probs_b.bias", l);
+        vector_from_tensor(gguf_.tensor(nm), L.exp_probs_b, cfg_.n_expert);
+        if (!L.exp_probs_b) return fail("missing exp_probs_b");
+        std::snprintf(nm, sizeof(nm), "blk.%u.ffn_gate_up_exps.weight", l);
+        L.gate_up_exps = gguf_.tensor(nm);
+        std::snprintf(nm, sizeof(nm), "blk.%u.ffn_down_exps.weight", l);
+        L.down_exps = gguf_.tensor(nm);
+        if (!L.gate_up_exps || !L.down_exps) return fail("missing fused expert tensors");
+        std::snprintf(nm, sizeof(nm), "blk.%u.ffn_gate_up_exps.scale", l);
+        vector_from_tensor(gguf_.tensor(nm), L.gate_up_scale, cfg_.n_expert);
+        std::snprintf(nm, sizeof(nm), "blk.%u.ffn_down_exps.scale", l);
+        vector_from_tensor(gguf_.tensor(nm), L.down_scale, cfg_.n_expert);
+
+        if (l >= cfg_.ink_loop_start && l < cfg_.ink_loop_end) {
+            std::snprintf(nm, sizeof(nm), "blk.%u.loop_msg_query.weight", l);
+            if (!bind(gguf_.tensor(nm), L.loop_msg_query, n, 4, "loop_msg_query")) return false;
+            static const char* kCtrl[4] = {"q", "k", "v", "ffn"};
+            for (u32 j = 0; j < 4; ++j) {
+                std::snprintf(nm, sizeof(nm), "blk.%u.loop_%s_ctrl_down.weight", l, kCtrl[j]);
+                if (!bind(gguf_.tensor(nm), L.loop_ctrl_down[j], 2u * n, cfg_.ink_gate_rank,
+                          "loop_ctrl_down"))
+                    return false;
+                std::snprintf(nm, sizeof(nm), "blk.%u.loop_%s_ctrl_forget.weight", l, kCtrl[j]);
+                if (!bind(gguf_.tensor(nm), L.loop_ctrl_forget[j], cfg_.ink_gate_rank, n,
+                          "loop_ctrl_forget"))
+                    return false;
+                std::snprintf(nm, sizeof(nm), "blk.%u.loop_%s_ctrl_gain.weight", l, kCtrl[j]);
+                if (!bind(gguf_.tensor(nm), L.loop_ctrl_gain[j], cfg_.ink_gate_rank, n,
+                          "loop_ctrl_gain"))
+                    return false;
+            }
+        }
+    }
+    return true;
+}
+
+// softmax over [states..., current] of query . norm(state) / sqrt(n); the mix
+// carries nq rows (3 for a full layer's q/k/v, 4 for the loop's messages).
+void Engine::inkling_mix(const f32* const* states, u32 ns, const f32* current, const Mat& query,
+                         u32 nq, f32* out) {
+    const u32 n = cfg_.n_embd;
+    const u32 total = ns + 1;
+    if (total > kMaxInkStates + 1 || nq == 0) return;
+    const f32* v[kMaxInkStates + 1];
+    f32 inv[kMaxInkStates + 1];
+    for (u32 j = 0; j < ns; ++j) v[j] = states[j];
+    v[ns] = current;
+    const f32 scale = 1.0f / std::sqrt(static_cast<f32>(n));
+    for (u32 j = 0; j < total; ++j) {
+        f32 ss = 0.0f;
+        for (u32 i = 0; i < n; ++i) ss += v[j][i] * v[j][i];
+        inv[j] = 1.0f / std::sqrt(ss / static_cast<f32>(n) + 1e-6f);
+    }
+    const f32* qp = static_cast<const f32*>(query.p);
+    for (u32 q = 0; q < nq; ++q) {
+        const f32* qr = qp + static_cast<u64>(q) * n;
+        f32 score[kMaxInkStates + 1];
+        f32 best = -3.4e38f;
+        for (u32 j = 0; j < total; ++j) {
+            f32 d = 0.0f;
+            for (u32 i = 0; i < n; ++i) d += v[j][i] * qr[i];
+            score[j] = d * inv[j] * scale;
+            if (score[j] > best) best = score[j];
+        }
+        f32 sum = 0.0f;
+        for (u32 j = 0; j < total; ++j) {
+            score[j] = std::exp(score[j] - best);
+            sum += score[j];
+        }
+        f32* o = out + static_cast<u64>(q) * n;
+        std::memset(o, 0, static_cast<u64>(n) * sizeof(f32));
+        for (u32 j = 0; j < total; ++j) {
+            const f32 w = score[j] / sum * inv[j];
+            for (u32 i = 0; i < n; ++i) o[i] += w * v[j][i];
+        }
+    }
+}
+
+// (1 - tanh(forget(g))) x + tanh(gain(g)) message, with
+// g = down(concat(norm(x), norm(message))). Safe when out == x: the norms and
+// the projections all read before the final write.
+void Engine::inkling_message_gate(const f32* x, const f32* message, const Mat& down,
+                                  const Mat& forget, const Mat& gain, f32* out) {
+    const u32 n = cfg_.n_embd;
+    const u32 r = down.rows;
+    f32 ss = 0.0f, sm = 0.0f;
+    for (u32 i = 0; i < n; ++i) {
+        ss += x[i] * x[i];
+        sm += message[i] * message[i];
+    }
+    const f32 ix = 1.0f / std::sqrt(ss / static_cast<f32>(n) + cfg_.rms_eps);
+    const f32 im = 1.0f / std::sqrt(sm / static_cast<f32>(n) + cfg_.rms_eps);
+    for (u32 i = 0; i < n; ++i) {
+        ink_tmp_[i] = x[i] * ix;
+        ink_tmp_[n + i] = message[i] * im;
+    }
+    gemv(down.t, down.p, ink_tmp_, ink_guc_, r, 2u * n);
+    gemv(forget.t, forget.p, ink_guc_, ink_tmp_, n, r);
+    gemv(gain.t, gain.p, ink_guc_, ink_tmp_ + n, n, r);
+    for (u32 i = 0; i < n; ++i) {
+        const f32 f = std::tanh(ink_tmp_[i]);
+        const f32 g = std::tanh(ink_tmp_[n + i]);
+        out[i] = (1.0f - f) * x[i] + g * message[i];
+    }
+}
+
+// Short convolution: the taps' sum plus the row, over sqrt(taps + 1) (over
+// sqrt(2 taps + 1) when the layer adds the projected taps a full layer's k and
+// v carry). `dynamic` holds groups * taps per-row taps, by backward distance.
+void Engine::inkling_conv(u32 app, u32 which, const f32* x, u32 channels, const GgufTensor* taps,
+                          const f32* dynamic, u32 groups, f32* out) {
+    const u32 width = cfg_.ink_conv_taps;
+    const u32 hist = width - 1;
+    f32* h = ink_hist_ + ink_hist_stride(cfg_, app, which);
+    const f32* tw = reinterpret_cast<const f32*>(taps->data);
+    const u32 group = groups ? channels / groups : channels;
+    const f32 denom = std::sqrt(static_cast<f32>(dynamic ? 2 * width + 1 : width + 1));
+    for (u32 c = 0; c < channels; ++c) out[c] = x[c];
+    for (u32 lag = 0; lag < width; ++lag) {
+        const f32* src = lag == 0 ? x : h + static_cast<u64>(hist - lag) * cfg_.n_embd;
+        for (u32 c = 0; c < channels; ++c) {
+            f32 t = tw[static_cast<u64>(c) * width + (width - 1 - lag)];
+            if (dynamic) t += dynamic[(c / group) * width + lag];
+            out[c] += t * src[c];
+        }
+    }
+    for (u32 c = 0; c < channels; ++c) out[c] /= denom;
+    if (hist) {
+        if (hist > 1) std::memmove(h, h + cfg_.n_embd, static_cast<u64>(hist - 1) * cfg_.n_embd * sizeof(f32));
+        std::memcpy(h + static_cast<u64>(hist - 1) * cfg_.n_embd, x,
+                    static_cast<u64>(channels) * sizeof(f32));
+    }
+}
+
+void Engine::inkling_attention(u32 app, u32 pos, u32 window, const f32* q, const f32* rel,
+                               const f32* sinks, f32* ctx) {
+    const u32 heads = cfg_.n_head, kvh = cfg_.n_head_kv, dim = cfg_.n_head_dim;
+    const u32 group = heads / kvh;
+    const u32 rel_len = cfg_.ink_rel_len, extent = cfg_.ink_rel_extent;
+    const u32 first = window && pos + 1 > window ? pos + 1 - window : 0;
+    const u32 nkey = pos + 1 - first;
+    const f32 scale = 1.0f / std::sqrt(static_cast<f32>(dim));
+    parallel_tokens_impl(
+        [&](u32 h) {
+            const u32 kv = h / group;
+            const f32* qh = q + static_cast<u64>(h) * dim;
+            const f32* rh = rel + static_cast<u64>(h) * rel_len;
+            f32* kb = ink_kbuf_ + static_cast<u64>(h) * dim;
+            f32* vb = ink_vbuf_ + static_cast<u64>(h) * dim;
+            f32* sc = ink_scores_ + static_cast<u64>(h) * n_ctx_;
+            f32 best = -3.4e38f;
+            for (u32 j = 0; j < nkey; ++j) {
+                const u32 p = first + j;
+                kv_.load_k(app, p, kv, kb);
+                f32 s = 0.0f;
+                for (u32 d = 0; d < dim; ++d) s += qh[d] * kb[d];
+                s *= scale;
+                const u32 dist = pos - p;
+                if (dist < extent) {
+                    const f32* row = ink_rel_bias_ + static_cast<u64>(dist) * rel_len;
+                    f32 b = 0.0f;
+                    for (u32 t = 0; t < rel_len; ++t) b += rh[t] * row[t];
+                    s += b;
+                }
+                sc[j] = s;
+                if (s > best) best = s;
+            }
+            if (sinks[h] > best) best = sinks[h];
+            f32 total = std::exp(sinks[h] - best);
+            for (u32 j = 0; j < nkey; ++j) {
+                sc[j] = std::exp(sc[j] - best);
+                total += sc[j];
+            }
+            f32* o = ctx + static_cast<u64>(h) * dim;
+            std::memset(o, 0, static_cast<u64>(dim) * sizeof(f32));
+            for (u32 j = 0; j < nkey; ++j) {
+                const f32 w = sc[j] / total;
+                kv_.load_v(app, first + j, kv, vb);
+                for (u32 d = 0; d < dim; ++d) o[d] += w * vb[d];
+            }
+        },
+        heads, pool_);
+}
+
+void Engine::inkling_moe(u32 l, const f32* x, f32* out) {
+    Layer& L = layers_[l];
+    const u32 n = cfg_.n_embd, ne = cfg_.n_expert;
+    gemv(L.gate_inp.t, L.gate_inp.p, x, router_, ne, n);
+    for (u32 e = 0; e < ne; ++e) router_[e] = 1.0f / (1.0f + std::exp(-router_[e]));
+    u32 k = cfg_.n_expert_used;
+    if (k > ne) k = ne;
+    if (k > kMaxRoute) return;
+    std::memset(used_, 0, ne);
+    u32 sel[kMaxRoute];
+    f32 w[kMaxRoute];
+    for (u32 i = 0; i < k; ++i) {
+        f32 best = -3.4e38f;
+        u32 best_id = ne;
+        for (u32 e = 0; e < ne; ++e) {
+            if (used_[e]) continue;
+            const f32 s = router_[e] + L.exp_probs_b[e];
+            if (s > best) {
+                best = s;
+                best_id = e;
+            }
+        }
+        if (best_id >= ne) best_id = 0;
+        used_[best_id] = 1;
+        sel[i] = best_id;
+        w[i] = router_[best_id];
+    }
+    f32 sum = 0.0f;
+    for (u32 i = 0; i < k; ++i) sum += w[i];
+    for (u32 i = 0; i < k; ++i) w[i] = w[i] / (sum + 1e-20f) * cfg_.ink_route_scale;
+
+    const u32 e_ff = static_cast<u32>(L.gate_up_exps->ne[1] / 2);
+    const TensorType tg = L.gate_up_exps->type, td = L.down_exps->type;
+    std::memset(out, 0, static_cast<u64>(n) * sizeof(f32));
+    for (u32 i = 0; i < k; ++i) {
+        const u32 e = sel[i];
+        const u8* wg = store_.acquire(l, e, 0);
+        const u8* wu = store_.acquire(l, e, 1);
+        const u8* wd = store_.acquire(l, e, 2);
+        if (!wg || !wu || !wd) return;
+        const f32 sg = L.gate_up_scale ? L.gate_up_scale[e] : 1.0f;
+        const f32 sd = L.down_scale ? L.down_scale[e] : 1.0f;
+        gemv(tg, wg, x, gu_, e_ff, n);
+        gemv(tg, wu, x, uu_, e_ff, n);
+        const f32 gb = cfg_.ink_gate_beta, ub = cfg_.ink_up_beta;
+        for (u32 j = 0; j < e_ff; ++j) {
+            const f32 g = gu_[j] * sg;
+            const f32 u = uu_[j] * sg;
+            // SITU: 4 tanh(g/4) sigmoid(g) * 25 tanh(u/25)
+            act_[j] = (gb * std::tanh(g / gb) / (1.0f + std::exp(-g))) *
+                      (ub * std::tanh(u / ub));
+        }
+        gemv(td, wd, act_, down_, n, e_ff);
+        const f32 ww = w[i] * sd;
+        for (u32 d = 0; d < n; ++d) out[d] += ww * down_[d];
+    }
+}
+
+bool Engine::inkling_apply(u32 l, u32 app, u32 pos, const f32* messages) {
+    Layer& L = layers_[l];
+    const u32 n = cfg_.n_embd, heads = cfg_.n_head, dim = cfg_.n_head_dim;
+    const u32 kvh = cfg_.n_head_kv, kvd = kvh * dim, qdim = heads * dim;
+    const u32 rel_len = cfg_.ink_rel_len;
+    const bool sliding = cfg_.layer_sliding[l] != 0;
+
+    std::memcpy(ink_in_, x_, static_cast<u64>(n) * sizeof(f32));
+    std::memcpy(ink_in_ + n, x_, static_cast<u64>(n) * sizeof(f32));
+    std::memcpy(ink_in_ + 2u * n, x_, static_cast<u64>(n) * sizeof(f32));
+    ink_rel_bias_ = L.attn_rel_bias;
+    if (L.attn_res_query.p) {
+        const f32* st[kMaxInkStates];
+        const u32 ns = ink_stack_n_;
+        for (u32 i = 0; i < ns; ++i) st[i] = ink_stack_ + static_cast<u64>(i) * n;
+        inkling_mix(st, ns, x_, L.attn_res_query, L.attn_res_query.rows, ink_mix_);
+        if (sliding) {
+            // One mix serves q, k and v; each gets its own copy to gate.
+            for (u32 j = 0; j < 3; ++j)
+                std::memcpy(ink_in_ + static_cast<u64>(j) * n, ink_mix_, static_cast<u64>(n) * sizeof(f32));
+        } else {
+            std::memcpy(ink_in_, ink_mix_, static_cast<u64>(3) * n * sizeof(f32));
+        }
+    }
+    if (messages) {
+        for (u32 j = 0; j < 3; ++j)
+            inkling_message_gate(ink_in_ + static_cast<u64>(j) * n,
+                                 messages + static_cast<u64>(j) * n, L.loop_ctrl_down[j],
+                                 L.loop_ctrl_forget[j], L.loop_ctrl_gain[j],
+                                 ink_in_ + static_cast<u64>(j) * n);
+    }
+    if (sliding) {
+        for (u32 j = 0; j < 3; ++j)
+            kern::rmsnorm(ink_in_ + static_cast<u64>(j) * n, ink_in_ + static_cast<u64>(j) * n,
+                          L.attn_norm, n, cfg_.rms_eps);
+    } else {
+        kern::rmsnorm(ink_in_, ink_in_, L.attn_q_inp_norm, n, cfg_.rms_eps);
+        kern::rmsnorm(ink_in_ + n, ink_in_ + n, L.attn_k_inp_norm, n, cfg_.rms_eps);
+        kern::rmsnorm(ink_in_ + 2u * n, ink_in_ + 2u * n, L.attn_v_inp_norm, n, cfg_.rms_eps);
+    }
+
+    // q: per-head/channel scale, L2 clip per head, then the full layer's
+    // position factor.
+    gemv(L.wq.t, L.wq.p, ink_in_, q_, qdim, n);
+    {
+        const f32* qc = static_cast<const f32*>(L.attn_q_clip.p);
+        for (u32 h = 0; h < heads; ++h) {
+            f32* qh = q_ + static_cast<u64>(h) * dim;
+            const f32* c = qc + static_cast<u64>(h) * dim;
+            f32 ss = 0.0f;
+            for (u32 d = 0; d < dim; ++d) {
+                qh[d] *= c[d];
+                ss += qh[d] * qh[d];
+            }
+            const f32 nrm = std::sqrt(ss);
+            const f32 f = std::min(1.0f, cfg_.ink_qk_clip / (nrm + 1e-6f));
+            if (f < 1.0f)
+                for (u32 d = 0; d < dim; ++d) qh[d] *= f;
+        }
+    }
+    gemv(L.attn_rel.t, L.attn_rel.p, ink_in_, ink_rel_, heads * rel_len, n);
+    {
+        const f32* rc = static_cast<const f32*>(L.attn_rel_clip.p);
+        for (u32 h = 0; h < heads; ++h) {
+            f32* rh = ink_rel_ + static_cast<u64>(h) * rel_len;
+            const f32* c = rc + static_cast<u64>(h) * rel_len;
+            f32 ss = 0.0f;
+            for (u32 t = 0; t < rel_len; ++t) {
+                rh[t] *= c[t];
+                ss += rh[t] * rh[t];
+            }
+            const f32 nrm = std::sqrt(ss);
+            const f32 f = std::min(1.0f, cfg_.ink_rel_clip / (nrm + 1e-6f));
+            if (f < 1.0f)
+                for (u32 t = 0; t < rel_len; ++t) rh[t] *= f;
+        }
+    }
+    gemv(L.attn_sink_proj.t, L.attn_sink_proj.p, ink_in_, ink_sink_, heads, n);
+    if (!sliding && cfg_.ink_log_floor) {
+        const f32 ratio = static_cast<f32>(pos + 1) / static_cast<f32>(cfg_.ink_log_floor);
+        const f32 f = 1.0f + cfg_.ink_log_alpha * std::log(ratio > 1.0f ? ratio : 1.0f);
+        for (u32 i = 0; i < qdim; ++i) q_[i] *= f;
+        for (u32 i = 0; i < heads * rel_len; ++i) ink_rel_[i] *= f;
+    }
+
+    // k and v: project, short-convolve (a full layer adds projected taps), then
+    // L2-clip k and RMS-normalise v without a weight.
+    gemv(L.wk.t, L.wk.p, ink_in_ + n, k_, kvd, n);
+    gemv(L.wv.t, L.wv.p, ink_in_ + 2u * n, v_, kvd, n);
+    if (!sliding) {
+        gemv(L.attn_k_conv_proj.t, L.attn_k_conv_proj.p, ink_in_ + n, ink_msgs_,
+             kvh * cfg_.ink_conv_taps, n);
+        inkling_conv(app, 0, k_, kvd, L.attn_k_conv, ink_msgs_, kvh, attn_);
+        gemv(L.attn_v_conv_proj.t, L.attn_v_conv_proj.p, ink_in_ + 2u * n, ink_msgs_,
+             kvh * cfg_.ink_conv_taps, n);
+        inkling_conv(app, 1, v_, kvd, L.attn_v_conv, ink_msgs_, kvh, proj_);
+    } else {
+        inkling_conv(app, 0, k_, kvd, L.attn_k_conv, nullptr, 0, attn_);
+        inkling_conv(app, 1, v_, kvd, L.attn_v_conv, nullptr, 0, proj_);
+    }
+    for (u32 h = 0; h < kvh; ++h) {
+        f32* kh = attn_ + static_cast<u64>(h) * dim;
+        f32 ss = 0.0f;
+        for (u32 d = 0; d < dim; ++d) ss += kh[d] * kh[d];
+        const f32 nrm = std::sqrt(ss);
+        const f32 f = std::min(1.0f, cfg_.ink_qk_clip / (nrm + 1e-6f));
+        for (u32 d = 0; d < dim; ++d) k_[static_cast<u64>(h) * dim + d] = kh[d] * f;
+        f32* vh = proj_ + static_cast<u64>(h) * dim;
+        f32 sv = 0.0f;
+        for (u32 d = 0; d < dim; ++d) sv += vh[d] * vh[d];
+        const f32 iv = 1.0f / std::sqrt(sv / static_cast<f32>(dim) + cfg_.rms_eps);
+        for (u32 d = 0; d < dim; ++d) v_[static_cast<u64>(h) * dim + d] = vh[d] * iv;
+    }
+    kv_.store(app, pos, k_, v_);
+
+    inkling_attention(app, pos, sliding ? cfg_.n_swa : 0, q_, ink_rel_, ink_sink_, ink_ctx_);
+    gemv(L.attn_gate.t, L.attn_gate.p, ink_in_, ink_gate_, qdim, n);
+    for (u32 i = 0; i < qdim; ++i)
+        ink_ctx_[i] *= 1.0f / (1.0f + std::exp(-ink_gate_[i]));
+    gemv(L.wo.t, L.wo.p, ink_ctx_, proj_, n, qdim);
+    inkling_conv(app, 2, proj_, n, L.attn_post_conv, nullptr, 0, ink_mix_);
+
+    // A layer starting a block pushes its input and passes its attention output
+    // on alone; any other adds it to the input.
+    if (l % cfg_.ink_block == 0) {
+        if (ink_stack_n_ < kMaxInkStates) {
+            std::memcpy(ink_stack_ + static_cast<u64>(ink_stack_n_) * n, x_,
+                        static_cast<u64>(n) * sizeof(f32));
+            ++ink_stack_n_;
+        }
+    } else {
+        for (u32 i = 0; i < n; ++i) ink_mix_[i] += x_[i];
+    }
+
+    {
+        const f32* st[kMaxInkStates];
+        const u32 ns = ink_stack_n_;
+        for (u32 i = 0; i < ns; ++i) st[i] = ink_stack_ + static_cast<u64>(i) * n;
+        f32* ffn_in = ink_in_;
+        inkling_mix(st, ns, ink_mix_, L.ffn_res_query, 1, ffn_in);
+        if (messages)
+            inkling_message_gate(ffn_in, messages + static_cast<u64>(3) * n, L.loop_ctrl_down[3],
+                                 L.loop_ctrl_forget[3], L.loop_ctrl_gain[3], ffn_in);
+        f32* normed = ink_in_ + n;
+        kern::rmsnorm(normed, ffn_in, L.ffn_norm, n, cfg_.rms_eps);
+        inkling_moe(l, normed, moe_out_);
+        inkling_conv(app, 3, moe_out_, n, L.ffn_post_conv, nullptr, 0, down_);
+        for (u32 i = 0; i < n; ++i) x_[i] = ink_mix_[i] + down_[i];
+    }
+    return true;
+}
+
+bool Engine::forward_inkling(u32 token, u32 pos) {
+    if (token >= cfg_.n_vocab) return false;
+    if (pos >= n_ctx_) return false;
+    const u32 n = cfg_.n_embd;
+    const u32 start = cfg_.ink_loop_start, end = cfg_.ink_loop_end, passes = cfg_.ink_passes;
+
+    const u8* row = static_cast<const u8*>(tok_embd_.p) +
+                    static_cast<u64>(token) * tok_embd_.row_bytes();
+    kern::dequant_row(tok_embd_.t, row, x_, n);
+    kern::rmsnorm(x_, x_, static_cast<const f32*>(ink_tok_norm_.p), n, cfg_.rms_eps);
+
+    ink_stack_n_ = 0;
+    u32 app = 0;
+    for (u32 l = 0; l < start; ++l)
+        if (!inkling_apply(l, app++, pos, nullptr)) return false;
+    std::memcpy(ink_hold_, x_, static_cast<u64>(n) * sizeof(f32));
+    const u32 pre_n = ink_stack_n_;
+    std::memcpy(ink_pre_, ink_stack_, static_cast<u64>(pre_n) * n * sizeof(f32));
+
+    u32 bank_n = 0;
+    for (u32 p = 0; p < passes; ++p) {
+        if (p) {
+            // The previous pass's bank: its block states after the loop's first
+            // (the prelude's output is the same every pass) and its output row.
+            bank_n = ink_stack_n_ > pre_n + 1 ? ink_stack_n_ - (pre_n + 1) : 0;
+            if (bank_n > kMaxInkStates) bank_n = kMaxInkStates;
+            std::memcpy(ink_bank_, ink_stack_ + static_cast<u64>(pre_n + 1) * n,
+                        static_cast<u64>(bank_n) * n * sizeof(f32));
+            std::memcpy(ink_prev_, x_, static_cast<u64>(n) * sizeof(f32));
+            std::memcpy(x_, ink_hold_, static_cast<u64>(n) * sizeof(f32));
+            std::memcpy(ink_stack_, ink_pre_, static_cast<u64>(pre_n) * n * sizeof(f32));
+            ink_stack_n_ = pre_n;
+        }
+        for (u32 l = start; l < end; ++l) {
+            const f32* msgs = nullptr;
+            if (p) {
+                // The messages mix the bank's block states with the previous
+                // pass's output row; the row being fed here is not a state.
+                const f32* st[kMaxInkStates];
+                for (u32 i = 0; i < bank_n; ++i) st[i] = ink_bank_ + static_cast<u64>(i) * n;
+                inkling_mix(st, bank_n, ink_prev_, layers_[l].loop_msg_query, 4, ink_msgs_);
+                msgs = ink_msgs_;
+            }
+            if (!inkling_apply(l, app++, pos, msgs)) return false;
+        }
+    }
+    for (u32 l = end; l < cfg_.n_layer; ++l)
+        if (!inkling_apply(l, app++, pos, nullptr)) return false;
+
+    {
+        const f32* st[kMaxInkStates];
+        const u32 ns = ink_stack_n_;
+        for (u32 i = 0; i < ns; ++i) st[i] = ink_stack_ + static_cast<u64>(i) * n;
+        inkling_mix(st, ns, x_, ink_out_res_query_, 1, xb_);
+    }
+    kern::rmsnorm(xb_, xb_, out_norm_, n, cfg_.rms_eps);
+    if (want_logits_) {
+        const u32 real = cfg_.n_vocab_real ? cfg_.n_vocab_real : cfg_.n_vocab;
+        gemv(out_w_.t, out_w_.p, xb_, logits_, real, n);
+        const f32 cap = cfg_.final_logit_softcapping;
+        for (u32 i = 0; i < real; ++i) {
+            if (cap > 0.0f) logits_[i] = cap * std::tanh(logits_[i] / cap);
+        }
+        // The padded rows past the real vocabulary are never logits: a sampler
+        // that saw them could emit a token the model cannot produce.
+        for (u32 i = real; i < cfg_.n_vocab; ++i) logits_[i] = -3.4e38f;
+    }
+    ++stats_.tokens;
+    ++pos_;
+    return true;
+}
+
 // Batched dense FFN: X[nt x n_embd] -> swiglu -> down -> X. Mirrors the dense
 // branch of moe() but token-major. Returns false for non-dense layers.
 bool Engine::forward_batch_dense_ffn(const Layer& L, u32 layer, u32 nt, u32 pos0) {
@@ -3451,7 +4131,9 @@ bool Engine::forward_qwen35_batch(const u32* ids, u32 nt, u32 pos0) {
 bool Engine::forward_batch(const u32* ids, u32 nt, u32 pos0) {
     if (cfg_.is_qwen4exp) return false;  // no batch path yet
     if (cfg_.is_qwen35) return forward_qwen35_batch(ids, nt, pos0);
-    if (cfg_.is_mla || cfg_.is_gemma4 || cfg_.is_nemotron_h)
+    // inkling2_loop applies 48 layer-passes per token over a stateful block
+    // stack, so there is no batched path: prefill falls back to per token.
+    if (cfg_.is_mla || cfg_.is_gemma4 || cfg_.is_nemotron_h || cfg_.is_inkling)
         return false;  // no batch path yet
     if (nt == 0 || nt > prefill_batch_max_ || pos0 + nt > n_ctx_) return false;
     const u32 hd = cfg_.n_head_dim;
@@ -3547,6 +4229,7 @@ bool Engine::forward_batch(const u32* ids, u32 nt, u32 pos0) {
 bool Engine::forward(u32 token, u32 pos) {
     if (cfg_.is_mla) return forward_mla(token, pos);
     if (cfg_.is_gemma4) return forward_gemma4(token, pos);
+    if (cfg_.is_inkling) return forward_inkling(token, pos);
     // Before qwen35: a qwen4exp model sets is_qwen35 for its metadata, but its
     // blocks normalise through hc_attn_norm/hc_ffn_norm, so the qwen35 forward
     // would read unbound tensors.

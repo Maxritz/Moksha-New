@@ -21,7 +21,8 @@ namespace {
 // two tables disjoint.
 const char* kSupported[] = {"llama", "mistral",  "mistral3", "qwen2",   "qwen3",   "qwen2moe",
                            "qwen3moe", "mixtral", "olmoe", "gpt-oss", "deepseek2", "qwen35",
-                           "qwen35moe", "nemotron_h", "bitnet", "gemma4", "gptoss_moe"};
+                           "qwen35moe", "nemotron_h", "bitnet", "gemma4", "gptoss_moe",
+                           "inkling2_loop"};
 
 struct ArchRequirement {
     const char* arch;
@@ -267,6 +268,94 @@ bool arch_resolve(const GgufFile& g, ModelConfig* cfg, char* err, u64 err_len) {
         }
         // Scratch/binding use the maximum geometry.
         cfg->n_head_dim = std::max(cfg->n_head_dim, cfg->n_head_dim_swa);
+        return true;
+    }
+
+    // inkling2_loop (Inkling-2-Mini). No RoPE: a relative bias table carries
+    // position. The middle layers run `loop.count` times under one set of
+    // weights, and a block-mix stack replaces the plain residual stream, so the
+    // generic llama-style binding below would read tensors this layout lacks.
+    if (std::strcmp(a, "inkling2_loop") == 0) {
+        cfg->is_inkling = true;
+        arch_u32(g, a, "vocab_size_unpadded", &cfg->n_vocab_real);
+        arch_u32(g, a, "attn_res.block_size", &cfg->ink_block);
+        arch_u32(g, a, "loop.start", &cfg->ink_loop_start);
+        arch_u32(g, a, "loop.end", &cfg->ink_loop_end);
+        arch_u32(g, a, "loop.count", &cfg->ink_passes);
+        arch_u32(g, a, "loop.gate_rank", &cfg->ink_gate_rank);
+        arch_u32(g, a, "attention.relative_length", &cfg->ink_rel_len);
+        arch_u32(g, a, "attention.relative_extent", &cfg->ink_rel_extent);
+        arch_u32(g, a, "shortconv.l_cache", &cfg->ink_conv_taps);
+        // The generic path reads this after the family blocks; this one returns
+        // before it, so the sliding window is read here.
+        arch_u32(g, a, "attention.sliding_window", &cfg->n_swa);
+        arch_u32(g, a, "attention.log_scale_floor", &cfg->ink_log_floor);
+        arch_f32(g, a, "attention.qk_clip", &cfg->ink_qk_clip);
+        arch_f32(g, a, "attention.relative_clip", &cfg->ink_rel_clip);
+        arch_f32(g, a, "attention.log_scale_alpha", &cfg->ink_log_alpha);
+        arch_f32(g, a, "expert_weights_scale", &cfg->ink_route_scale);
+        arch_f32(g, a, "activation.situ_beta", &cfg->ink_gate_beta);
+        arch_f32(g, a, "activation.situ_linear_beta", &cfg->ink_up_beta);
+        if (arch_f32(g, a, "final_logit_softcapping", &cfg->final_logit_softcapping) &&
+            cfg->final_logit_softcapping <= 0.0f)
+            cfg->final_logit_softcapping = 0.0f;
+        // The token table and the head are padded past the real vocabulary, and
+        // the token list carries only the real rows: size the head from the
+        // tensor so the padded rows are addressable, and score only the real
+        // ones (n_vocab_real) in the forward.
+        if (const GgufTensor* ow = g.tensor("output.weight")) {
+            if (ow->n_dims >= 2 && ow->ne[1] > cfg->n_vocab) cfg->n_vocab = static_cast<u32>(ow->ne[1]);
+        }
+        if (!cfg->n_vocab_real) cfg->n_vocab_real = cfg->n_vocab;
+        if (cfg->n_vocab_real > cfg->n_vocab) cfg->n_vocab_real = cfg->n_vocab;
+        if (cfg->ink_rel_extent == 0) cfg->ink_rel_extent = cfg->ink_rel_len;
+        if (cfg->ink_route_scale <= 0.0f) cfg->ink_route_scale = 1.0f;
+        if (cfg->ink_gate_beta <= 0.0f) cfg->ink_gate_beta = 4.0f;
+        if (cfg->ink_up_beta <= 0.0f) cfg->ink_up_beta = 25.0f;
+        if (cfg->ink_block == 0 || cfg->ink_passes < 1 || cfg->ink_rel_len == 0 ||
+            cfg->ink_conv_taps < 1 || !cfg->n_swa || cfg->ink_gate_rank == 0)
+            return fail("missing loop/relative-bias/short-convolution geometry", nullptr);
+        if (cfg->ink_loop_start == 0 || cfg->ink_loop_start >= cfg->ink_loop_end ||
+            cfg->ink_loop_end > cfg->n_layer)
+            return fail("loop span is empty or outside the decoder", nullptr);
+        if (cfg->ink_loop_start % cfg->ink_block || cfg->ink_loop_end % cfg->ink_block)
+            return fail("the loop does not span whole blocks", nullptr);
+        if (cfg->ink_rel_extent < cfg->ink_rel_len)
+            return fail("relative bias table is narrower than a row", nullptr);
+        // One head dimension, no RoPE, one head count: the forward implements
+        // exactly this, so refuse any other geometry instead of guessing.
+        if (cfg->n_head == 0) return fail("missing head_count", nullptr);
+        if (const GgufTensor* q = g.tensor("blk.0.attn_q.weight")) {
+            if (q->n_dims >= 2 && q->ne[1] % cfg->n_head == 0)
+                cfg->n_head_dim = static_cast<u32>(q->ne[1] / cfg->n_head);
+        }
+        if (cfg->n_head_dim == 0) cfg->n_head_dim = cfg->n_embd / cfg->n_head;
+        if (cfg->n_head_kv == 0) cfg->n_head_kv = cfg->n_head;
+        if (cfg->n_head_kv > cfg->n_head || cfg->n_head % cfg->n_head_kv != 0)
+            return fail("head_count_kv does not divide head_count", nullptr);
+        if (cfg->n_ff == 0 || cfg->n_expert == 0) return fail("missing expert geometry", nullptr);
+        if (cfg->n_expert_used == 0) cfg->n_expert_used = 1;
+        if (cfg->n_expert_used > cfg->n_expert) cfg->n_expert_used = cfg->n_expert;
+        if (cfg->n_expert_used > kMaxRoute) return fail("expert_used_count exceeds the maximum", nullptr);
+        cfg->experts_packed = true;  // fused ffn_gate_up_exps + ffn_down_exps
+        cfg->has_output_weight = g.tensor("output.weight") != nullptr;
+        char key[160];
+        std::snprintf(key, sizeof(key), "%s.attention.sliding_window_pattern", a);
+        const GgufKv* pat = g.kv(key);
+        if (!pat || pat->value.type != GGUF_ARRAY || pat->value.arr_count < cfg->n_layer)
+            return fail("sliding_window_pattern does not name every layer", nullptr);
+        const u8* p = static_cast<const u8*>(pat->value.arr_data);
+        for (u32 l = 0; l < cfg->n_layer; ++l) cfg->layer_sliding[l] = p[l] ? 1 : 0;
+        // Block states a single token can stack: every push, counted across all
+        // passes so the worst case fits (the forward restores the prelude's
+        // stack each pass, so this is an over-estimate by construction).
+        u32 states = 0;
+        for (u32 l = 0; l < cfg->n_layer; ++l) {
+            if (l % cfg->ink_block) continue;
+            states += (l >= cfg->ink_loop_start && l < cfg->ink_loop_end) ? cfg->ink_passes : 1;
+        }
+        if (states > 32) return fail("block stack deeper than the forward supports", nullptr);
+        cfg->ink_states = states ? states : 1;
         return true;
     }
 

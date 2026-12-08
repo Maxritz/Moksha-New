@@ -96,6 +96,28 @@ struct ModelConfig {
     u32 n_rot_swa = 0;          // sliding-window rope dims
     f32 rope_theta_swa = 0.0f;  // sliding-window rope base
     f32 final_logit_softcapping = 0.0f;
+    // inkling2_loop (Inkling-2-Mini): a block-mix residual stack, weight-tied
+    // loop passes that restart from the prelude and take messages from the
+    // previous pass, and attention with a relative bias instead of RoPE.
+    bool is_inkling = false;
+    u32 n_vocab_real = 0;      // vocab_size_unpadded: the rows the head scores
+    u32 ink_block = 0;         // attn_res.block_size
+    u32 ink_loop_start = 0;    // loop.start
+    u32 ink_loop_end = 0;      // loop.end
+    u32 ink_passes = 1;        // loop.count
+    u32 ink_gate_rank = 0;     // loop.gate_rank (message gate width)
+    u32 ink_rel_len = 0;       // attention.relative_length
+    u32 ink_rel_extent = 0;    // attention.relative_extent (bias table rows)
+    u32 ink_conv_taps = 0;     // shortconv.l_cache
+    u32 ink_states = 0;        // block states one token can stack
+    f32 ink_qk_clip = 0.0f;
+    f32 ink_rel_clip = 0.0f;
+    u32 ink_log_floor = 0;     // attention.log_scale_floor
+    f32 ink_log_alpha = 0.0f;
+    f32 ink_route_scale = 1.0f;
+    f32 ink_gate_beta = 4.0f;
+    f32 ink_up_beta = 25.0f;
+    u8 layer_sliding[kMaxLayers] = {};  // 1 = sliding-window application
 };
 
 bool arch_supported(const char* arch);
