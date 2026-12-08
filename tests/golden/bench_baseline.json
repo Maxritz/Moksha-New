@@ -21,8 +21,8 @@
       ],
       "env": "MOKSHA_BENCH_LLAMA32_1B",
       "recorded_with": "./build-cmake/moksha_bench.exe",
-      "prefill_tok_s": 186.83,
-      "decode_tok_s": 21.05,
+      "prefill_tok_s": 193.03,
+      "decode_tok_s": 21.27,
       "arena_mb": 268.0,
       "kv_mb": 128.0,
       "rss_mb": 1556.1,
@@ -30,7 +30,10 @@
       "evictions": 0,
       "peak_rss_mb": 1556.6,
       "fp": "7a3ffe34b5fdc34b",
-      "fpn": "c6fd03fc0b12f443"
+      "fpn": "c6fd03fc0b12f443",
+      "peak_commit_mb": 396.6,
+      "faults_per_token": 2119.6,
+      "page_faults": 406971
     },
     {
       "name": "llama32-1b-q4_0",
@@ -45,16 +48,19 @@
       ],
       "env": "MOKSHA_BENCH_LLAMA32_Q4_0",
       "recorded_with": "./build-cmake/moksha_bench.exe",
-      "prefill_tok_s": 160.41,
-      "decode_tok_s": 32.33,
+      "prefill_tok_s": 162.27,
+      "decode_tok_s": 32.89,
       "arena_mb": 268.0,
       "kv_mb": 128.0,
-      "rss_mb": 967.5,
+      "rss_mb": 967.6,
       "loads": 0,
       "evictions": 0,
-      "peak_rss_mb": 967.5,
+      "peak_rss_mb": 967.6,
       "fp": "1ba699164961ba45",
-      "fpn": "19dba27afc0d6090"
+      "fpn": "19dba27afc0d6090",
+      "peak_commit_mb": 395.8,
+      "faults_per_token": 1316.8,
+      "page_faults": 252834
     },
     {
       "name": "llama32-1b-q4_0-t1",
@@ -70,8 +76,8 @@
       "env": "MOKSHA_BENCH_LLAMA32_Q4_0_T1",
       "same_fp_as": "llama32-1b-q4_0",
       "recorded_with": "./build-cmake/moksha_bench.exe",
-      "prefill_tok_s": 25.81,
-      "decode_tok_s": 14.23,
+      "prefill_tok_s": 25.62,
+      "decode_tok_s": 14.39,
       "arena_mb": 266.8,
       "kv_mb": 128.0,
       "rss_mb": 965.8,
@@ -79,7 +85,10 @@
       "evictions": 0,
       "peak_rss_mb": 965.8,
       "fp": "1ba699164961ba45",
-      "fpn": "19dba27afc0d6090"
+      "fpn": "19dba27afc0d6090",
+      "peak_commit_mb": 394.5,
+      "faults_per_token": 1309.9,
+      "page_faults": 251497
     },
     {
       "name": "llama32-1b-q4_0-t4",
@@ -95,8 +104,8 @@
       "env": "MOKSHA_BENCH_LLAMA32_Q4_0_T4",
       "same_fp_as": "llama32-1b-q4_0",
       "recorded_with": "./build-cmake/moksha_bench.exe",
-      "prefill_tok_s": 87.83,
-      "decode_tok_s": 29.94,
+      "prefill_tok_s": 89.71,
+      "decode_tok_s": 30.03,
       "arena_mb": 267.0,
       "kv_mb": 128.0,
       "rss_mb": 966.4,
@@ -104,7 +113,10 @@
       "evictions": 0,
       "peak_rss_mb": 966.7,
       "fp": "1ba699164961ba45",
-      "fpn": "19dba27afc0d6090"
+      "fpn": "19dba27afc0d6090",
+      "peak_commit_mb": 394.8,
+      "faults_per_token": 1314.2,
+      "page_faults": 252325
     },
     {
       "name": "llama32-1b-q4_1",
@@ -119,8 +131,8 @@
       ],
       "env": "MOKSHA_BENCH_LLAMA32_Q4_1",
       "recorded_with": "./build-cmake/moksha_bench.exe",
-      "prefill_tok_s": 147.1,
-      "decode_tok_s": 30.22,
+      "prefill_tok_s": 153.0,
+      "decode_tok_s": 30.87,
       "arena_mb": 268.0,
       "kv_mb": 128.0,
       "rss_mb": 1040.9,
@@ -128,7 +140,10 @@
       "evictions": 0,
       "peak_rss_mb": 1041.2,
       "fp": "71015ccab79bc2c8",
-      "fpn": "09a5efb15ff626bb"
+      "fpn": "09a5efb15ff626bb",
+      "peak_commit_mb": 395.8,
+      "faults_per_token": 1415.3,
+      "page_faults": 271736
     },
     {
       "name": "llama32-1b-q5_0",
@@ -143,8 +158,8 @@
       ],
       "env": "MOKSHA_BENCH_LLAMA32_Q5_0",
       "recorded_with": "./build-cmake/moksha_bench.exe",
-      "prefill_tok_s": 72.45,
-      "decode_tok_s": 27.99,
+      "prefill_tok_s": 71.52,
+      "decode_tok_s": 28.27,
       "arena_mb": 268.0,
       "kv_mb": 128.0,
       "rss_mb": 1114.5,
@@ -152,7 +167,10 @@
       "evictions": 0,
       "peak_rss_mb": 1114.8,
       "fp": "f115c238b864498d",
-      "fpn": "6c38d4cbf2e587ae"
+      "fpn": "6c38d4cbf2e587ae",
+      "peak_commit_mb": 395.9,
+      "faults_per_token": 1515.6,
+      "page_faults": 290990
     },
     {
       "name": "llama32-1b-q5_1",
@@ -167,7 +185,7 @@
       ],
       "env": "MOKSHA_BENCH_LLAMA32_Q5_1",
       "recorded_with": "./build-cmake/moksha_bench.exe",
-      "prefill_tok_s": 69.12,
+      "prefill_tok_s": 69.06,
       "decode_tok_s": 26.18,
       "arena_mb": 268.0,
       "kv_mb": 128.0,
@@ -176,7 +194,10 @@
       "evictions": 0,
       "peak_rss_mb": 1188.6,
       "fp": "db503b2bae4e890c",
-      "fpn": "fd02f5563010ffe5"
+      "fpn": "fd02f5563010ffe5",
+      "peak_commit_mb": 396.1,
+      "faults_per_token": 1614.0,
+      "page_faults": 309884
     },
     {
       "name": "minicpm5-1b-q8_0",
@@ -191,16 +212,19 @@
       ],
       "env": "MOKSHA_BENCH_MINICPM5_1B",
       "recorded_with": "./build-cmake/moksha_bench.exe",
-      "prefill_tok_s": 253.49,
-      "decode_tok_s": 26.47,
+      "prefill_tok_s": 260.35,
+      "decode_tok_s": 26.42,
       "arena_mb": 201.6,
       "kv_mb": 96.0,
-      "rss_mb": 1112.5,
+      "rss_mb": 1112.2,
       "loads": 0,
       "evictions": 0,
-      "peak_rss_mb": 1112.5,
+      "peak_rss_mb": 1112.6,
       "fp": "660ee1fdc1d79ae4",
-      "fpn": "8b5a262fedceceb2"
+      "fpn": "8b5a262fedceceb2",
+      "peak_commit_mb": 321.2,
+      "faults_per_token": 1518.0,
+      "page_faults": 291455
     },
     {
       "name": "gigabatem-7b-q8_0",
@@ -212,17 +236,20 @@
         "4"
       ],
       "env": "MOKSHA_BENCH_GIGABATEM_7B",
-      "prefill_tok_s": 11.09,
-      "decode_tok_s": 4.48,
+      "prefill_tok_s": 11.18,
+      "decode_tok_s": 4.65,
       "arena_mb": 1044.8,
       "kv_mb": 512.0,
       "fp": "703ad002250a4457",
       "recorded_with": "./build-cmake/moksha_bench.exe",
-      "peak_rss_mb": 8242.6,
-      "rss_mb": 8242.6,
+      "peak_rss_mb": 8242.5,
+      "rss_mb": 8242.5,
       "loads": 0,
       "evictions": 0,
-      "fpn": "d9a810fa5182a314"
+      "fpn": "d9a810fa5182a314",
+      "peak_commit_mb": 1210.7,
+      "faults_per_token": 126006.1,
+      "page_faults": 2142103
     },
     {
       "name": "gigabatem-7b-q8_0-kvq4-4k",
@@ -236,16 +263,19 @@
       ],
       "env": "MOKSHA_BENCH_GIGABATEM_7B",
       "recorded_with": "./build-cmake/moksha_bench.exe",
-      "prefill_tok_s": 10.52,
-      "decode_tok_s": 4.33,
+      "prefill_tok_s": 11.06,
+      "decode_tok_s": 4.67,
       "arena_mb": 164.8,
       "kv_mb": 72.0,
-      "rss_mb": 7362.5,
-      "peak_rss_mb": 7362.5,
+      "rss_mb": 7362.6,
+      "peak_rss_mb": 7362.6,
       "fp": "0c771bcadc0ed498",
       "loads": 0,
       "evictions": 0,
-      "fpn": "888b996eae002a1b"
+      "fpn": "888b996eae002a1b",
+      "peak_commit_mb": 329.0,
+      "faults_per_token": 112734.1,
+      "page_faults": 1916479
     },
     {
       "name": "gigabatem-7b-q8_0-kvq4-32k",
@@ -262,8 +292,8 @@
       "env": "MOKSHA_BENCH_GIGABATEM_7B",
       "recorded_with": "./build-cmake/moksha_bench.exe",
       "same_fp_as": "gigabatem-7b-q8_0-kvq4-4k",
-      "prefill_tok_s": 10.72,
-      "decode_tok_s": 4.39,
+      "prefill_tok_s": 11.14,
+      "decode_tok_s": 4.65,
       "arena_mb": 1181.6,
       "kv_mb": 576.0,
       "rss_mb": 8371.3,
@@ -271,7 +301,10 @@
       "fp": "0c771bcadc0ed498",
       "loads": 0,
       "evictions": 0,
-      "fpn": "888b996eae002a1b"
+      "fpn": "888b996eae002a1b",
+      "peak_commit_mb": 1340.7,
+      "faults_per_token": 127969.2,
+      "page_faults": 2175477
     },
     {
       "name": "gigabatem-7b-q8_0-ctx8k",
@@ -287,8 +320,8 @@
       "env": "MOKSHA_BENCH_GIGABATEM_7B",
       "recorded_with": "./build-cmake/moksha_bench.exe",
       "same_fp_as": "gigabatem-7b-q8_0",
-      "prefill_tok_s": 11.04,
-      "decode_tok_s": 4.59,
+      "prefill_tok_s": 11.06,
+      "decode_tok_s": 4.69,
       "arena_mb": 2070.1,
       "kv_mb": 1024.0,
       "rss_mb": 9266.8,
@@ -296,7 +329,10 @@
       "fp": "703ad002250a4457",
       "loads": 0,
       "evictions": 0,
-      "fpn": "d9a810fa5182a314"
+      "fpn": "d9a810fa5182a314",
+      "peak_commit_mb": 2236.9,
+      "faults_per_token": 141448.2,
+      "page_faults": 2404619
     },
     {
       "name": "kquant-q4_k_m",
@@ -311,16 +347,19 @@
       ],
       "env": "MOKSHA_BENCH_KQUANT_Q4KM",
       "recorded_with": "./build-cmake/moksha_bench.exe",
-      "prefill_tok_s": 112.36,
-      "decode_tok_s": 23.77,
+      "prefill_tok_s": 113.24,
+      "decode_tok_s": 23.93,
       "arena_mb": 236.5,
       "kv_mb": 112.0,
-      "rss_mb": 1197.2,
+      "rss_mb": 1197.1,
       "loads": 0,
       "evictions": 0,
-      "peak_rss_mb": 1197.5,
+      "peak_rss_mb": 1197.6,
       "fp": "bd2f49b95d806f3c",
-      "fpn": "320eb0a91a0c4cc5"
+      "fpn": "320eb0a91a0c4cc5",
+      "peak_commit_mb": 362.7,
+      "faults_per_token": 1652.4,
+      "page_faults": 317260
     },
     {
       "name": "tiny-moe-q8_0",
@@ -336,16 +375,19 @@
       "env": "MOKSHA_BENCH_TINY_MOE",
       "recorded_with": "./build-cmake/moksha_bench.exe",
       "decode_tol": 0.3,
-      "prefill_tok_s": 199.32,
-      "decode_tok_s": 182.21,
+      "prefill_tok_s": 207.39,
+      "decode_tok_s": 182.96,
       "arena_mb": 148.0,
       "kv_mb": 72.0,
-      "rss_mb": 298.3,
+      "rss_mb": 298.2,
       "loads": 18432,
       "evictions": 0,
-      "peak_rss_mb": 298.3,
+      "peak_rss_mb": 298.2,
       "fp": "66514aa4a6bdfc7f",
-      "fpn": "177dd0cc6e0d11b4"
+      "fpn": "177dd0cc6e0d11b4",
+      "peak_commit_mb": 274.5,
+      "faults_per_token": 309.8,
+      "page_faults": 79302
     },
     {
       "name": "tiny-moe-q8_0-paged",
@@ -366,16 +408,19 @@
       "recorded_with": "./build-cmake/moksha_bench.exe",
       "decode_tol": 0.3,
       "same_fp_as": "tiny-moe-q8_0",
-      "prefill_tok_s": 211.08,
-      "decode_tok_s": 185.93,
+      "prefill_tok_s": 217.61,
+      "decode_tok_s": 187.3,
       "arena_mb": 262.8,
       "kv_mb": 72.0,
-      "rss_mb": 298.6,
+      "rss_mb": 298.7,
       "loads": 24,
       "evictions": 0,
       "peak_rss_mb": 298.7,
       "fp": "66514aa4a6bdfc7f",
-      "fpn": "177dd0cc6e0d11b4"
+      "fpn": "177dd0cc6e0d11b4",
+      "peak_commit_mb": 370.3,
+      "faults_per_token": 307.8,
+      "page_faults": 78785
     },
     {
       "name": "tiny-moe-q8_0-t1",
@@ -391,8 +436,8 @@
       "env": "MOKSHA_BENCH_TINY_MOE_T1",
       "same_fp_as": "tiny-moe-q8_0",
       "recorded_with": "./build-cmake/moksha_bench.exe",
-      "prefill_tok_s": 93.34,
-      "decode_tok_s": 80.18,
+      "prefill_tok_s": 94.52,
+      "decode_tok_s": 82.82,
       "arena_mb": 147.8,
       "kv_mb": 72.0,
       "rss_mb": 297.1,
@@ -400,7 +445,10 @@
       "evictions": 0,
       "peak_rss_mb": 297.2,
       "fp": "66514aa4a6bdfc7f",
-      "fpn": "177dd0cc6e0d11b4"
+      "fpn": "177dd0cc6e0d11b4",
+      "peak_commit_mb": 273.6,
+      "faults_per_token": 310.0,
+      "page_faults": 79358
     },
     {
       "name": "tiny-moe-q8_0-paged-s8",
@@ -420,16 +468,19 @@
       "env": "MOKSHA_BENCH_TINY_MOE_PAGED_S8",
       "same_fp_as": "tiny-moe-q8_0",
       "recorded_with": "./build-cmake/moksha_bench.exe",
-      "prefill_tok_s": 42.16,
-      "decode_tok_s": 40.36,
+      "prefill_tok_s": 41.51,
+      "decode_tok_s": 40.13,
       "arena_mb": 186.3,
       "kv_mb": 72.0,
-      "rss_mb": 221.5,
+      "rss_mb": 221.4,
       "loads": 6144,
       "evictions": 6136,
       "peak_rss_mb": 221.5,
       "fp": "66514aa4a6bdfc7f",
-      "fpn": "177dd0cc6e0d11b4"
+      "fpn": "177dd0cc6e0d11b4",
+      "peak_commit_mb": 293.6,
+      "faults_per_token": 231.9,
+      "page_faults": 59359
     },
     {
       "name": "tinyllama-moe-q2_k",
@@ -444,8 +495,8 @@
       ],
       "env": "MOKSHA_BENCH_TINYLLAMA_Q2K",
       "recorded_with": "./build-cmake/moksha_bench.exe",
-      "prefill_tok_s": 31.13,
-      "decode_tok_s": 28.07,
+      "prefill_tok_s": 31.2,
+      "decode_tok_s": 28.33,
       "arena_mb": 98.7,
       "kv_mb": 44.0,
       "rss_mb": 1267.2,
@@ -453,7 +504,10 @@
       "evictions": 0,
       "peak_rss_mb": 1267.2,
       "fp": "a37bbe1b2a11e9a7",
-      "fpn": "de42a4499c5ecce2"
+      "fpn": "de42a4499c5ecce2",
+      "peak_commit_mb": 276.6,
+      "faults_per_token": 1744.3,
+      "page_faults": 334900
     },
     {
       "name": "gigabatem-7b-q8_0-8kpf",
@@ -471,17 +525,20 @@
         "8192"
       ],
       "note": "real 8192-token prefill: attention over the full context, not just the ring",
-      "prefill_tok_s": 12.96,
+      "prefill_tok_s": 13.87,
       "decode_tok_s": 0.0,
       "arena_mb": 2070.1,
       "kv_mb": 1024.0,
-      "rss_mb": 9281.0,
+      "rss_mb": 9281.3,
       "loads": 0,
       "evictions": 0,
-      "peak_rss_mb": 9281.0,
+      "peak_rss_mb": 9281.3,
       "fp": "a3f3ea766b4cea26",
       "recorded_with": "./build-cmake/moksha_bench.exe",
-      "fpn": "b7e65823e9178b3c"
+      "fpn": "b7e65823e9178b3c",
+      "peak_commit_mb": 2237.0,
+      "faults_per_token": 294.5,
+      "page_faults": 2412266
     },
     {
       "name": "gigabatem-7b-q8_0-kvq4-8kpf",
@@ -500,7 +557,7 @@
         "--kvq4"
       ],
       "note": "real 8192-token prefill: attention over the full context, not just the ring",
-      "prefill_tok_s": 12.26,
+      "prefill_tok_s": 13.57,
       "decode_tok_s": 0.0,
       "arena_mb": 310.1,
       "kv_mb": 144.0,
@@ -510,7 +567,77 @@
       "peak_rss_mb": 7521.0,
       "fp": "2570f7fcc7644a38",
       "recorded_with": "./build-cmake/moksha_bench.exe",
-      "fpn": "c40a8d636674a416"
+      "fpn": "c40a8d636674a416",
+      "peak_commit_mb": 473.6,
+      "faults_per_token": 239.4,
+      "page_faults": 1961384
+    },
+    {
+      "name": "gigabatem-7b-q8_0-kvq4-32k-trim",
+      "profile": "pressured",
+      "pressure": {
+        "trim_ms": 100,
+        "trims": 40
+      },
+      "model": "H:/OLLAMA-Models/GGUF/GIGABATEMAN-7B.Q8_0.gguf",
+      "args": [
+        "--threads",
+        "16",
+        "--steps",
+        "128",
+        "--ctx",
+        "32768",
+        "--kvq4"
+      ],
+      "note": "resident set discarded every 100 ms: the 16 GB box that cannot hold the run",
+      "arena_mb": 1181.6,
+      "kv_mb": 576.0,
+      "rss_mb": 4983.3,
+      "loads": 0,
+      "evictions": 0,
+      "peak_rss_mb": 7209.2,
+      "recorded_with": "./build-cmake/moksha_bench.exe",
+      "prefill_tok_s": 10.8,
+      "decode_tok_s": 1.52,
+      "peak_commit_mb": 1340.7,
+      "faults_per_token": 1089264.1,
+      "page_faults": 153586236,
+      "fp": "bdb1188624e54544",
+      "fpn": "88747ee0955fef7e"
+    },
+    {
+      "name": "gigabatem-7b-q8_0-32k-trim",
+      "profile": "pressured",
+      "pressure": {
+        "trim_ms": 100,
+        "trims": 40
+      },
+      "model": "H:/OLLAMA-Models/GGUF/GIGABATEMAN-7B.Q8_0.gguf",
+      "args": [
+        "--threads",
+        "16",
+        "--steps",
+        "128",
+        "--ctx",
+        "32768"
+      ],
+      "note": "resident set discarded every 100 ms: the 16 GB box that cannot hold the run",
+      "arena_mb": 8221.6,
+      "kv_mb": 4096.0,
+      "rss_mb": 5664.6,
+      "loads": 0,
+      "evictions": 0,
+      "peak_rss_mb": 7228.0,
+      "recorded_with": "./build-cmake/moksha_bench.exe",
+      "commit_budget_mb": null,
+      "prefill_tok_s": 10.0,
+      "decode_tok_s": 1.48,
+      "peak_commit_mb": 8394.5,
+      "faults_per_token": 1095132.2,
+      "page_faults": 154413637,
+      "fp": "a65627a611fa68b5",
+      "fpn": "72615af6e40f0de5"
     }
-  ]
+  ],
+  "commit_budget_mb": 8192
 }
