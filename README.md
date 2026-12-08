@@ -240,6 +240,18 @@ along with `[spec blocks]` and `[draft split]`.
 | context row 0 = anchor **before** the block | required | not one of the block's own rows |
 | `markov_w2` re-packed to Q8_0 in RAM (51.9 MiB, 0.2 s at load) | unchanged | Markov phase 46 → 33 ms/block; 546 proposals, per-slot counts identical |
 
+**Past the sliding window.** The drafter's layers attend with `|q-k| < 1025` and a
+per-query window, where upstream instead lets the whole block share the anchor's
+mask row (`block_uniform`). Measured on a 1432-token prompt, so every drafted slot
+sits at positions 1432–1560, past the window, against the same text truncated to
+368 tokens as an in-window control: **75/378 proposals accepted (19.8%, slot 1
+32/54) past the window vs 64/448 (14.3%, slot 1 39/64) in-window** — no decay, so
+`block_uniform` stays unimplemented and the per-query window is kept. Deeper slots
+past the window are thin (32, 17, 11, 6, 4, 3 tries), so slot 1 and the totals are
+the load-bearing numbers there. The cost does grow with the window: the block
+phase is 49 ms in-window on that text and 86 ms once attention spans 1025+ keys
+(draft 100 → 139 ms/block, decode 299 → 329 ms/token).
+
 The rope order and the anchor norm are fixed at the measured-best setting, so
 there are no switches to turn. `Engine::reset()` (including the CLI's `/reset`)
 drops the draft context rows along with the target KV, so a reset starts a fresh

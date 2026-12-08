@@ -438,8 +438,11 @@ void Dflash::run_layer(u32 l, u32 pos0) {
     }
 
     // Non-causal attention over [context, block]; sliding layers keep a
-    // symmetric window around the query. (Upstream shares the anchor's mask row
-    // across the block, which only differs past n_swa committed positions.)
+    // symmetric window around the query, so a block row sees up to block_size-1
+    // positions more recent than the anchor. Upstream instead shares the
+    // anchor's mask row across the block (`block_uniform`); measured past the
+    // window both are equal within noise and this one is not worse, so the
+    // fresher per-query window is kept (numbers in the README).
     const f32* ck = ctx_k_[l].data();
     const f32* cv = ctx_v_[l].data();
     for (u32 r = 0; r < rows; ++r) {

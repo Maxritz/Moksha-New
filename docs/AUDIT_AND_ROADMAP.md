@@ -464,6 +464,14 @@ identified.
 Code prompts 51–57%, prose 14%. The upstream card reports 65%/36% on two
 prompts; this drafter reproduces that range on code but not on open prose.
 
+**Past the sliding window** (closes the `block_uniform` question): on a
+1432-token prompt every drafted slot sits at positions 1432–1560, past the 1025
+window, and acceptance there was 75/378 (19.8%, slot 1 32/54) against 64/448
+(14.3%, slot 1 39/64) for the same text truncated to 368 tokens. No decay, so the
+per-query window stays and upstream's anchor-row sharing is not implemented.
+What does grow is cost: the block phase goes 49 → 86 ms because attention spans
+1025+ keys for every block row, which is the real long-context cost here.
+
 **Cost** (same box, 32 threads): draft block 82 ms = block 29 + LM head 19 +
 Markov 33; 417 ms before the head/block batching, 104 ms before the rope
 cos/sin table was hoisted and masked scores skipped, 94 ms before `markov_w2`
