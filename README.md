@@ -243,9 +243,12 @@ proposals are bit-identical to the single-threaded path.
 re-read 251 MiB of Q8_0 weights per block, and that cost used to be written here
 as "30 ms, ≈8 GB/s" — read as a kernel problem. It was two other things. First,
 the first block of every process pays the drafter's demand faults: counted with
-`GetProcessMemoryInfo`, block 1 takes **67,063** page faults where blocks 2–4 take
-1–82, and costs 91.5 ms against 46.7 ms for the next block — its 21 projections
-run at 6.0–6.4 GB/s against 20–31 for every later block. That one-off was
+`GetProcessMemoryInfo` around `draft_propose`, block 1 takes **67,073–67,187**
+page faults across two processes where blocks 2–4 take 1–82, and costs 90.7–92.5 ms
+against 45.1–48.1 ms for the next block — its 21 projections run at 6.0–6.4 GB/s
+against 20–31 for every later block. 67 k matches the drafter's 251 MiB of weights
+in 4 KiB pages (64.3 k), and at ~0.66 µs per fault the pages resolve out of the
+page cache rather than from disk, so the cost is populating the mapping, not I/O. That one-off was
 averaged into the figure. Second, the multi-row GEMM
 (`matmul_q8_0_batch_rows`) tiled tokens four at a time, so a block of
 `block_size` = 8 walked every weight row **twice**: the kernel issued 2× the bytes

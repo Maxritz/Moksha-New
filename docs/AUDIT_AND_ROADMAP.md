@@ -561,10 +561,13 @@ and the box's 40.2 GB/s ceiling.
 **The drafter's projection pass: measured, fixed (1.17× on the block, 1.4× per
 projection).** The "≈8 GB/s" that
 used to sit here was two artifacts. The first block of a process pays demand
-faults on the drafter's mappings — counted: 67,063 page faults on block 1
-against 1–82 on blocks 2–4, 91.5 ms against 46.7 ms for the same block warm —
-which makes its 21 projections run at 6.0–6.4 GB/s against 20–31 for later
-blocks, and that one-off was averaged in. And
+faults on the drafter's mappings — counted with GetProcessMemoryInfo around
+draft_propose: 67,073 and 67,187 page faults on block 1 in two processes, 1–82
+on blocks 2–4, 90.7–92.5 ms against 45.1–48.1 ms for the same block on its second
+call — which makes its 21 projections run at 6.0–6.4 GB/s against 20–31 for later
+blocks, and that one-off was averaged in. 67 k is the drafter's 251 MiB of weights
+in 4 KiB pages (64.3 k); at ~0.66 µs per fault they are soft faults served from
+the page cache, so the cost is first-touch page-table population, not disk reads. And
 `matmul_q8_0_batch_rows` tiled tokens four at a time, so `block_size` = 8 walked
 every weight row twice — 2× issued bytes for one useful pass, sitting on the
 40 GB/s DRAM ceiling at ~21 GB/s of useful read. The Q8_0 emitter now has an
