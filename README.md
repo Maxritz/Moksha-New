@@ -274,9 +274,9 @@ the same 20.5 GB/s as four read from DRAM (20.2), so the wide-column case is
 load-throughput-bound with DRAM idle. The sweep's narrowest rows read above the
 box's 40 GB/s streaming ceiling for the same reason -- a two-matrix replay leaves
 one 21.5 MiB matrix in L3 -- so those rows measure a cached replay, not a
-weight-streaming rate, and none of them is cited as evidence here. The 1.4× is therefore a **per-projection
-figure for the narrow-column ops only** — 0.72–0.95 ms — while the block average
-is 1.17×. Dense prefill keeps the 4-token tile above
+weight-streaming rate, and none of them is cited as evidence here. The 1.4× is
+therefore a **per-projection figure for the narrow-column ops only** — 0.72–0.95 ms
+— while the block average is 1.17×. Dense prefill keeps the 4-token tile above
 `nt` = 8, so a wider prompt takes exactly the path the old build took — 4
 alternating runs on a 67-token Llama-3.2-1B Q8_0 prompt put it at 157.4 vs 153.5
 tok/s, inside the ~5% run spread. Tiling 8 at every width is what the rule avoids:
