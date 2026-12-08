@@ -50,7 +50,7 @@ namespace {
 
 void usage() {
     std::fputs(
-        "usage: memcap_run [--commit-mb N] [--trim-ms N] [--label TEXT] -- exe [args...]\n",
+        "usage: memcap_run [--commit-mb N] [--trim-ms N] [--trims N] [--label TEXT] -- exe [args...]\n",
         stderr);
     std::fputs(
         "  --commit-mb N  hard commit limit; allocation past it fails\n",
@@ -83,7 +83,7 @@ unsigned long long now_us() {
 }  // namespace
 
 int main(int argc, char** argv) {
-    unsigned long long commit_mb = 0, trim_ms = 0;
+    unsigned long long commit_mb = 0, trim_ms = 0, max_trims = 0;
     const char* label = "";
     int i = 1;
     for (; i < argc; ++i) {
@@ -92,6 +92,8 @@ int main(int argc, char** argv) {
             commit_mb = std::strtoull(argv[++i], nullptr, 10);
         } else if (std::strcmp(argv[i], "--trim-ms") == 0 && i + 1 < argc) {
             trim_ms = std::strtoull(argv[++i], nullptr, 10);
+        } else if (std::strcmp(argv[i], "--trims") == 0 && i + 1 < argc) {
+            max_trims = std::strtoull(argv[++i], nullptr, 10);
         } else if (std::strcmp(argv[i], "--label") == 0 && i + 1 < argc) {
             label = argv[++i];
         } else {
@@ -158,7 +160,15 @@ int main(int argc, char** argv) {
         // Drop the resident set on a timer for as long as the child lives. The
         // child's own mapped weights are what gets evicted, so this is the cost
         // of a laptop that cannot keep the model in RAM.
+        // --trims fixes how many times the set is dropped, so two runs of the
+        // same command do the same amount of eviction work. Left at 0 it trims
+        // for the child's whole life, and the count then depends on how long
+        // each EmptyWorkingSet takes -- which is what made fault counts noisy.
         for (;;) {
+            if (max_trims && trims >= max_trims) {
+                WaitForSingleObject(pi.hProcess, INFINITE);
+                break;
+            }
             if (WaitForSingleObject(pi.hProcess, static_cast<DWORD>(trim_ms)) != WAIT_TIMEOUT) break;
             if (EmptyWorkingSet(pi.hProcess)) ++trims;
         }
@@ -184,6 +194,7 @@ int main(int argc, char** argv) {
 
     std::printf("memcap: label=%s commit_cap_mb=%llu trim_ms=%llu trims=%llu\n",
                 label[0] ? label : "-", commit_mb, trim_ms, trims);
+    std::printf("memcap: trims_cap=%llu\n", max_trims);
     std::printf("memcap: exit=%lu elapsed_s=%.2f peak_commit_mb=%.1f peak_ws_mb=%.1f "
                 "page_faults=%llu\n",
                 static_cast<unsigned long>(child_exit), elapsed_us / 1e6,

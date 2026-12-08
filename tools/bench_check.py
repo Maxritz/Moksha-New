@@ -72,14 +72,41 @@ def resolve_model(entry):
     return entry.get("model", ""), None
 
 
-def run_once(bench, model, args, timeout):
+def run_once(bench, model, args, timeout, memcap=None, trim_ms=0, trims=0):
+    """Run the bench once. With trim_ms, it runs inside memcap_run so its pages
+    are discarded every trim_ms and the fault count is real, not theoretical."""
     cmd = [bench, "--model", model] + list(args)
+    # With no --trim-ms the harness imposes nothing; it is there to report the
+    # child's peak commit and page faults, which the bench itself cannot see.
+    if memcap:
+        cmd = [memcap, "--label", "pressured" if trim_ms else "resident"]
+        if trim_ms:
+            cmd += ["--trim-ms", str(trim_ms)]
+        if trims:
+            cmd += ["--trims", str(trims)]
+        cmd += ["--", bench, "--model", model] + list(args)
     try:
         proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
     except subprocess.TimeoutExpired:
         return None, f"timed out after {timeout}s"
     except OSError as exc:
         return None, f"cannot run {bench}: {exc}"
+    # Token counts for the fault-per-token rate: the bench prints them in prose.
+    tokens = 0
+    faults = 0
+    commit = 0.0
+    for line in (proc.stdout or "").splitlines():
+        st = line.strip()
+        if st.startswith("prefill ") and " tokens " in st:
+            tokens += int(st.split()[1])
+        elif st.startswith("decode ") and " tokens " in st:
+            tokens += int(st.split()[1])
+        elif st.startswith("memcap:") and "page_faults=" in st:
+            for f in st.split():
+                if f.startswith("page_faults="):
+                    faults = int(f.split("=", 1)[1])
+                elif f.startswith("peak_commit_mb="):
+                    commit = float(f.split("=", 1)[1])
     # The bench prints one JSON object as its last line; take the last one that
     # parses and carries the fields we gate on.
     for line in reversed((proc.stdout or "").splitlines()):
@@ -91,6 +118,10 @@ def run_once(bench, model, args, timeout):
         except ValueError:
             continue
         if "prefill_tok_s" in obj:
+            if memcap:
+                obj["page_faults"] = faults
+                obj["peak_commit_mb"] = round(commit, 1)
+                obj["faults_per_token"] = round(faults / tokens, 1) if tokens else None
             return obj, None
     tail = ((proc.stderr or "").strip().splitlines() or ["(no stderr)"])[-1]
     return None, f"no bench JSON on stdout (exit {proc.returncode}): {tail}"
@@ -115,8 +146,12 @@ def main():
     ap.add_argument("--prefill-tol", type=float, default=None)
     ap.add_argument("--mem-tol", type=float, default=None)
     ap.add_argument("--only", default=None, help="substring filter on entry name")
-    ap.add_argument("--profile", default="short", choices=["short", "long"],
-                    help="which entries to run; 'long' is the real 8K-prefill path")
+    ap.add_argument("--memcap", default=None,
+                    help="memcap_run binary for the pressured profile "
+                         "(default: memcap_run next to --bench)")
+    ap.add_argument("--profile", default="short", choices=["short", "long", "pressured"],
+                    help="which entries to run: short (default), long (real 8K "
+                         "prefill), pressured (memcap_run trimming)")
     args = ap.parse_args()
 
     if not os.path.isfile(args.baseline):
@@ -132,6 +167,13 @@ def main():
         defaults["prefill_tol"] = args.prefill_tol
     if args.mem_tol is not None:
         defaults["mem_tol"] = args.mem_tol
+
+    if not args.memcap:
+        sibling = os.path.join(os.path.dirname(os.path.abspath(args.bench)),
+                               "memcap_run.exe")
+        args.memcap = sibling if os.path.isfile(sibling) else None
+    if args.profile == "pressured" and not args.memcap:
+        sys.exit("error: the pressured profile needs memcap_run (pass --memcap PATH)")
 
     entries = doc.get("entries") or []
     if args.only:
@@ -173,8 +215,11 @@ def main():
         err = None
         for _ in range(max(1, args.reps)):
             # A real 8K prefill takes minutes, so an entry may raise its own limit.
+            pres = e.get("pressure") or {}
             obj, err = run_once(args.bench, model, e.get("args", []),
-                                e.get("timeout_s", args.timeout))
+                                e.get("timeout_s", args.timeout),
+                                memcap=args.memcap, trim_ms=int(pres.get("trim_ms", 0)),
+                                trims=int(pres.get("trims", 0)))
             if err:
                 break
             reps.append(obj)
@@ -201,6 +246,11 @@ def main():
         # this is the only number in which a paged store's savings can appear.
         rss_end = max(round(float(r.get("rss_mb", 0.0)), 1) for r in reps)
         # Store activity, for proving an entry claiming paging actually paged.
+        # Eviction cost. Faults per token is the gateable form: total faults
+        # scale with run length, the rate does not.
+        fpt = max(float(r.get("faults_per_token") or 0.0) for r in reps)
+        commit_peak = max(float(r.get("peak_commit_mb") or 0.0) for r in reps)
+        page_faults = max(int(r.get("page_faults") or 0) for r in reps)
         loads = max(int(r.get("loads", 0) or 0) for r in reps)
         evictions = max(int(r.get("evictions", 0) or 0) for r in reps)
 
@@ -219,6 +269,10 @@ def main():
             e["arena_mb"] = round(max(arenas), 1)
             e["kv_mb"] = round(max(kvs), 1)
             e["rss_mb"] = rss_end
+            if args.memcap:
+                e["peak_commit_mb"] = round(commit_peak, 1)
+                e["faults_per_token"] = round(fpt, 1)
+                e["page_faults"] = page_faults
             e["loads"] = loads
             e["evictions"] = evictions
             e["peak_rss_mb"] = rss_peak
@@ -290,20 +344,20 @@ def main():
             if not ok:
                 failures += 1
 
-        def gate_budget(limit, actual, waived=False):
+        def gate_budget(limit, actual, waived=False, label="budget"):
             """Upper bound from the declared RAM claim, independent of baseline.
             Negative delta = spare headroom, positive = past the budget."""
             nonlocal failures
             if limit is None:
                 why = "waived for this entry" if waived else "no budget declared"
-                print(f"{name:28} {'budget':9} {'(none)':>10} {'':>10} {'':>8}  ok ({why})")
+                print(f"{name:28} {label:9} {'(none)':>10} {'':>10} {'':>8}  ok ({why})")
                 return
             if not actual:
-                print(f"{name:28} {'budget':9} {limit:10.1f} {'(unmeasured)':>10} {'':>8}  "
-                      f"SKIP (no peak RSS; see the row above)")
+                print(f"{name:28} {label:9} {limit:10.1f} {'(unmeasured)':>10} {'':>8}  "
+                      f"SKIP (nothing measured for it)")
                 return
             ok = actual <= limit
-            print(f"{name:28} {'budget':9} {limit:10.1f} {actual:10.1f} "
+            print(f"{name:28} {label:9} {limit:10.1f} {actual:10.1f} "
                   f"{pct(actual, limit):+7.1f}%  {'ok' if ok else 'FAIL (over RAM budget)'}")
             if not ok:
                 failures += 1
@@ -345,14 +399,36 @@ def main():
         if not det_ok:
             failures += 1
 
+        if args.memcap:
+            # Peak commit: what a smaller machine actually dies on (the arena
+            # reservation fails). Drift ceiling, plus its own absolute claim.
+            gate_ceiling("commit_mb", commit_peak, e.get("peak_commit_mb"), tol_rss)
+            if "commit_budget_mb" in e:
+                cbudget, cwaived = e.get("commit_budget_mb"), e.get("commit_budget_mb") is None
+            else:
+                cbudget, cwaived = doc.get("commit_budget_mb"), False
+            gate_budget(cbudget, commit_peak, cwaived, label="commit")
+            # Layout regressions move this while RSS stays put.
+            gate_ceiling("faults/tok", fpt, e.get("faults_per_token"),
+                         defaults["decode_tol"])
         gate("fp", next(iter(fps)), e.get("fp"), 0.0, exact=True)
         # The numeric fingerprint: which numbers moved, not just that a bit did.
         gate("fpn", next(iter(fpns)), e.get("fpn"), 0.0, exact=True)
         gate_mem("arena_mb", max(arenas), e.get("arena_mb"), tol_mem)
         gate_mem("kv_mb", max(kvs), e.get("kv_mb"), tol_mem)
-        gate_ceiling("rss_mb", rss_end, e.get("rss_mb"), tol_rss)
-        gate_ceiling("peak_rss_mb", rss_peak, e.get("peak_rss_mb"), tol_rss)
-        gate_budget(budget, rss_peak, budget_waived)
+        if not e.get("pressure"):
+            gate_ceiling("rss_mb", rss_end, e.get("rss_mb"), tol_rss)
+        else:
+            print(f"{name:28} {'rss_mb':9} {'n/a':>10} {rss_end:10.1f} {'':>8}  "
+                  f"not gated (trimmed: this is the post-flush residue)")
+        if not e.get("pressure"):
+            gate_ceiling("peak_rss_mb", rss_peak, e.get("peak_rss_mb"), tol_rss)
+            gate_budget(budget, rss_peak, budget_waived)
+        else:
+            # Same reason as rss_mb: a trimmed peak is a high-water mark between
+            # flushes, and the budget claim is about a resident run.
+            print(f"{name:28} {'peak_rss':9} {'n/a':>10} {rss_peak:10.1f} {'':>8}  "
+                  f"peak/budget not gated (trimmed)")
         gate_paging(e.get("expect_paging", "paged" in name), loads, evictions)
         gate("decode", decode, e.get("decode_tok_s"), tol_decode)
         gate("prefill", prefill, e.get("prefill_tok_s"), tol_prefill)
