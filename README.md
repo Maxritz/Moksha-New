@@ -101,9 +101,12 @@ ctest --test-dir build --output-on-failure
 Two gates need a model and report themselves as skipped (exit 77) without one:
 `test_logits_ref` compares per-position distributions against a llama.cpp dump
 (`MOKSHA_LOGITS_MODEL`, `MOKSHA_LOGITS_GOLDEN`), and `test_spec_identity` runs the
-CLI twice at temperature 0 and requires `--spec` to emit exactly the tokens plain
-greedy decode emits (`MOKSHA_TEST_MODEL`, `MOKSHA_TEST_DRAFTER`). Neither can pass
-vacuously.
+CLI twice at temperature 0 and requires `--spec` to commit exactly the token ids
+plain greedy decode commits — taken from the `[ids]` line the CLI prints when
+`MOKSHA_DUMP_IDS` is set, not from the decoded text, because two different ids can
+decode to the same bytes. Set `MOKSHA_TEST_MODEL`/`MOKSHA_TEST_DRAFTER` in the
+environment or pass `-DMOKSHA_TEST_MODEL=… -DMOKSHA_TEST_DRAFTER=…` once at
+configure time to get it into `ctest`. Neither gate can pass vacuously.
 
 On Windows the same commands work with MinGW-w64 (or MSYS2) in `PATH`:
 `make` emits `*.exe` and links the C++ runtime statically, and CMake needs a

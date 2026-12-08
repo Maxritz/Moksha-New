@@ -20,6 +20,7 @@
 #include <cstring>
 #include <filesystem>
 #include <string>
+#include <vector>
 
 #if defined(_WIN32)
 #define popen _popen
@@ -53,6 +54,35 @@ std::string run_command(const std::string& cmd) {
 // including) the "  memory ..." banner line is dropped, as are lines starting
 // with '['. Returns empty if the banner never appeared, which means the run
 // failed before decoding and must not read as "both sides empty, so equal".
+// The token sequence itself comes from the CLI's "[ids] ..." line, which it
+// prints when MOKSHA_DUMP_IDS is set. Comparing ids rather than bytes is the
+// actual invariant: two different ids can decode to identical text, so a text
+// comparison alone can pass a sequence that is not the greedy one.
+std::vector<unsigned long> token_ids(const std::string& out) {
+    std::vector<unsigned long> ids;
+    size_t i = 0;
+    while (i < out.size()) {
+        size_t j = out.find('\n', i);
+        if (j == std::string::npos) j = out.size();
+        if (out.compare(i, 5, "[ids]") == 0) {
+            const char* p = out.c_str() + i + 5;
+            const char* end = out.c_str() + j;
+            while (p < end) {
+                char* q = nullptr;
+                const unsigned long v = std::strtoul(p, &q, 10);
+                if (q == p) {
+                    ++p;
+                    continue;
+                }
+                ids.push_back(v);
+                p = q;
+            }
+        }
+        i = j + 1;
+    }
+    return ids;
+}
+
 std::string decoded_text(const std::string& out) {
     std::string text;
     bool past_banner = false;
@@ -104,10 +134,15 @@ int main(int argc, char** argv) {
     // first quote and tries to run "build-cmake" as the program.
     const auto quote = [](const std::string& s) { return std::string("\"") + s + "\""; };
     const std::string cli_abs = std::filesystem::absolute(cli, ec).string();
+#if defined(_WIN32)
+    const std::string env_prefix = "set MOKSHA_DUMP_IDS=1 && ";
+#else
+    const std::string env_prefix = "MOKSHA_DUMP_IDS=1 ";
+#endif
     const auto make_cmd = [&](const std::string& extra) {
-        return "\"" + quote(cli_abs) + " --model " + quote(model) + " --bake 4 --threads 32 --tokens " +
-               std::to_string(kTokens) + " --temp 0 --seed 1 --prompt " + quote(kPrompt) + extra +
-               " 2>&1\"";
+        return "\"" + env_prefix + quote(cli_abs) + " --model " + quote(model) +
+               " --bake 4 --threads 32 --tokens " + std::to_string(kTokens) +
+               " --temp 0 --seed 1 --prompt " + quote(kPrompt) + extra + " 2>&1\"";
     };
     std::printf("spec identity gate: %d greedy tokens, prompt \"%s\"\n", kTokens, kPrompt);
 
@@ -116,7 +151,10 @@ int main(int argc, char** argv) {
 
     const std::string plain = decoded_text(plain_out);
     const std::string spec = decoded_text(spec_out);
-    std::printf("plain decode: %zu chars, --spec: %zu chars\n", plain.size(), spec.size());
+    const std::vector<unsigned long> plain_ids = token_ids(plain_out);
+    const std::vector<unsigned long> spec_ids = token_ids(spec_out);
+    std::printf("plain decode: %zu tokens, %zu chars | --spec: %zu tokens, %zu chars\n",
+                plain_ids.size(), plain.size(), spec_ids.size(), spec.size());
 
     if (plain.size() < 32) {
         std::printf("FAIL: plain greedy decode produced no text (run failed before decoding)\n");
@@ -128,21 +166,59 @@ int main(int argc, char** argv) {
         report("--spec", spec_out);
         return kFail;
     }
+    // No id line means the run never reached the emitter (or the dump hook was
+    // removed): fail rather than fall back to text and pass vacuously.
+    if (plain_ids.empty() || spec_ids.empty()) {
+        std::printf("FAIL: no [ids] line (plain %zu ids, --spec %zu ids); the id dump hook is "
+                    "missing, so the sequences cannot be compared\n",
+                    plain_ids.size(), spec_ids.size());
+        report("plain", plain_out);
+        report("--spec", spec_out);
+        return kFail;
+    }
 
-    if (plain == spec) {
-        std::printf("spec identity: PASSED (--spec output is identical to plain greedy decode)\n");
+    size_t first_diff = 0;
+    while (first_diff < plain_ids.size() && first_diff < spec_ids.size() &&
+           plain_ids[first_diff] == spec_ids[first_diff])
+        ++first_diff;
+    const bool ids_equal = first_diff == plain_ids.size() && first_diff == spec_ids.size();
+
+    if (ids_equal && plain == spec) {
+        std::printf("spec identity: PASSED (%zu tokens identical to plain greedy decode)\n",
+                    plain_ids.size());
         return 0;
     }
-
-    // Name the first divergent line so a failure points at the token that moved.
-    size_t i = 0, line_no = 1;
-    while (i < plain.size() && i < spec.size() && plain[i] == spec[i]) {
-        if (plain[i] == '\n') ++line_no;
-        ++i;
+    if (ids_equal) {
+        std::printf("FAIL: same %zu token ids but different decoded text, so the tokenizer or "
+                    "detokenizer is nondeterministic\n",
+                    plain_ids.size());
+    } else {
+        std::printf("FAIL: token sequences diverge at index %zu of %zu/%zu\n", first_diff,
+                    plain_ids.size(), spec_ids.size());
+        const size_t from = first_diff > 3 ? first_diff - 3 : 0;
+        std::printf("  plain: ");
+        for (size_t k = from; k < plain_ids.size() && k < from + 8; ++k)
+            std::printf("%lu ", plain_ids[k]);
+        std::printf("\n  --spec: ");
+        for (size_t k = from; k < spec_ids.size() && k < from + 8; ++k)
+            std::printf("%lu ", spec_ids[k]);
+        std::printf("\n");
     }
-    std::printf("FAIL: outputs diverge at line %zu (offset %zu)\n", line_no, i);
-    std::printf("  plain: %s\n", plain.substr(i, 120).c_str());
-    std::printf("  --spec: %s\n", spec.substr(i, 120).c_str());
+
+    // When the ids agree but the bytes do not, name the first divergent line so a
+    // failure points at the text that moved. (When the ids diverge the id report
+    // above is the useful one; a second, text-level diff of the same run only
+    // repeats it.)
+    if (ids_equal) {
+        size_t i = 0, line_no = 1;
+        while (i < plain.size() && i < spec.size() && plain[i] == spec[i]) {
+            if (plain[i] == '\n') ++line_no;
+            ++i;
+        }
+        std::printf("text diverges at line %zu (offset %zu)\n", line_no, i);
+        std::printf("  plain: %s\n", plain.substr(i, 120).c_str());
+        std::printf("  --spec: %s\n", spec.substr(i, 120).c_str());
+    }
     report("plain", plain_out);
     report("--spec", spec_out);
     return kFail;

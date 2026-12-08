@@ -90,7 +90,16 @@ set_tests_properties(test_logits_ref PROPERTIES SKIP_RETURN_CODE 77)
 # model plus a drafter: without them it prints SKIP and exits 77.
 add_executable(test_spec_identity tests/test_spec_identity.cpp)
 target_link_libraries(test_spec_identity PRIVATE moksha moksha_internal)
-add_test(NAME test_spec_identity COMMAND test_spec_identity $<TARGET_FILE:moksha_cli>)
+# Configure once (-DMOKSHA_TEST_MODEL=... -DMOKSHA_TEST_DRAFTER=...) to make the
+# gate run as part of ctest; otherwise it reports SKIP and exits 77.
+set(MOKSHA_TEST_MODEL "" CACHE FILEPATH "GGUF target model for model-gated tests")
+set(MOKSHA_TEST_DRAFTER "" CACHE FILEPATH "GGUF drafter for the --spec identity gate")
+if(MOKSHA_TEST_MODEL AND MOKSHA_TEST_DRAFTER)
+  add_test(NAME test_spec_identity
+           COMMAND test_spec_identity $<TARGET_FILE:moksha_cli> ${MOKSHA_TEST_MODEL} ${MOKSHA_TEST_DRAFTER})
+else()
+  add_test(NAME test_spec_identity COMMAND test_spec_identity $<TARGET_FILE:moksha_cli>)
+endif()
 set_tests_properties(test_spec_identity PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 600)
 
 # The pool stress is the regression gate for the dispatch deadlock: a lost

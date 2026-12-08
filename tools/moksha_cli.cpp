@@ -293,6 +293,19 @@ int inspect_file(const char* path) {
     return 0;
 }
 
+// Test hook: with MOKSHA_DUMP_IDS set, each generate/speculate run appends one
+// "[ids] n n n" line holding the committed token ids, so tests/test_spec_identity
+// can compare sequences exactly instead of comparing decoded text (two different
+// ids can decode to the same bytes). The line starts with '[', which is how the
+// harness already separates statistics from generated text, so it never leaks
+// into the completion.
+void dump_ids(const std::vector<moksha::u32>& ids) {
+    if (!std::getenv("MOKSHA_DUMP_IDS")) return;
+    std::printf("[ids]");
+    for (moksha::u32 t : ids) std::printf(" %u", t);
+    std::printf("\n");
+}
+
 bool generate(moksha::Engine& e, moksha::Sampler& s, const std::string& prompt, int max_tokens,
               bool stream, const std::string& id_arg) {
     const moksha::Tokenizer& tok = e.tokenizer();
@@ -327,10 +340,12 @@ bool generate(moksha::Engine& e, moksha::Sampler& s, const std::string& prompt, 
     const f64 t0 = moksha::now_s();
     int emitted = 0;
     char buf[256];
+    std::vector<moksha::u32> emitted_ids;
     for (int i = 0; i < max_tokens; ++i) {
         if (e.position() >= e.n_ctx()) break;
         const moksha::u32 next = s.pick(e.logits(), e.vocab());
         if (tok.is_eog(next)) break;
+        emitted_ids.push_back(next);
         const moksha::u64 len = tok.decode_token(next, buf, sizeof(buf));
         if (stream && len) {
             std::fwrite(buf, 1, static_cast<size_t>(len), stdout);
@@ -346,6 +361,7 @@ bool generate(moksha::Engine& e, moksha::Sampler& s, const std::string& prompt, 
                     static_cast<double>(emitted) / dt,
                     1000.0 * dt / static_cast<double>(emitted));
     }
+    dump_ids(emitted_ids);
     if (n > 0 && tp1 > tp0)
         std::printf("[prefill %u tok | %.2f tok/s | %.1f ms/token]\n", n,
                     static_cast<double>(n) / (tp1 - tp0),
@@ -387,7 +403,9 @@ bool speculate(moksha::Engine& e, moksha::Sampler& s, const std::string& prompt,
     f64 draft_s = 0.0;
     int emitted = 0;
     char buf[256];
+    std::vector<moksha::u32> emitted_ids;
     auto emit = [&](moksha::u32 t) {
+        emitted_ids.push_back(t);
         const moksha::u64 len = tok.decode_token(t, buf, sizeof(buf));
         if (stream && len) {
             std::fwrite(buf, 1, static_cast<size_t>(len), stdout);
@@ -457,6 +475,7 @@ bool speculate(moksha::Engine& e, moksha::Sampler& s, const std::string& prompt,
         std::printf(" %u:%u/%u", k + 1, slot_hit[k], slot_try[k]);
     }
     std::printf("\n");
+    dump_ids(emitted_ids);
     if (n > 0 && tp1 > tp0)
         std::printf("[prefill %u tok | %.2f tok/s | %.1f ms/token]\n", n,
                     static_cast<double>(n) / (tp1 - tp0),
