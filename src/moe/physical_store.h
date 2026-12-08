@@ -13,6 +13,10 @@
 #define MOKSHA_MOE_PHYSICAL_STORE_H
 
 #include <atomic>
+#include <condition_variable>
+#include <mutex>
+#include <thread>
+#include <vector>
 
 #include "core/arena.h"
 #include "core/threadpool.h"
@@ -53,6 +57,11 @@ struct StoreStats {
 
 class PhysicalStore {
   public:
+    PhysicalStore() = default;
+    PhysicalStore(const PhysicalStore&) = delete;
+    PhysicalStore& operator=(const PhysicalStore&) = delete;
+    ~PhysicalStore();
+
     bool init(const GgufFile& g, const ExpertIndex& idx, Arena& arena, const StoreConfig& cfg,
               char* err, u64 err_len);
     void reset();
@@ -64,7 +73,16 @@ class PhysicalStore {
     void pin(u32 layer, u32 expert);
     void unpin(u32 layer, u32 expert);
     // Warms the given experts for a layer, reading across `pool` workers.
+    // Synchronous: the caller waits for the bytes.
     void prefetch(u32 layer, const u32* experts, u32 n, ThreadPool* pool);
+    // Warms a layer off the critical path: the extents are read into a scratch
+    // buffer by a dedicated I/O thread, which populates the OS file cache while
+    // the caller computes the current layer. Advisory and cache-only -- it never
+    // allocates, evicts or aliases a slot, so it cannot change a result. If a
+    // read does not finish first the miss simply costs what it costs today.
+    // Copy mode only; resident/zero-copy modes warm through page advice instead.
+    void warm_async(u32 layer, const u32* experts, u32 n);
+    u64 warm_bytes() const { return warm_bytes_.load(); }
     // Declares the experts layer `layer` is about to need. Calls for the same
     // layer accumulate; a new layer replaces the set. Advisory and cache-only:
     // it can change which slots are evicted, never what a forward pass computes.
@@ -118,6 +136,21 @@ class PhysicalStore {
     u64 slot_bytes_ = 0;
     u64 part_off_[kExpertParts] = {0, 0, 0};
     StoreStats stats_{};
+
+    // Async warm worker (see warm_async). One request in flight is enough: the
+    // next layer can only be predicted once per layer, and a newer prediction
+    // supersedes an older one that has not started yet.
+    void io_loop();
+    std::thread io_;
+    std::mutex io_mu_;
+    std::condition_variable io_cv_;
+    bool io_quit_ = false;
+    bool io_have_ = false;
+    u32 io_layer_ = 0;
+    u32 io_n_ = 0;
+    u32 io_experts_[16] = {};
+    std::vector<u8> io_buf_;
+    std::atomic<u64> warm_bytes_{0};
 };
 
 }  // namespace moksha

@@ -79,6 +79,7 @@ void usage() {
         "                 budget picks automatically when they do not fit)\n"
         "  --slots N      expert slots when paged (0 = from the RAM budget)\n"
         "  --ram-gb N     fit the whole load into N GiB (0 = free RAM)\n"
+        "  --ahead        read the next layer's predicted experts during this one\n"
                  "  --bake 4|8     re-pack all routed experts into Q4_0/Q8_0 in RAM\n"
                  "  --out FILE     write here instead of stdout\n");
 }
@@ -98,6 +99,7 @@ int main(int argc, char** argv) {
     bool zero_copy = true;
     int slots = 0;
     int ram_gb = 0;
+    bool ahead = false;
     int len_arg = 0;
     int from_arg = 0;
 
@@ -129,6 +131,8 @@ int main(int argc, char** argv) {
         } else if (std::strcmp(k, "--ram-gb") == 0) {
             const char* v = val();
             if (v) ram_gb = std::atoi(v);
+        } else if (std::strcmp(k, "--ahead") == 0) {
+            ahead = true;
         } else if (std::strcmp(k, "--bake") == 0) {
             const char* v = val();
             if (v) bake_bits = std::atoi(v);
@@ -205,6 +209,7 @@ int main(int argc, char** argv) {
     opts.zero_copy = zero_copy;
     opts.slots = static_cast<unsigned>(slots > 0 ? slots : 0);
     opts.ram_gb = static_cast<unsigned>(ram_gb > 0 ? ram_gb : 0);
+    opts.ahead = ahead;
 
     moksha::Engine engine;
     char err[512] = {0};

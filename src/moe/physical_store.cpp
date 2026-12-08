@@ -100,6 +100,70 @@ bool PhysicalStore::init(const GgufFile& g, const ExpertIndex& idx, Arena& arena
     return true;
 }
 
+PhysicalStore::~PhysicalStore() {
+    {
+        std::lock_guard<std::mutex> lg(io_mu_);
+        io_quit_ = true;
+    }
+    io_cv_.notify_all();
+    if (io_.joinable()) io_.join();
+}
+
+void PhysicalStore::warm_async(u32 layer, const u32* experts, u32 n) {
+    if (!n || !idx_ || layer >= idx_->n_layer()) return;
+    if (!cfg_.paged || cfg_.zero_copy) {
+        // Resident/zero-copy runs execute over the mapping; page advice is the
+        // only warmth available there and it is already issued by prefetch().
+        return;
+    }
+    std::lock_guard<std::mutex> lg(io_mu_);
+    // Start the worker on first use: a run that never asks for an ahead read
+    // should not carry a parked thread.
+    if (!io_.joinable()) io_ = std::thread([this] { io_loop(); });
+    io_layer_ = layer;
+    io_n_ = std::min<u32>(n, static_cast<u32>(std::size(io_experts_)));
+    for (u32 i = 0; i < io_n_; ++i) io_experts_[i] = experts[i];
+    io_have_ = true;
+    io_cv_.notify_one();
+}
+
+void PhysicalStore::io_loop() {
+    u64 max_extent = 1;
+    for (u32 l = 0; l < idx_->n_layer(); ++l) {
+        for (u32 p = 0; p < kExpertParts; ++p) {
+            const u64 b = idx_->extent(l, 0, p).bytes;
+            if (b > max_extent) max_extent = b;
+        }
+    }
+    io_buf_.resize(max_extent);
+    std::unique_lock<std::mutex> lk(io_mu_);
+    for (;;) {
+        io_cv_.wait(lk, [this] { return io_quit_ || io_have_; });
+        if (io_quit_) return;
+        const u32 layer = io_layer_;
+        const u32 n = io_n_;
+        u32 experts[16];  // same bound as io_experts_
+        for (u32 i = 0; i < n; ++i) experts[i] = io_experts_[i];
+        io_have_ = false;
+        lk.unlock();
+        for (u32 i = 0; i < n; ++i) {
+            if (experts[i] >= idx_->n_expert()) continue;
+            for (u32 p = 0; p < kExpertParts; ++p) {
+                const ExpertExtent& e = idx_->extent(layer, experts[i], p);
+                u64 done = 0;
+                while (done < e.bytes) {
+                    const u64 chunk = std::min<u64>(e.bytes - done, io_buf_.size());
+                    const i64 got = pal::pread_exact(fd_, io_buf_.data(), chunk, e.file_off + done);
+                    if (got <= 0) break;
+                    done += static_cast<u64>(got);
+                }
+                warm_bytes_.fetch_add(done);
+            }
+        }
+        lk.lock();
+    }
+}
+
 void PhysicalStore::reset() {
     if (slots_) {
         for (u32 i = 0; i < cfg_.n_slots; ++i) slots_[i] = Slot{};
