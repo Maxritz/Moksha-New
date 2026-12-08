@@ -1260,12 +1260,6 @@ MOKSHA_BOX void matmul_q8_0_batch_rows(const void* w, const f32* x, f32* y, u32 
     op.wt = TensorType::Q8_0; op.low = Lowering::FMA_Q8_0_BATCH;
     op.row0 = row0; op.ystride = ystride;
     // The emitter has an 8-token form (one weight row per pass) and a 4-token
-    // form (two rows, x reused across them). The 4-token tile re-walks every
-    // weight row for each tile, which is why an nt=8 block used to issue twice
-    // the bytes it read; the 8-token form re-loads x per row, which costs more
-    // once the token block outgrows L1 (wide prefill). So: 8 for a single block
-    // width (the drafter), 4 for wide batches.
-    // The emitter has an 8-token form (one weight row per pass) and a 4-token
     // form (two rows, with x reused across them). A 4-token tile re-walks every
     // weight row once per tile, which is why an nt=8 block used to issue twice
     // the bytes it read; the 8-token form instead re-loads x per row, which

@@ -235,9 +235,11 @@ proposals are bit-identical to the single-threaded path.
 **Why the block's projections looked like 8 GB/s.** The three block layers
 re-read 251 MiB of Q8_0 weights per block, and that cost used to be written here
 as "30 ms, ≈8 GB/s" — read as a kernel problem. It was two other things. First,
-the first block of every process pays first-touch faults on the drafter's
-mappings (its 21 projections run at 6.0–6.4 GB/s against 20–31 for every later
-block), and that one-off was averaged into the figure. Second, the multi-row GEMM
+the first block of every process pays the drafter's demand faults: counted with
+`GetProcessMemoryInfo`, block 1 takes **67,063** page faults where blocks 2–4 take
+1–82, and costs 91.5 ms against 46.7 ms for the next block — its 21 projections
+run at 6.0–6.4 GB/s against 20–31 for every later block. That one-off was
+averaged into the figure. Second, the multi-row GEMM
 (`matmul_q8_0_batch_rows`) tiled tokens four at a time, so a block of
 `block_size` = 8 walked every weight row **twice**: the kernel issued 2× the bytes
 it read and sat on the box's 40 GB/s DRAM ceiling at ~21 GB/s of useful read, so
@@ -253,9 +255,14 @@ is short of the 2× the replay removal should have been worth: the single-row fo
 reads each row once but streams at 27–31 GB/s where the two-row form had reached
 the 40 GB/s ceiling. So the 1.4× is a **per-projection steady-state figure only**
 — 1.0–1.3 → 0.72–0.95 ms — while the block average is 1.17×, diluted by the first
-block and the narrower `k`/`v` GEMMs. Dense prefill is unchanged within noise
-(113.0 vs 115.4 tok/s on a 33-token Llama-3.2-1B Q8_0 prompt) and 48 greedy tokens
-of `--spec` output are byte-identical to an A/B build of the same source with the
+block and the narrower `k`/`v` GEMMs. Dense prefill keeps the 4-token tile above
+`nt` = 8, so a wider prompt takes exactly the path the old build took — 4
+alternating runs on a 67-token Llama-3.2-1B Q8_0 prompt put it at 157.4 vs 153.5
+tok/s, inside the ~5% run spread. Tiling 8 at every width is what the rule avoids:
+157.4 vs 122.7 tok/s over the same 4 alternating runs, 1.28× slower. The only
+case the rule actually changes is a 5–8 token prompt, and it is not slower there
+(5 alternating runs at 5 tokens: 47.1 vs 48.6 ms/token). 48 greedy tokens of
+`--spec` output are byte-identical to an A/B build of the same source with the
 tile forced back to 4. What is left of the
 block is 10.2 ms/block outside its projections: norms, rope and a scalar swiglu
 over 8 × 9216 × 3 rows.

@@ -560,9 +560,11 @@ and the box's 40.2 GB/s ceiling.
 
 **The drafter's projection pass: measured, fixed (1.17× on the block, 1.4× per
 projection).** The "≈8 GB/s" that
-used to sit here was two artifacts. First-touch faults on the drafter's mappings
-make the first block of a process run its 21 projections at 6.0–6.4 GB/s
-against 20–31 for later blocks, and that one-off was averaged in. And
+used to sit here was two artifacts. The first block of a process pays demand
+faults on the drafter's mappings — counted: 67,063 page faults on block 1
+against 1–82 on blocks 2–4, 91.5 ms against 46.7 ms for the same block warm —
+which makes its 21 projections run at 6.0–6.4 GB/s against 20–31 for later
+blocks, and that one-off was averaged in. And
 `matmul_q8_0_batch_rows` tiled tokens four at a time, so `block_size` = 8 walked
 every weight row twice — 2× issued bytes for one useful pass, sitting on the
 40 GB/s DRAM ceiling at ~21 GB/s of useful read. The Q8_0 emitter now has an
@@ -570,9 +572,14 @@ every weight row twice — 2× issued bytes for one useful pass, sitting on the
 vectors) and the batch entry tiles 8 when the call is that narrow, 4 for wider
 prefill. 48 greedy tokens, 16 blocks: projections 14.2 → 12.1 ms/block (18.5 →
 21.8 GB/s, **1.17×**), block 24.9 → 22.6, draft 51.6 → 49.1 ms, `--spec` 157.3 →
-154.4 ms/token; dense prefill unchanged (113.0 vs 115.4 tok/s, Llama-3.2-1B
-Q8_0); output byte-identical to an A/B build of the same source with the tile
-forced to 4. The 2× the replay removal should have bought is not reached because
+154.4 ms/token. Dense prefill keeps the 4-token tile above nt = 8, so a wider
+prompt takes exactly the path the old build took, confirmed at 4 alternating runs
+on a 67-token Llama-3.2-1B Q8_0 prompt (157.4 vs 153.5 tok/s, inside the ~5%
+run spread); tiling 8 at every width is what the rule avoids, 157.4 vs 122.7
+tok/s over 4 alternating runs (1.28× slower), and the one case the rule does
+change — a 5–8 token prompt — is not slower (5 alternating runs at 5 tokens:
+47.1 vs 48.6 ms/token). Output byte-identical to an A/B build of the same
+source with the tile forced to 4. The 2× the replay removal should have bought is not reached because
 the single-row form streams at 27–31 GB/s where the two-row form ran at the
 40 GB/s ceiling — that is the 1.4× per-projection steady state (1.0–1.3 → 0.72–
 0.95 ms), not a block-level figure.
