@@ -44,6 +44,7 @@ struct Args {
     bool kv_compressed = false;
     int bake = 0;  // 0 = source formats, 4 = Q4_0 bake, 8 = Q8_0 bake
     const char* drafter = nullptr;  // dflash block drafter (DSpark)
+    bool spec_batch = false;        // verify a whole draft block in one pass
     bool spec = false;              // draft+verify instead of plain decode
     bool warm = false;
     int warm_gb = 12;
@@ -73,6 +74,9 @@ void usage() {
         "  --bake 4|8         re-pack all routed experts into Q4_0/Q8_0 in RAM\n"
         "  --drafter PATH     attach a dflash (DSpark) block drafter to this model\n"
         "  --spec             decode by drafting blocks and verifying them greedily\n"
+        "  --spec-batch       verify a whole draft block in one batched pass (measured\n"
+        "                     slower than plain decode, and the batched projections\n"
+        "                     round differently: see README)\n"
         "  --inspect          print GGUF tensor table and exit\n"
         "  --bench            run a decode benchmark and exit\n"
         "  --telemetry PATH   JSONL trace\n",
@@ -158,6 +162,9 @@ bool parse(int argc, char** argv, Args& a) {
             a.kv_compressed = true;
         } else if (k == "--drafter") {
             a.drafter = next("--drafter");
+        } else if (k == "--spec-batch") {
+            a.spec = true;
+            a.spec_batch = true;
         } else if (k == "--spec") {
             a.spec = true;
         } else if (k == "--bake") {
@@ -364,7 +371,7 @@ bool generate(moksha::Engine& e, moksha::Sampler& s, const std::string& prompt, 
 // identical, so the emitted sequence is exactly plain greedy's. The cost is one
 // target forward per committed token, so this measures acceptance, not speed.
 bool speculate(moksha::Engine& e, moksha::Sampler& s, const std::string& prompt, int max_tokens,
-               bool stream) {
+               bool stream, bool batch_verify) {
     const moksha::Tokenizer& tok = e.tokenizer();
     std::vector<moksha::u32> ids(prompt.size() + 16);
     const moksha::u32 n = tok.encode(prompt, ids.data(), static_cast<moksha::u32>(ids.size()));
@@ -404,6 +411,9 @@ bool speculate(moksha::Engine& e, moksha::Sampler& s, const std::string& prompt,
     };
     const f64 t0 = moksha::now_s();
     bool done = false;
+    u64 verifies = 0;
+    f64 verify_s = 0.0;
+    u32 pred[16];
     while (!done && emitted < max_tokens && pos < e.n_ctx()) {
         moksha::u32 next = s.pick(e.logits(), e.vocab());
         if (tok.is_eog(next)) break;
@@ -411,6 +421,43 @@ bool speculate(moksha::Engine& e, moksha::Sampler& s, const std::string& prompt,
         draft_s += e.drafter().last_seconds();
         if (ncand) ++blocks;
         proposed += ncand;
+
+        // One batched target pass over the whole block: pred[i] is what the model
+        // itself would emit after accepting candidates 0..i. The pass writes the
+        // KV rows for those positions, so an accepted token needs no forward.
+        bool verified = false;
+        u32 kept = 0;
+        if (batch_verify && ncand && ncand <= 16) {
+            const f64 tv = moksha::now_s();
+            verified = e.verify_inkling(cand.data(), ncand, pos, pred);
+            verify_s += moksha::now_s() - tv;
+            if (verified) ++verifies;
+        }
+        if (verified) {
+            if (cand[0] == next) {
+                kept = 1;
+                while (kept < ncand && cand[kept] == pred[kept - 1]) ++kept;
+            }
+            for (u32 k = 0; k < ncand && k < 8; ++k) {
+                ++slot_try[k];
+                if (k < kept) ++slot_hit[k];
+            }
+            accepted += kept;
+            for (u32 k = 0; k < kept; ++k) {
+                emit(cand[k]);
+                last = cand[k];
+                ++pos;
+                if (emitted >= max_tokens || pos >= e.n_ctx()) { done = true; break; }
+            }
+            if (done) break;
+            e.commit_verify(kept);  // KV is in place; the accepted rows' taps go to the drafter
+            const u32 bonus = kept ? pred[kept - 1] : next;
+            if (tok.is_eog(bonus)) break;
+            if (!commit(bonus)) break;
+            continue;
+        }
+
+        // No batched path (or a refused block): verify one position at a time.
         u32 i = 0;
         while (i < ncand) {
             const bool hit = cand[i] == next;
@@ -441,6 +488,11 @@ bool speculate(moksha::Engine& e, moksha::Sampler& s, const std::string& prompt,
                 (unsigned long long)accepted,
                 proposed ? 100.0 * static_cast<double>(accepted) / static_cast<double>(proposed) : 0.0,
                 blocks ? 1000.0 * draft_s / static_cast<double>(blocks) : 0.0);
+    if (verifies) {
+        std::printf("[spec verify] %.1f ms/pass over %.1f positions\n",
+                    1000.0 * verify_s / static_cast<double>(verifies),
+                    static_cast<double>(proposed) / static_cast<double>(verifies));
+    }
     if (blocks) {
         const moksha::Dflash::Prof& pf = e.drafter().prof();
         std::printf("[draft split] block %.1f | lm head %.1f | markov %.1f ms/block\n",
@@ -532,7 +584,7 @@ int main(int argc, char** argv) {
     }
 
     if (a.prompt) {
-        const bool ok = a.spec ? speculate(e, s, a.prompt, a.tokens, true)
+        const bool ok = a.spec ? speculate(e, s, a.prompt, a.tokens, true, a.spec_batch)
                                : generate(e, s, a.prompt, a.tokens, true, a.ids);
         return ok ? 0 : 1;
     }

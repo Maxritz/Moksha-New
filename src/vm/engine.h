@@ -90,6 +90,8 @@ struct EngineStats {
     u64 lookahead_slots = 0;
 };
 
+struct InkBatchView;
+
 class Engine {
   public:
     Engine() = default;
@@ -136,6 +138,15 @@ class Engine {
     }
     // Proposes tokens after `anchor` (the last committed token). 0 = no draft.
     u32 draft_propose(u32 anchor, u32* out);
+    // Greedy batched verification of a draft block: evaluates ids[0..nt) at
+    // positions pos0..pos0+nt-1 in one pass (batched dense projections, per
+    // position attention/conv/MoE) and writes the argmax the model would emit at
+    // each position into `argmax`. The KV rows for those positions are written
+    // and pos_ is left untouched, so the caller commits as many rows as it likes;
+    // commit_verify() then hands the accepted rows' taps to the drafter. False
+    // when the arch has no batched Inkling path (the caller falls back).
+    bool verify_inkling(const u32* ids, u32 nt, u32 pos0, u32* argmax);
+    void commit_verify(u32 rows);
     const PhysicalStore& store() const { return store_; }
     const LogicalCache& logical() const { return logical_; }
     const EngineStats& stats() const { return stats_; }
@@ -239,10 +250,17 @@ class Engine {
     // Batched prefill for the standard dense decoder (llama/mistral). Returns
     // false if the arch has no batch path (caller falls back to per-token).
     bool forward_batch(const u32* ids, u32 nt, u32 pos0);
+    // Greedy batched verification for the block drafter: evaluates ids[0..nt) at
+    // positions pos0..pos0+nt-1 in one pass (batched dense projections, per
+    // position attention/conv/MoE) and writes the argmax the model would emit at
+    // each position into `argmax`. The KV rows for those positions are written
+    // and pos_ is left untouched, so the caller commits as many as it likes;
     bool forward_qwen35_batch(const u32* ids, u32 nt, u32 pos0);
     bool forward_gemma4(u32 token, u32 pos);
     bool gemma4_moe(u32 layer, const f32* attn_out, f32* out);
     bool forward_inkling(u32 token, u32 pos);
+    bool forward_inkling_batch(const u32* ids, u32 nt, u32 pos0, u32* argmax);
+    bool inkling_apply_batch(u32 l, u32 app, u32 pos0, struct InkBatchView& b, const f32* msgs);
     // One application of layer l, at loop pass position app, over x_.
     bool inkling_apply(u32 l, u32 app, u32 pos, const f32* messages);
     void inkling_attention(u32 app, u32 pos, u32 window, const f32* q, const f32* rel,
@@ -414,6 +432,10 @@ class Engine {
     f32* bact_ = nullptr;    // [nt * n_max_ff]
     f32* bdown_ = nullptr;   // [nt * n_embd]
     u32 prefill_batch_max_ = 64;
+    // Batched-verification scratch (grown on demand) and the tap rows it captured.
+    std::vector<f32> bf_;
+    std::vector<f32> vtaps_;
+    u32 vtaps_rows_ = 0, vtaps_taps_ = 0;
     f32* router_ = nullptr;
     f32* kbuf_ = nullptr;   // per-worker attention K dequant scratch
     f32* vbuf_ = nullptr;   // per-worker attention V dequant scratch

@@ -4108,6 +4108,395 @@ bool Engine::forward_inkling(u32 token, u32 pos) {
     return true;
 }
 
+// Batched-verification scratch: every group below is `nt` rows of one width, so
+// the whole block lives in one flat buffer and each set is a row pointer.
+struct InkBatchView {
+    u32 nt = 0, stack_n = 0, bank_n = 0;
+    f32 *x = nullptr, *hold = nullptr, *prev = nullptr, *proj = nullptr, *moe_out = nullptr;
+    f32 *down = nullptr, *ffn_in = nullptr, *normed = nullptr, *xn = nullptr;
+    f32 *inq = nullptr, *ink = nullptr, *inv = nullptr, *mixn = nullptr;
+    f32 *q = nullptr, *k = nullptr, *v = nullptr, *ctx = nullptr, *gate = nullptr;
+    f32 *rel = nullptr, *sink = nullptr, *condyn = nullptr, *convk = nullptr, *convv = nullptr;
+    f32 *stack = nullptr, *bank = nullptr, *pre = nullptr, *msgs = nullptr, *logits = nullptr;
+};
+
+// Sizes the view (base == nullptr) or slices it. Returns the float count.
+static u64 ink_batch_plan(const ModelConfig& c, u32 qdim, u32 nt, InkBatchView& b, f32* base) {
+    const u64 n = c.n_embd, kvd = static_cast<u64>(c.n_head_kv) * c.n_head_dim;
+    const u64 rel = static_cast<u64>(c.n_head) * c.ink_rel_len, heads = c.n_head;
+    const u64 st = static_cast<u64>(c.ink_states) * n;
+    const u64 real = c.n_vocab_real ? c.n_vocab_real : c.n_vocab;
+    const u64 dyn = c.ink_conv_taps ? static_cast<u64>(c.n_head_kv) * c.ink_conv_taps : 1;
+    u64 off = 0;
+    auto take = [&](f32*& dst, u64 width) {
+        dst = base ? base + off : nullptr;
+        off += width * nt;
+    };
+    b.nt = nt;
+    take(b.x, n);
+    take(b.hold, n);
+    take(b.prev, n);
+    take(b.proj, n);
+    take(b.moe_out, n);
+    take(b.down, n);
+    take(b.ffn_in, n);
+    take(b.normed, n);
+    take(b.xn, n);
+    take(b.inq, n);
+    take(b.ink, n);
+    take(b.inv, n);
+    take(b.mixn, 3 * n);
+    take(b.q, qdim);
+    take(b.k, kvd);
+    take(b.v, kvd);
+    take(b.ctx, qdim);
+    take(b.gate, qdim);
+    take(b.rel, rel);
+    take(b.sink, heads);
+    take(b.condyn, dyn);
+    take(b.convk, kvd);
+    take(b.convv, kvd);
+    take(b.stack, st);
+    take(b.bank, st);
+    take(b.pre, st);
+    take(b.msgs, 4 * n);
+    take(b.logits, real);
+    return off;
+}
+
+// One application of layer l over a whole block: the projections are one pass
+// each over nt rows, everything else is per position (attention, short conv,
+// router and experts), because a conv lag or an expert route differs per token.
+// Positions are visited in ascending order, so the KV rows an application writes
+// are visible to the positions that follow it, exactly as in sequential decode.
+bool Engine::inkling_apply_batch(u32 l, u32 app, u32 pos0, InkBatchView& b, const f32* msgs) {
+    Layer& L = layers_[l];
+    const u32 n = cfg_.n_embd, heads = cfg_.n_head, dim = cfg_.n_head_dim;
+    const u32 kvh = cfg_.n_head_kv, kvd = kvh * dim, qdim = heads * dim;
+    const u32 rel_len = cfg_.ink_rel_len, nt = b.nt, states = cfg_.ink_states;
+    const u32 taps = cfg_.ink_conv_taps;
+    const bool sliding = cfg_.layer_sliding[l] != 0;
+    const u64 rn = n;
+
+    for (u32 t = 0; t < nt; ++t) {
+        const f32* xt = b.x + static_cast<u64>(t) * rn;
+        for (u32 j = 0; j < 3; ++j) {
+            f32* dst = j == 0 ? b.inq : j == 1 ? b.ink : b.inv;
+            std::memcpy(dst + static_cast<u64>(t) * rn, xt, rn * sizeof(f32));
+        }
+    }
+    if (L.attn_res_query.p) {
+        for (u32 t = 0; t < nt; ++t) {
+            const f32* st[kMaxInkStates];
+            for (u32 i = 0; i < b.stack_n; ++i)
+                st[i] = b.stack + (static_cast<u64>(t) * states + i) * rn;
+            f32* mix = b.mixn + static_cast<u64>(t) * 3 * rn;
+            inkling_mix(st, b.stack_n, b.x + static_cast<u64>(t) * rn, L.attn_res_query,
+                        L.attn_res_query.rows, mix);
+            for (u32 j = 0; j < 3; ++j) {
+                f32* dst = j == 0 ? b.inq : j == 1 ? b.ink : b.inv;
+                const u32 row = sliding ? 0 : j;
+                std::memcpy(dst + static_cast<u64>(t) * rn, mix + static_cast<u64>(row) * rn,
+                            rn * sizeof(f32));
+            }
+        }
+    }
+    if (msgs) {
+        for (u32 t = 0; t < nt; ++t)
+            for (u32 j = 0; j < 3; ++j) {
+                f32* x = (j == 0 ? b.inq : j == 1 ? b.ink : b.inv) + static_cast<u64>(t) * rn;
+                inkling_message_gate(x, msgs + (static_cast<u64>(t) * 4 + j) * rn,
+                                     L.loop_ctrl_down[j], L.loop_ctrl_forget[j],
+                                     L.loop_ctrl_gain[j], x);
+            }
+    }
+    if (sliding) {
+        for (u32 t = 0; t < nt; ++t)
+            for (u32 j = 0; j < 3; ++j) {
+                f32* x = (j == 0 ? b.inq : j == 1 ? b.ink : b.inv) + static_cast<u64>(t) * rn;
+                kern::rmsnorm(x, x, L.attn_norm, n, cfg_.rms_eps);
+            }
+    } else {
+        for (u32 t = 0; t < nt; ++t) {
+            f32* qi = b.inq + static_cast<u64>(t) * rn;
+            f32* ki = b.ink + static_cast<u64>(t) * rn;
+            f32* vi = b.inv + static_cast<u64>(t) * rn;
+            kern::rmsnorm(qi, qi, L.attn_q_inp_norm, n, cfg_.rms_eps);
+            kern::rmsnorm(ki, ki, L.attn_k_inp_norm, n, cfg_.rms_eps);
+            kern::rmsnorm(vi, vi, L.attn_v_inp_norm, n, cfg_.rms_eps);
+        }
+    }
+
+    gemm(L.wq.t, L.wq.p, b.inq, b.q, qdim, n, nt);
+    gemm(L.wk.t, L.wk.p, b.ink, b.k, kvd, n, nt);
+    gemm(L.wv.t, L.wv.p, b.inv, b.v, kvd, n, nt);
+    gemm(L.attn_rel.t, L.attn_rel.p, b.inq, b.rel, heads * rel_len, n, nt);
+    gemm(L.attn_sink_proj.t, L.attn_sink_proj.p, b.inq, b.sink, heads, n, nt);
+    ink_rel_bias_ = L.attn_rel_bias;
+
+    for (u32 t = 0; t < nt; ++t) {
+        f32* qall = b.q + static_cast<u64>(t) * qdim;
+        const f32* qc = static_cast<const f32*>(L.attn_q_clip.p);
+        for (u32 h = 0; h < heads; ++h) {
+            f32* qh = qall + static_cast<u64>(h) * dim;
+            const f32* c = qc + static_cast<u64>(h) * dim;
+            f32 ss = 0.0f;
+            for (u32 d = 0; d < dim; ++d) {
+                qh[d] *= c[d];
+                ss += qh[d] * qh[d];
+            }
+            const f32 f =
+                std::min(1.0f, cfg_.ink_qk_clip / (std::sqrt(ss) + 1e-6f));
+            if (f < 1.0f)
+                for (u32 d = 0; d < dim; ++d) qh[d] *= f;
+        }
+        f32* rall = b.rel + static_cast<u64>(t) * heads * rel_len;
+        const f32* rc = static_cast<const f32*>(L.attn_rel_clip.p);
+        for (u32 h = 0; h < heads; ++h) {
+            f32* rh = rall + static_cast<u64>(h) * rel_len;
+            const f32* c = rc + static_cast<u64>(h) * rel_len;
+            f32 ss = 0.0f;
+            for (u32 i = 0; i < rel_len; ++i) {
+                rh[i] *= c[i];
+                ss += rh[i] * rh[i];
+            }
+            const f32 f = std::min(1.0f, cfg_.ink_rel_clip / (std::sqrt(ss) + 1e-6f));
+            if (f < 1.0f)
+                for (u32 i = 0; i < rel_len; ++i) rh[i] *= f;
+        }
+        if (!sliding && cfg_.ink_log_floor) {
+            const f32 ratio = static_cast<f32>(pos0 + t + 1) / static_cast<f32>(cfg_.ink_log_floor);
+            const f32 f = 1.0f + cfg_.ink_log_alpha * std::log(ratio > 1.0f ? ratio : 1.0f);
+            for (u32 i = 0; i < qdim; ++i) qall[i] *= f;
+            for (u32 i = 0; i < heads * rel_len; ++i) rall[i] *= f;
+        }
+
+        f32* kt = b.k + static_cast<u64>(t) * kvd;
+        f32* vt = b.v + static_cast<u64>(t) * kvd;
+        f32* ck = b.convk + static_cast<u64>(t) * kvd;
+        f32* cv = b.convv + static_cast<u64>(t) * kvd;
+        if (!sliding) {
+            f32* dyn = b.condyn + static_cast<u64>(t) * (kvh * taps);
+            gemm(L.attn_k_conv_proj.t, L.attn_k_conv_proj.p, b.ink + static_cast<u64>(t) * rn, dyn,
+                 kvh * taps, n, 1);
+            inkling_conv(app, 0, kt, kvd, L.attn_k_conv, dyn, kvh, ck);
+            gemm(L.attn_v_conv_proj.t, L.attn_v_conv_proj.p, b.inv + static_cast<u64>(t) * rn, dyn,
+                 kvh * taps, n, 1);
+            inkling_conv(app, 1, vt, kvd, L.attn_v_conv, dyn, kvh, cv);
+        } else {
+            inkling_conv(app, 0, kt, kvd, L.attn_k_conv, nullptr, 0, ck);
+            inkling_conv(app, 1, vt, kvd, L.attn_v_conv, nullptr, 0, cv);
+        }
+        for (u32 h = 0; h < kvh; ++h) {
+            f32* kh = ck + static_cast<u64>(h) * dim;
+            f32 ss = 0.0f;
+            for (u32 d = 0; d < dim; ++d) ss += kh[d] * kh[d];
+            const f32 f = std::min(1.0f, cfg_.ink_qk_clip / (std::sqrt(ss) + 1e-6f));
+            f32* out = kt + static_cast<u64>(h) * dim;
+            for (u32 d = 0; d < dim; ++d) out[d] = kh[d] * f;
+            f32* vh = cv + static_cast<u64>(h) * dim;
+            f32 sv = 0.0f;
+            for (u32 d = 0; d < dim; ++d) sv += vh[d] * vh[d];
+            const f32 iv = 1.0f / std::sqrt(sv / static_cast<f32>(dim) + cfg_.rms_eps);
+            f32* ov = vt + static_cast<u64>(h) * dim;
+            for (u32 d = 0; d < dim; ++d) ov[d] = vh[d] * iv;
+        }
+        kv_.store(app, pos0 + t, kt, vt);
+    }
+
+    const u32 window = sliding ? cfg_.n_swa : 0;
+    for (u32 t = 0; t < nt; ++t)
+        inkling_attention(app, pos0 + t, window, b.q + static_cast<u64>(t) * qdim,
+                          b.rel + static_cast<u64>(t) * heads * rel_len,
+                          b.sink + static_cast<u64>(t) * heads, b.ctx + static_cast<u64>(t) * qdim);
+
+    gemm(L.attn_gate.t, L.attn_gate.p, b.inq, b.gate, qdim, n, nt);
+    for (u32 t = 0; t < nt; ++t) {
+        f32* c = b.ctx + static_cast<u64>(t) * qdim;
+        const f32* g = b.gate + static_cast<u64>(t) * qdim;
+        for (u32 i = 0; i < qdim; ++i) c[i] *= 1.0f / (1.0f + std::exp(-g[i]));
+    }
+    gemm(L.wo.t, L.wo.p, b.ctx, b.proj, n, qdim, nt);
+
+    const bool push_state = l % cfg_.ink_block == 0;
+    for (u32 t = 0; t < nt; ++t) {
+        f32* xt = b.x + static_cast<u64>(t) * rn;
+        f32* mix = b.mixn + static_cast<u64>(t) * 3 * rn;
+        inkling_conv(app, 2, b.proj + static_cast<u64>(t) * rn, n, L.attn_post_conv, nullptr, 0,
+                     mix);
+        if (push_state) {
+            if (b.stack_n < kMaxInkStates)
+                std::memcpy(b.stack + (static_cast<u64>(t) * states + b.stack_n) * rn, xt,
+                            rn * sizeof(f32));
+        } else {
+            for (u32 i = 0; i < n; ++i) mix[i] += xt[i];
+        }
+        const f32* st[kMaxInkStates];
+        for (u32 i = 0; i < b.stack_n; ++i) st[i] = b.stack + (static_cast<u64>(t) * states + i) * rn;
+        f32* fin = b.ffn_in + static_cast<u64>(t) * rn;
+        inkling_mix(st, b.stack_n, mix, L.ffn_res_query, 1, fin);
+        if (msgs)
+            inkling_message_gate(fin, msgs + (static_cast<u64>(t) * 4 + 3) * rn, L.loop_ctrl_down[3],
+                                 L.loop_ctrl_forget[3], L.loop_ctrl_gain[3], fin);
+        f32* normed = b.normed + static_cast<u64>(t) * rn;
+        kern::rmsnorm(normed, fin, L.ffn_norm, n, cfg_.rms_eps);
+        f32* mo = b.moe_out + static_cast<u64>(t) * rn;
+        inkling_moe(l, normed, mo);
+        f32* dn = b.down + static_cast<u64>(t) * rn;
+        inkling_conv(app, 3, mo, n, L.ffn_post_conv, nullptr, 0, dn);
+        for (u32 i = 0; i < n; ++i) xt[i] = mix[i] + dn[i];
+    }
+    if (push_state && b.stack_n < kMaxInkStates) ++b.stack_n;
+    return true;
+}
+
+// Batched greedy verification: the same application schedule as forward_inkling,
+// run over nt positions, returning the argmax the model would emit at each.
+bool Engine::forward_inkling_batch(const u32* ids, u32 nt, u32 pos0, u32* argmax) {
+    const u32 n = cfg_.n_embd;
+    const u32 start = cfg_.ink_loop_start, end = cfg_.ink_loop_end, passes = cfg_.ink_passes;
+    const u32 states = cfg_.ink_states, qdim = q_dim_;
+    const u32 real = cfg_.n_vocab_real ? cfg_.n_vocab_real : cfg_.n_vocab;
+    for (u32 t = 0; t < nt; ++t)
+        if (ids[t] >= cfg_.n_vocab) return false;
+
+    InkBatchView b;
+    const u64 need = ink_batch_plan(cfg_, qdim, nt, b, nullptr);
+    if (bf_.size() < need) bf_.assign(need, 0.0f);
+    ink_batch_plan(cfg_, qdim, nt, b, bf_.data());
+    b.stack_n = 0;
+    b.bank_n = 0;
+
+    for (u32 t = 0; t < nt; ++t) {
+        const u8* row = static_cast<const u8*>(tok_embd_.p) +
+                        static_cast<u64>(ids[t]) * tok_embd_.row_bytes();
+        f32* xt = b.x + static_cast<u64>(t) * n;
+        kern::dequant_row(tok_embd_.t, row, xt, n);
+        kern::rmsnorm(xt, xt, static_cast<const f32*>(ink_tok_norm_.p), n, cfg_.rms_eps);
+    }
+
+    const u32 ntaps = drafter_.loaded() ? drafter_.params().n_taps : 0;
+    const u64 need_taps = static_cast<u64>(nt) * (ntaps ? ntaps : 1) * n;
+    if (vtaps_.size() < need_taps) vtaps_.assign(need_taps, 0.0f);
+    auto grab_taps = [&](u32 done) {
+        if (!ntaps) return;
+        const Dflash::Params& dp = drafter_.params();
+        for (u32 t = 0; t < nt; ++t)
+            for (u32 k = 0; k < ntaps; ++k)
+                if (!dp.tap_final[k] && dp.tap[k] == done + 1)
+                    std::memcpy(vtaps_.data() + (static_cast<u64>(t) * ntaps + k) * n,
+                                b.x + static_cast<u64>(t) * n, static_cast<u64>(n) * sizeof(f32));
+    };
+
+    u32 app = 0;
+    for (u32 l = 0; l < start; ++l) {
+        if (!inkling_apply_batch(l, app, pos0, b, nullptr)) return false;
+        grab_taps(app++);
+    }
+    for (u32 t = 0; t < nt; ++t)
+        std::memcpy(b.hold + static_cast<u64>(t) * n, b.x + static_cast<u64>(t) * n,
+                    static_cast<u64>(n) * sizeof(f32));
+    const u32 pre_n = b.stack_n;
+    for (u32 t = 0; t < nt; ++t)
+        std::memcpy(b.pre + static_cast<u64>(t) * states * n,
+                    b.stack + static_cast<u64>(t) * states * n,
+                    static_cast<u64>(pre_n) * n * sizeof(f32));
+
+    for (u32 p = 0; p < passes; ++p) {
+        if (p) {
+            u32 bank_n = b.stack_n > pre_n + 1 ? b.stack_n - (pre_n + 1) : 0;
+            if (bank_n > kMaxInkStates) bank_n = kMaxInkStates;
+            for (u32 t = 0; t < nt; ++t) {
+                const u64 base = static_cast<u64>(t) * states * n;
+                std::memcpy(b.bank + base, b.stack + base + static_cast<u64>(pre_n + 1) * n,
+                            static_cast<u64>(bank_n) * n * sizeof(f32));
+                std::memcpy(b.prev + static_cast<u64>(t) * n, b.x + static_cast<u64>(t) * n,
+                            static_cast<u64>(n) * sizeof(f32));
+                std::memcpy(b.x + static_cast<u64>(t) * n, b.hold + static_cast<u64>(t) * n,
+                            static_cast<u64>(n) * sizeof(f32));
+                std::memcpy(b.stack + base, b.pre + base,
+                            static_cast<u64>(pre_n) * n * sizeof(f32));
+            }
+            b.stack_n = pre_n;
+            b.bank_n = bank_n;
+        }
+        for (u32 l = start; l < end; ++l) {
+            const f32* msgs = nullptr;
+            if (p) {
+                for (u32 t = 0; t < nt; ++t) {
+                    const f32* st[kMaxInkStates];
+                    for (u32 i = 0; i < b.bank_n; ++i)
+                        st[i] = b.bank + (static_cast<u64>(t) * states + i) * n;
+                    inkling_mix(st, b.bank_n, b.prev + static_cast<u64>(t) * n,
+                                layers_[l].loop_msg_query, 4, b.msgs + static_cast<u64>(t) * 4 * n);
+                }
+                msgs = b.msgs;
+            }
+            if (!inkling_apply_batch(l, app, pos0, b, msgs)) return false;
+            grab_taps(app++);
+        }
+    }
+    for (u32 l = end; l < cfg_.n_layer; ++l) {
+        if (!inkling_apply_batch(l, app, pos0, b, nullptr)) return false;
+        grab_taps(app++);
+    }
+
+    for (u32 t = 0; t < nt; ++t) {
+        const f32* st[kMaxInkStates];
+        for (u32 i = 0; i < b.stack_n; ++i) st[i] = b.stack + (static_cast<u64>(t) * states + i) * n;
+        f32* xb = b.xn + static_cast<u64>(t) * n;
+        inkling_mix(st, b.stack_n, b.x + static_cast<u64>(t) * n, ink_out_res_query_, 1, xb);
+        kern::rmsnorm(xb, xb, out_norm_, n, cfg_.rms_eps);
+    }
+    gemm(out_w_.t, out_w_.p, b.xn, b.logits, real, n, nt);
+    for (u32 t = 0; t < nt; ++t) {
+        const f32* lg = b.logits + static_cast<u64>(t) * real;
+        u32 best = 0;
+        f32 bv = -3.4e38f;
+        for (u32 i = 0; i < real; ++i)
+            if (lg[i] > bv) {
+                bv = lg[i];
+                best = i;
+            }
+        argmax[t] = best;
+    }
+    if (ntaps) {
+        const Dflash::Params& dp = drafter_.params();
+        for (u32 t = 0; t < nt; ++t)
+            for (u32 k = 0; k < ntaps; ++k)
+                if (dp.tap_final[k])
+                    std::memcpy(vtaps_.data() + (static_cast<u64>(t) * ntaps + k) * n,
+                                b.xn + static_cast<u64>(t) * n, static_cast<u64>(n) * sizeof(f32));
+    }
+    vtaps_rows_ = nt;
+    vtaps_taps_ = ntaps;
+    stats_.tokens += nt;
+    return true;
+}
+
+bool Engine::verify_inkling(const u32* ids, u32 nt, u32 pos0, u32* argmax) {
+    if (!ready_ || !cfg_.is_inkling || !ids || !argmax || nt == 0 || nt > 16) return false;
+    if (pos0 + nt > n_ctx_) return false;
+    const f64 t0 = now_s();
+    decoding_ = true;
+    const bool ok = forward_inkling_batch(ids, nt, pos0, argmax);
+    const f64 elapsed = now_s() - t0;
+    stats_.decode_s += elapsed;
+    if (trace_on()) trace_stage(false).wall_s += elapsed;
+    return ok;
+}
+
+void Engine::commit_verify(u32 rows) {
+    if (rows == 0 || rows > vtaps_rows_) return;
+    // The batch already wrote these positions' KV rows, so committing them is
+    // only the cursor and the drafter's context.
+    pos_ += rows;
+    if (!drafter_.loaded() || vtaps_taps_ == 0) return;
+    const u32 n = cfg_.n_embd;
+    for (u32 t = 0; t < rows && t < vtaps_rows_; ++t)
+        drafter_.push(vtaps_.data() + static_cast<u64>(t) * vtaps_taps_ * n);
+}
+
 // Batched dense FFN: X[nt x n_embd] -> swiglu -> down -> X. Mirrors the dense
 // branch of moe() but token-major. Returns false for non-dense layers.
 bool Engine::forward_batch_dense_ffn(const Layer& L, u32 layer, u32 nt, u32 pos0) {
