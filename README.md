@@ -126,7 +126,24 @@ at two, 2.245 at three, i.e. the first two buckets already fail. Both runs print
 the worst error **per key count** below the per-position table, so a fix can be
 shown to close a bucket rather than move an aggregate. The short golden's own
 configure switch is `-DMOKSHA_LOGITS_GOLDEN_SHORT=…` (the model is shared with
-the long case).
+the long case).
+
+A third gate checks the **expert path against ground truth** rather than against
+itself. `tests/golden/qwen3-4b-instruct-2507-q4km-dense.logits` is the logits
+of the upstream dense Qwen3-4B-Instruct-2507 Q4_K_M; the model under test is
+`StanzaAPI/qwen-moe-stream`'s exact reformat of that checkpoint, whose FFN has
+been re-laid out as 8 routed expert slices behind a uniform router (all 8
+selected, down projections scaled by 8), i.e. the same function expressed as MoE.
+`test_logits_moe8_resident` and `test_logits_moe8_paged` (`-DMOKSHA_MOE8_MODEL=…`)
+compare one against the other only in the sense that both must reproduce the
+dense dump: the paged case runs the same ids through the bounded ring at
+`--ram-gb 2` (56 slots for 288 experts, so it evicts). Measured: argmax identical
+at 12/12 positions, top-8 overlap 95/96, worst |dlogp| **0.6592 nats**
+(87.9% of tol), mean renormalised top-8 KL **0.00098** — the reformat's own card
+quotes 0.00135 mean KL and 96.47% same top token from F16-vs-Q4_K_M round-off.
+The two dumps are also byte-identical to each other (`moksha_logits --paged` vs
+resident: 115 identical lines), which is paged == resident on real weights with
+evictions actually happening.
 
 On Windows the same commands work with MinGW-w64 (or MSYS2) in `PATH`:
 `make` emits `*.exe` and links the C++ runtime statically, and CMake needs a

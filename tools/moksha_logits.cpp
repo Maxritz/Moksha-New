@@ -74,6 +74,11 @@ void usage() {
                  "  --len N        repeat --ids cyclically until N tokens (8K prefill)\n"
                  "  --from N       only dump positions >= N; the prefix is batched\n"
                  "  --kvq4         store KV in the Q4_0 ring (7.1x smaller)\n"
+        "  --paged        stream experts through the slot arena\n"
+        "  --copy         copy experts into slots (implies --paged, and what the\n"
+        "                 budget picks automatically when they do not fit)\n"
+        "  --slots N      expert slots when paged (0 = from the RAM budget)\n"
+        "  --ram-gb N     fit the whole load into N GiB (0 = free RAM)\n"
                  "  --bake 4|8     re-pack all routed experts into Q4_0/Q8_0 in RAM\n"
                  "  --out FILE     write here instead of stdout\n");
 }
@@ -89,6 +94,10 @@ int main(int argc, char** argv) {
     int bake_bits = 0;
     int threads = 8;
     int topk = 8;
+    bool paged = false;
+    bool zero_copy = true;
+    int slots = 0;
+    int ram_gb = 0;
     int len_arg = 0;
     int from_arg = 0;
 
@@ -109,6 +118,17 @@ int main(int argc, char** argv) {
             if (v) threads = std::atoi(v);
         } else if (std::strcmp(k, "--kvq4") == 0) {
             kvq4 = true;
+        } else if (std::strcmp(k, "--paged") == 0) {
+            paged = true;
+        } else if (std::strcmp(k, "--copy") == 0) {
+            zero_copy = false;
+            paged = true;
+        } else if (std::strcmp(k, "--slots") == 0) {
+            const char* v = val();
+            if (v) slots = std::atoi(v);
+        } else if (std::strcmp(k, "--ram-gb") == 0) {
+            const char* v = val();
+            if (v) ram_gb = std::atoi(v);
         } else if (std::strcmp(k, "--bake") == 0) {
             const char* v = val();
             if (v) bake_bits = std::atoi(v);
@@ -178,7 +198,13 @@ int main(int argc, char** argv) {
     opts.n_ctx = static_cast<u32>(ctx);
     opts.kv_compressed = kvq4;
     opts.bake_bits = static_cast<unsigned>(bake_bits > 0 ? bake_bits : 0);
-    opts.paged = false;  // resident: the comparison is about math, not paging
+    // Residency is a switch, not a different computation: the same ids through the
+    // same weights must give the same dump whether the experts are mapped or
+    // streamed, so the mode is recorded in the header and diffed line by line.
+    opts.paged = paged;
+    opts.zero_copy = zero_copy;
+    opts.slots = static_cast<unsigned>(slots > 0 ? slots : 0);
+    opts.ram_gb = static_cast<unsigned>(ram_gb > 0 ? ram_gb : 0);
 
     moksha::Engine engine;
     char err[512] = {0};
@@ -208,6 +234,11 @@ int main(int argc, char** argv) {
     std::fprintf(out, "n_vocab %u\n", nv);
     std::fprintf(out, "ctx %d\n", ctx);
     std::fprintf(out, "topk %d\n", topk);
+    std::fprintf(out, "mode %s\n",
+                 engine.store().paged() ? (engine.store().zero_copy() ? "paged/zero-copy" : "paged/copy")
+                                        : "resident");
+    std::fprintf(out, "slots %u x %llu bytes\n", engine.store().slot_count(),
+                 static_cast<unsigned long long>(engine.store().slot_bytes()));
     if (ids.size() > 64) {
         std::fprintf(out, "prompt_len %zu\nprompt_ids", ids.size());
         for (size_t k = 0; k < 16; ++k) std::fprintf(out, " %u", ids[k]);

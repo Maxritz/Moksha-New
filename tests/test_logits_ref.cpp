@@ -143,6 +143,10 @@ void usage() {
     std::fprintf(stderr,
                  "usage: test_logits_ref <golden.logits> [--model PATH] [--tol NATS]\n"
                  "                       [--threads N] [--ctx N]\n"
+                 "                       [--paged] [--ram-gb N] [--cross-model]\n"
+                 "  cross-model: the golden came from another artifact on purpose\n"
+                 "               (e.g. a dense checkpoint as the oracle for a\n"
+                 "               dense-FFN-reformatted MoE), so skip the size guard\n"
                  "  model: --model, else $MOKSHA_LOGITS_MODEL\n"
                  "  golden: argument, else $MOKSHA_LOGITS_GOLDEN\n"
                  "  exits 77 (skip) when either is absent\n");
@@ -156,6 +160,9 @@ int main(int argc, char** argv) {
     double tol = 0.75;
     int threads = 8;
     int ctx = 0;
+    bool paged = false;
+    int ram_gb = 0;
+    bool cross_model = false;
 
     for (int i = 1; i < argc; ++i) {
         const char* k = argv[i];
@@ -171,6 +178,13 @@ int main(int argc, char** argv) {
         } else if (std::strcmp(k, "--ctx") == 0) {
             const char* v = val();
             if (v) ctx = std::atoi(v);
+        } else if (std::strcmp(k, "--paged") == 0) {
+            paged = true;
+        } else if (std::strcmp(k, "--ram-gb") == 0) {
+            const char* v = val();
+            if (v) ram_gb = std::atoi(v);
+        } else if (std::strcmp(k, "--cross-model") == 0) {
+            cross_model = true;
         } else if (k[0] == '-' && k[1] == '-') {
             usage();
             return 2;
@@ -206,7 +220,7 @@ int main(int argc, char** argv) {
     // a size mismatch means the golden was generated from another artifact, so
     // this is a skip (re-generate), not a parity failure.
     const u64 model_bytes = static_cast<u64>(std::filesystem::file_size(model));
-    if (g.model_bytes && model_bytes != g.model_bytes) {
+    if (!cross_model && g.model_bytes && model_bytes != g.model_bytes) {
         std::printf("SKIP: golden was made from a different file "
                     "(golden %llu bytes, model %llu bytes) - regenerate it\n",
                     static_cast<unsigned long long>(g.model_bytes),
@@ -217,7 +231,9 @@ int main(int argc, char** argv) {
     moksha::EngineOpts opts;
     opts.n_threads = static_cast<u32>(threads);
     opts.n_ctx = ctx ? static_cast<u32>(ctx) : (g.ctx ? g.ctx : 512);
-    opts.paged = false;
+    opts.paged = paged;
+    opts.zero_copy = !paged;  // paged here means the bounded ring (copy mode)
+    opts.ram_gb = static_cast<u32>(ram_gb > 0 ? ram_gb : 0);
 
     moksha::Engine engine;
     char err[512] = {0};
@@ -237,7 +253,8 @@ int main(int argc, char** argv) {
         }
     }
 
-    std::printf("differential logits: moksha vs %s\n", g.ref.c_str());
+    std::printf("differential logits: moksha vs %s | %s\n", g.ref.c_str(),
+                engine.store().paged() ? "paged/copy" : "resident");
     std::printf("model: %s (%llu bytes, %u positions, top-%u, tol %.3f nats)\n",
                 g.model_name.c_str(), static_cast<unsigned long long>(model_bytes),
                 static_cast<u32>(g.positions.size()), g.topk, tol);

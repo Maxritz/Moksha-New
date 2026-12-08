@@ -102,6 +102,24 @@ if(MOKSHA_LOGITS_MODEL)
   set_tests_properties(test_logits_ref_short PROPERTIES
     ENVIRONMENT "MOKSHA_LOGITS_MODEL=${MOKSHA_LOGITS_MODEL}")
 endif()
+# Exact-MoE reformat oracle. Qwen3-4B-MoE8-exact-f16.gguf is a dense checkpoint
+# whose FFN was re-laid out as 8 routed expert slices (uniform router, all 8
+# selected, down projections scaled), so the dense model's own logits are the
+# ground truth for the expert path: a host task other than the engine itself.
+# Both cases are checked against that dense dump, and the paged case runs through
+# the bounded ring, so paging is measured against ground truth, not just against
+# the resident run.
+set(MOKSHA_MOE8_MODEL "" CACHE FILEPATH "Qwen3-4B-MoE8-exact-f16.gguf (exact dense-FFN reformat)")
+if(MOKSHA_MOE8_MODEL)
+  set(_moe8_golden "${CMAKE_CURRENT_SOURCE_DIR}/tests/golden/qwen3-4b-instruct-2507-q4km-dense.logits")
+  add_test(NAME test_logits_moe8_resident
+           COMMAND test_logits_ref ${_moe8_golden} --cross-model --model "${MOKSHA_MOE8_MODEL}")
+  add_test(NAME test_logits_moe8_paged
+           COMMAND test_logits_ref ${_moe8_golden} --cross-model --paged --ram-gb 2
+                   --model "${MOKSHA_MOE8_MODEL}")
+  set_tests_properties(test_logits_moe8_resident test_logits_moe8_paged
+                       PROPERTIES SKIP_RETURN_CODE 77)
+endif()
 
 # test_spec_identity runs the shipped CLI twice (plain greedy decode and
 # --spec) and requires the same tokens. It takes the CLI binary from this build
