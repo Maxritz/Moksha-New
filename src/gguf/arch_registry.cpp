@@ -30,6 +30,9 @@ const ArchRequirement kNeeds[] = {
     // Qwen3.5/3.6/3.8 and Bonsai 2 all emit `general.architecture = qwen35`
     // (the underscore spelling `qwen3_5` appears in some conversions); both are
     // handled by the Gated DeltaNet forward in the engine.
+    // Both spellings occur: qwen4exp is what the released files carry, the
+    // underscore form appears in some conversions.
+    {"qwen4exp", "Gated DeltaNet + Qwen Sparse Attention + gated residual + n-gram embedding"},
     {"qwen4_exp", "Gated DeltaNet + Qwen Sparse Attention + gated residual + n-gram embedding"},
     {"deepseek4", "the DeepSeek V4 sparse-attention block layout"},
     {"deepseek4-dspark", "the DeepSeek V4 sparse-attention block layout"},

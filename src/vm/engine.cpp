@@ -3406,8 +3406,9 @@ bool Engine::forward_qwen35_batch(const u32* ids, u32 nt, u32 pos0) {
 // batched QKV/wo GEMM, per-token rope+store, batched attention, dense FFN.
 // Returns false for archs/layers without a batch path (caller falls back).
 bool Engine::forward_batch(const u32* ids, u32 nt, u32 pos0) {
+    if (cfg_.is_qwen4exp) return false;  // no batch path yet
     if (cfg_.is_qwen35) return forward_qwen35_batch(ids, nt, pos0);
-    if (cfg_.is_mla || cfg_.is_gemma4 || cfg_.is_nemotron_h || cfg_.is_qwen4exp)
+    if (cfg_.is_mla || cfg_.is_gemma4 || cfg_.is_nemotron_h)
         return false;  // no batch path yet
     if (nt == 0 || nt > prefill_batch_max_ || pos0 + nt > n_ctx_) return false;
     const u32 hd = cfg_.n_head_dim;
@@ -3503,9 +3504,12 @@ bool Engine::forward_batch(const u32* ids, u32 nt, u32 pos0) {
 bool Engine::forward(u32 token, u32 pos) {
     if (cfg_.is_mla) return forward_mla(token, pos);
     if (cfg_.is_gemma4) return forward_gemma4(token, pos);
+    // Before qwen35: a qwen4exp model sets is_qwen35 for its metadata, but its
+    // blocks normalise through hc_attn_norm/hc_ffn_norm, so the qwen35 forward
+    // would read unbound tensors.
+    if (cfg_.is_qwen4exp) return forward_qwen4exp(token, pos);
     if (cfg_.is_qwen35) return forward_qwen35(token, pos);
     if (cfg_.is_nemotron_h) return forward_nemotron_h(token, pos);
-    if (cfg_.is_qwen4exp) return forward_qwen4exp(token, pos);
     if (token >= cfg_.n_vocab) return false;
     if (pos >= n_ctx_) return false;
     const u32 hd = cfg_.n_head_dim;
