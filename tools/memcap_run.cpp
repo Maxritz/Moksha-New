@@ -102,6 +102,10 @@ int main(int argc, char** argv) {
         }
     }
     if (i >= argc) { usage(); return 2; }
+    if (max_trims && !trim_ms) {
+        std::fprintf(stderr, "error: --trims needs --trim-ms: nothing would trim\n");
+        return 2;
+    }
 
     std::string cmd;
     for (int a = i; a < argc; ++a) {

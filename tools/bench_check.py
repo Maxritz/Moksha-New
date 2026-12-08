@@ -73,8 +73,9 @@ def resolve_model(entry):
 
 
 def run_once(bench, model, args, timeout, memcap=None, trim_ms=0, trims=0):
-    """Run the bench once. With trim_ms, it runs inside memcap_run so its pages
-    are discarded every trim_ms and the fault count is real, not theoretical."""
+    """Run the bench once, through memcap_run when there is one: it reports the
+    child's peak commit and page faults, and with trim_ms it also discards the
+    child's pages so the fault count is real rather than theoretical."""
     cmd = [bench, "--model", model] + list(args)
     # With no --trim-ms the harness imposes nothing; it is there to report the
     # child's peak commit and page faults, which the bench itself cannot see.
@@ -169,9 +170,12 @@ def main():
         defaults["mem_tol"] = args.mem_tol
 
     if not args.memcap:
-        sibling = os.path.join(os.path.dirname(os.path.abspath(args.bench)),
-                               "memcap_run.exe")
-        args.memcap = sibling if os.path.isfile(sibling) else None
+        here = os.path.dirname(os.path.abspath(args.bench))
+        for cand in ("memcap_run.exe", "memcap_run"):
+            sibling = os.path.join(here, cand)
+            if os.path.isfile(sibling):
+                args.memcap = sibling
+                break
     if args.profile == "pressured" and not args.memcap:
         sys.exit("error: the pressured profile needs memcap_run (pass --memcap PATH)")
 
@@ -183,6 +187,12 @@ def main():
     entries = [e for e in entries if e.get("profile", "short") == args.profile]
     if not entries:
         sys.exit(f"error: no {args.profile} profile entry matches {args.only!r}")
+
+    # A trimmed fault rate is recorded as the worst of the reps, so a single-run
+    # comparison sits low by construction and can brush the ceiling.
+    if args.reps < 2 and any(e.get("pressure") for e in entries):
+        print("note: pressured entries are recorded over 2 reps; a single rep "
+              "compares the best case against the worst case")
 
     print(f"baseline {args.baseline}  ({len(entries)} entries, {args.reps} reps)")
     print(f"tolerances: decode {100*defaults['decode_tol']:.0f}%  "
@@ -258,10 +268,14 @@ def main():
         tol_prefill = e.get("prefill_tol", defaults["prefill_tol"])
         tol_mem = e.get("mem_tol", defaults["mem_tol"])
         tol_rss = e.get("rss_tol", defaults["rss_tol"])
-        # Absolute ceiling: per-entry override, else the file-level claim, else
-        # none (an entry for a bigger machine can set its own or opt out).
-        budget = e.get("rss_budget_mb", doc.get("rss_budget_mb"))
-        budget_waived = "rss_budget_mb" in e and e["rss_budget_mb"] is None
+        # Absolute ceiling: per-entry override, else the file-level claim; an
+        # explicit null on the entry waives it (an entry for a bigger machine).
+        def budget_for(key):
+            if key in e:
+                return e[key], e[key] is None
+            return doc.get(key), False
+
+        budget, budget_waived = budget_for("rss_budget_mb")
 
         if args.update:
             e["prefill_tok_s"] = round(prefill, 2)
@@ -403,32 +417,33 @@ def main():
             # Peak commit: what a smaller machine actually dies on (the arena
             # reservation fails). Drift ceiling, plus its own absolute claim.
             gate_ceiling("commit_mb", commit_peak, e.get("peak_commit_mb"), tol_rss)
-            if "commit_budget_mb" in e:
-                cbudget, cwaived = e.get("commit_budget_mb"), e.get("commit_budget_mb") is None
-            else:
-                cbudget, cwaived = doc.get("commit_budget_mb"), False
+            cbudget, cwaived = budget_for("commit_budget_mb")
             gate_budget(cbudget, commit_peak, cwaived, label="commit")
             # Layout regressions move this while RSS stays put.
             gate_ceiling("faults/tok", fpt, e.get("faults_per_token"),
                          defaults["decode_tol"])
+        else:
+            print(f"{name:28} {'commit':9} {'':>10} {'':>10} {'':>8}  "
+                  f"not measured (memcap_run not found: no commit, no fault count)")
         gate("fp", next(iter(fps)), e.get("fp"), 0.0, exact=True)
         # The numeric fingerprint: which numbers moved, not just that a bit did.
         gate("fpn", next(iter(fpns)), e.get("fpn"), 0.0, exact=True)
         gate_mem("arena_mb", max(arenas), e.get("arena_mb"), tol_mem)
         gate_mem("kv_mb", max(kvs), e.get("kv_mb"), tol_mem)
-        if not e.get("pressure"):
-            gate_ceiling("rss_mb", rss_end, e.get("rss_mb"), tol_rss)
-        else:
+        if e.get("pressure"):
+            # A trimmed resident set is whatever survived the last flush, so it
+            # measures the flush cadence rather than the engine.
             print(f"{name:28} {'rss_mb':9} {'n/a':>10} {rss_end:10.1f} {'':>8}  "
                   f"not gated (trimmed: this is the post-flush residue)")
+            print(f"{name:28} {'peak_rss':9} {'n/a':>10} {rss_peak:10.1f} {'':>8}  "
+                  f"not gated (trimmed)")
+            print(f"{name:28} {'memory':9} {'n/a':>10} {'':>10} {'':>8}  "
+                  f"budget not gated (trimmed)")
+        else:
+            gate_ceiling("rss_mb", rss_end, e.get("rss_mb"), tol_rss)
         if not e.get("pressure"):
             gate_ceiling("peak_rss_mb", rss_peak, e.get("peak_rss_mb"), tol_rss)
             gate_budget(budget, rss_peak, budget_waived)
-        else:
-            # Same reason as rss_mb: a trimmed peak is a high-water mark between
-            # flushes, and the budget claim is about a resident run.
-            print(f"{name:28} {'peak_rss':9} {'n/a':>10} {rss_peak:10.1f} {'':>8}  "
-                  f"peak/budget not gated (trimmed)")
         gate_paging(e.get("expect_paging", "paged" in name), loads, evictions)
         gate("decode", decode, e.get("decode_tok_s"), tol_decode)
         gate("prefill", prefill, e.get("prefill_tok_s"), tol_prefill)
