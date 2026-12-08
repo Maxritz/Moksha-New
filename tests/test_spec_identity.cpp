@@ -108,17 +108,17 @@ void report(const char* what, const std::string& out) {
     std::printf("---- end %s ----\n", what);
 }
 
-// Same calling convention as test_logits_ref: flags with env fallbacks, plus
-// positional arguments so the CMake add_test line stays a plain path list.
+// Paths can be given positionally (the CMake add_test line is a plain path
+// list) or by flag, and the two forms are interchangeable: positionals fill
+// whatever slots the flags left empty, in the order cli, model, drafter.
 void usage() {
     std::fprintf(stderr,
-                 "usage: test_spec_identity [cli] [model] [drafter]\n"
-                 "                            [--cli PATH] [--model PATH] [--drafter PATH]\n"
-                 "                            [--tokens N] [--threads N]\n"
-                 "  cli:     --cli, positional 1, else $MOKSHA_SPEC_CLI\n"
-                 "  model:   --model, positional 2, else $MOKSHA_TEST_MODEL\n"
-                 "  drafter: --drafter, positional 3, else $MOKSHA_TEST_DRAFTER\n"
-                 "  exits 77 (skip) when any of the three is absent\n");
+                 "usage: test_spec_identity [cli|--cli PATH] [model|--model PATH] "
+                 "[drafter|--drafter PATH]\n"
+                 "                          [--tokens N] [--threads N]\n"
+                 "  empty slots fall back to $MOKSHA_SPEC_CLI, $MOKSHA_TEST_MODEL,\n"
+                 "  $MOKSHA_TEST_DRAFTER; --tokens defaults to 48, --threads to 32\n"
+                 "  exits 77 (skip) unless all three paths are known\n");
 }
 
 }  // namespace
@@ -127,43 +127,61 @@ int main(int argc, char** argv) {
     const char* cli = nullptr;
     const char* model = nullptr;
     const char* drafter = nullptr;
+    const char* positional[3] = {nullptr, nullptr, nullptr};
+    int npos = 0;
     int tokens = kTokens;
     int threads = 32;
 
     for (int i = 1; i < argc; ++i) {
         const char* k = argv[i];
-        auto val = [&]() -> const char* { return i + 1 < argc ? argv[++i] : nullptr; };
-        if (std::strcmp(k, "--cli") == 0) {
-            cli = val();
-        } else if (std::strcmp(k, "--model") == 0) {
-            model = val();
-        } else if (std::strcmp(k, "--drafter") == 0) {
-            drafter = val();
-        } else if (std::strcmp(k, "--tokens") == 0) {
-            const char* v = val();
-            if (v) tokens = std::atoi(v);
-        } else if (std::strcmp(k, "--threads") == 0) {
-            const char* v = val();
-            if (v) threads = std::atoi(v);
-        } else if (std::strcmp(k, "-h") == 0 || std::strcmp(k, "--help") == 0) {
+        if (k[0] != '-') {
+            if (npos == 3) {
+                std::printf("error: unexpected argument \"%s\"\n", k);
+                return 2;
+            }
+            positional[npos++] = k;
+            continue;
+        }
+        if (std::strcmp(k, "-h") == 0 || std::strcmp(k, "--help") == 0) {
             usage();
             return 0;
-        } else if (k[0] == '-' && k[1] == '-') {
+        }
+        const bool number = std::strcmp(k, "--tokens") == 0 || std::strcmp(k, "--threads") == 0;
+        const bool path = std::strcmp(k, "--cli") == 0 || std::strcmp(k, "--model") == 0 ||
+                          std::strcmp(k, "--drafter") == 0;
+        if (!number && !path) {
+            std::printf("error: unknown option \"%s\"\n", k);
             usage();
             return 2;
-        } else if (!cli) {
-            cli = k;
-        } else if (!model) {
-            model = k;
-        } else if (!drafter) {
-            drafter = k;
         }
+        if (i + 1 >= argc) {
+            std::printf("error: %s needs a value\n", k);
+            return 2;
+        }
+        const char* v = argv[++i];
+        const int n = std::atoi(v);
+        if (number && n < 1) {
+            std::printf("error: %s needs a positive integer, got \"%s\"\n", k, v);
+            return 2;
+        }
+        if (std::strcmp(k, "--cli") == 0) cli = v;
+        else if (std::strcmp(k, "--model") == 0) model = v;
+        else if (std::strcmp(k, "--drafter") == 0) drafter = v;
+        else if (std::strcmp(k, "--tokens") == 0) tokens = n;
+        else threads = n;
     }
+
+    const char** slots[3] = {&cli, &model, &drafter};
+    for (int i = 0; i < npos; ++i)
+        for (const char** s : slots)
+            if (!*s) {
+                *s = positional[i];
+                break;
+            }
+
     if (!cli) cli = std::getenv("MOKSHA_SPEC_CLI");
     if (!model) model = std::getenv("MOKSHA_TEST_MODEL");
     if (!drafter) drafter = std::getenv("MOKSHA_TEST_DRAFTER");
-    if (tokens < 1) tokens = kTokens;
-    if (threads < 1) threads = 32;
     if (!model || !drafter || !cli) {
         std::printf("SKIP: set MOKSHA_TEST_MODEL and MOKSHA_TEST_DRAFTER (and pass the CLI path) "
                     "to run the --spec identity gate\n");
