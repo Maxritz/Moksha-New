@@ -577,8 +577,12 @@ prompt takes exactly the path the old build took, confirmed at 4 alternating run
 on a 67-token Llama-3.2-1B Q8_0 prompt (157.4 vs 153.5 tok/s, inside the ~5%
 run spread); tiling 8 at every width is what the rule avoids, 157.4 vs 122.7
 tok/s over 4 alternating runs (1.28× slower), and the one case the rule does
-change — a 5–8 token prompt — is not slower (5 alternating runs at 5 tokens:
-47.1 vs 48.6 ms/token). Output byte-identical to an A/B build of the same
+change — a 5–8 token prompt — is not slower: 5 alternating runs at 5 tokens
+(47.1 vs 48.6 ms/token), 5 at 6 tokens on two prompts (39.7 vs 39.6, 39.2 vs
+39.2), 6 at 8 tokens (29.9 vs 29.9). Power is limited because such a prompt costs
+~237 ms regardless of token count (dense weights fault in once per process), so
+this bounds a GEMM penalty at a few percent instead of proving equality; the rule
+stays because tile 8 covers 5–8 tokens in one weight pass where tile 4 needs two. Output byte-identical to an A/B build of the same
 source with the tile forced to 4. The 2× the replay removal should have bought is not reached because
 the single-row form streams at 27–31 GB/s where the two-row form ran at the
 40 GB/s ceiling — that is the 1.4× per-projection steady state (1.0–1.3 → 0.72–

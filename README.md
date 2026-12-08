@@ -260,8 +260,15 @@ block and the narrower `k`/`v` GEMMs. Dense prefill keeps the 4-token tile above
 alternating runs on a 67-token Llama-3.2-1B Q8_0 prompt put it at 157.4 vs 153.5
 tok/s, inside the ~5% run spread. Tiling 8 at every width is what the rule avoids:
 157.4 vs 122.7 tok/s over the same 4 alternating runs, 1.28× slower. The only
-case the rule actually changes is a 5–8 token prompt, and it is not slower there
-(5 alternating runs at 5 tokens: 47.1 vs 48.6 ms/token). 48 greedy tokens of
+case the rule actually changes is a 5–8 token prompt, and it is not slower there:
+5 alternating runs at 5 tokens (47.1 vs 48.6 ms/token), 5 at 6 tokens on two
+prompts (39.7 vs 39.6 and 39.2 vs 39.2 ms/token), 6 at 8 tokens (29.9 vs 29.9) —
+all inside the run spread. That test has limited resolving power, though: a 5–8
+token prefill costs ~237 ms in any token count because the dense weights fault in
+once per process, so the GEMM under test is a small part of it and the bound is
+"no penalty of a few percent", not proof of equality. The reason it is not
+narrowed to the drafter is that tile 8 covers the whole 5–8 range in one weight
+pass where tile 4 needs two, and the one-row form still streams at 27–31 GB/s. 48 greedy tokens of
 `--spec` output are byte-identical to an A/B build of the same source with the
 tile forced back to 4. What is left of the
 block is 10.2 ms/block outside its projections: norms, rope and a scalar swiglu
