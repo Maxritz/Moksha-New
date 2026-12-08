@@ -520,7 +520,13 @@ expert bandwidth is 34.2 GB/s at `--bake 8` and 33.7 GB/s at `--bake 4`, against
 resident expert GEMV is within 15% of the machine, so a faster int-dot kernel has
 ~1.18× left in it at most, while halving the bytes (`--bake 4` over `--bake 8`)
 is 1.30× on Q2_K_XL and 1.40× on IQ3_S, and 1.55×/3.3× over the unbaked source
-formats (whose 8.1 GB/s is ALU-bound grid decode, not bandwidth). Rejected with
+formats (whose 8.1 GB/s is ALU-bound grid decode, not bandwidth). The bake is not
+numerically free, which the bits-per-weight comparison alone would have implied:
+against the unbaked model at temperature 0, 2 of 5 greedy 48-token continuations
+differ and 2 of 44 positions flip their argmax, with the top-1 logprob moving
+0.044 nats on average (mean top1–top2 gap 1.55) and shared top-16 entries 0.135
+(median 0.089, p95 0.42, max 0.90). Both settings reproduce on a re-run, so this
+is the re-pack, not noise; `--bake 0` is the exact path. Rejected with
 measurements: the fused `gemv_gate_up`/`gemv_down` route for Inkling (bit-identical
 text, 0–1.3% — 24 dispatches and 16 redundant x-quantizes per application are not
 where the time goes), gathers/TLB (85% of achievable bandwidth on contiguous
@@ -542,8 +548,11 @@ Q6_K/Q8_0 attention traffic and is 1.16–1.17× decode: 134.7 → 115.8 and
 135.3 → 116.3 ms/token (7.4 → 8.6 tok/s) on a code and a prose prompt. It also
 changes the greedy text on both (`#include`→`struct`, "Why a compiler inlines
 small functions?"→"Why does a compiler inline small functions?"), because
-Q6_K/Q8_0 → Q4_0 lowers precision where the expert bake raises it, so it cannot
-ship while `--spec` must stay byte-identical to plain greedy. The
+Q6_K/Q8_0 → Q4_0 lowers precision where the expert bake raises bits-per-weight
+(and the expert bake moves the distribution too — measured above). Unlike a
+kernel change, `--spec` cannot absorb that: both plain decode and the verifier
+would decode the changed text, so it is a fidelity decision about the model, not
+a free 1.17×, and it was reverted rather than kept. The
 precision-preserving subset (Q6_K → Q8_0 at `--bake 8`, 0.12 GiB) measured
 176.1 vs 179.6 and 178.3 vs 182.8 ms/token — no win. What the dense side has
 left is not bytes: it streams at ≈19 GB/s against the baked experts' 33.7 GB/s

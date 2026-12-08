@@ -395,9 +395,21 @@ numbers above come from 71 positions (7 prompt + 64 generated) on each of the tw
 prompts, grouped by (layer, application) over consecutive-position windows.
 
 **What that leaves is bytes: use `--bake 4`.** It halves the expert payload
-against `--bake 8` and is still a *higher* precision than either source
+against `--bake 8` and is a *higher* bits-per-weight than either source
 checkpoint (Q4_0 4.5 bpw against Q2_K's 2.6 and IQ3_S's 3.4), so it is bought
-with RAM (12.8 GiB), not accuracy: 1.55× on Q2_K_XL and 3.3× on IQ3_S.
+mainly with RAM (12.8 GiB): 1.55× on Q2_K_XL and 3.3× on IQ3_S. Bits per weight
+is an argument, not a measurement, so this was measured too — and the bake is
+**not numerically identical to the unbaked model**. On Q2_K_XL at temperature 0:
+greedy 48-token continuations over 5 prompts differ on 2 of them (one changes its
+very first token), and over 44 prompt positions dumped by
+`moksha_logits --top-k 16` the top-1 logprob moves by 0.044 nats on average with
+the argmax flipping at 2 positions, while shared top-16 entries move 0.135 nats
+(median 0.089, p95 0.42, max 0.90). Both settings reproduce byte-identically on a
+re-run, so that is the bake and not run noise. It is small against the model's own
+top1–top2 gap (mean 1.55 nats), which is why 3 of the 5 prompts are untouched,
+but it is not zero: a prompt sitting on a near-tie decodes a different sentence.
+`--bake 0` is the exact-code path. `--spec` stays token-identical to plain greedy
+at either setting, because the target verifies every candidate.
 
 **The dense weights do not bake.** The bake covers only the expert slabs, so
 `linear-projections` is still 27.0% and `linear-output` 21.1% of decode at
