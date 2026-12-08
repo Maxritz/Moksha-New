@@ -1,7 +1,9 @@
 // MOKSHA — worker pool implementation (spin-wait + lock-free task grab).
 #include "core/threadpool.h"
 
+#include <chrono>
 #include <cstdio>
+#include <cstdlib>
 #include <thread>
 
 #if defined(__x86_64__) || defined(_M_X64)
@@ -50,6 +52,11 @@ bool ThreadPool::init(u32 total_threads) {
     if (total_threads > kMaxThreads) total_threads = kMaxThreads;
     n_ = total_threads;
     n_workers_ = total_threads - 1;
+    // Same switch the engine's trace counters use: a trap that costs two clock
+    // reads per task must not run in a benchmark that did not ask for it.
+    instrument_ = std::getenv("MOKSHA_TRACE") != nullptr;
+    timing_ = Timing{};
+    for (auto& b : busy_) b = 0.0;
     stop_.store(false, std::memory_order_release);
     state_.store(0, std::memory_order_relaxed);
     remaining_.store(0, std::memory_order_relaxed);
@@ -149,7 +156,13 @@ void ThreadPool::loop(u32 id) {
             wstate_[id].store(1, std::memory_order_release);
             {
                 TaskScope scope;
-                fn(ctx, idx, id);
+                if (instrument_) {
+                    const auto tb = std::chrono::steady_clock::now();
+                    fn(ctx, idx, id);
+                    busy_[id] += std::chrono::duration<f64>(std::chrono::steady_clock::now() - tb).count();
+                } else {
+                    fn(ctx, idx, id);
+                }
             }
             wstate_[id].store(0, std::memory_order_release);
             {
@@ -168,8 +181,26 @@ void ThreadPool::run(TaskFn fn, void* ctx, u32 count) {
     if (count == 0 || fn == nullptr) return;
     if (t_in_task || n_workers_ == 0) {
         // Re-entrant or single-threaded: execute inline, still deterministic.
+        // Utilisation is 100% by construction here (one thread, no barrier), and
+        // it is recorded that way so a 1-thread run cannot look like a stall.
         TaskScope scope;
-        for (u32 i = 0; i < count; ++i) fn(ctx, i, 0);
+        f64 busy = 0.0;
+        const auto tb0 = instrument_ ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+        for (u32 i = 0; i < count; ++i) {
+            if (instrument_) {
+                const auto tb = std::chrono::steady_clock::now();
+                fn(ctx, i, 0);
+                busy += std::chrono::duration<f64>(std::chrono::steady_clock::now() - tb).count();
+            } else {
+                fn(ctx, i, 0);
+            }
+        }
+        if (instrument_) {
+            timing_.wall_s = std::chrono::duration<f64>(std::chrono::steady_clock::now() - tb0).count();
+            timing_.busy_s = busy;
+            timing_.tasks = count;
+            timing_.threads = 1;
+        }
         return;
     }
 
@@ -177,6 +208,12 @@ void ThreadPool::run(TaskFn fn, void* ctx, u32 count) {
     // observe it also observe fn_/ctx_/count_. job_gen_ is stored between the
     // fields and state_ so a worker can validate its snapshot against the
     // generation the fields belong to.
+    const bool inst = instrument_;
+    const auto wall_begin = inst ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+    if (inst) {
+        for (u32 i = 0; i <= n_workers_ && i < kMaxThreads; ++i) busy_[i] = 0.0;
+    }
+
     const u64 cur = state_.load(std::memory_order_relaxed);
     const u32 gen = gen_of(cur) + 1;
     JobSlot& slot = slots_[gen & 1u];
@@ -197,7 +234,13 @@ void ThreadPool::run(TaskFn fn, void* ctx, u32 count) {
             const u32 idx = idx_of(c);
             if (idx >= count) break;
             if (!state_.compare_exchange_weak(c, c + 1, std::memory_order_relaxed)) continue;
-            fn(ctx, idx, 0);
+            if (inst) {
+                const auto tb = std::chrono::steady_clock::now();
+                fn(ctx, idx, 0);
+                busy_[0] += std::chrono::duration<f64>(std::chrono::steady_clock::now() - tb).count();
+            } else {
+                fn(ctx, idx, 0);
+            }
             {
                 const u32 prev = remaining_.fetch_sub(1, std::memory_order_acq_rel);
                 if (prev == 0) on_underflow(0);
@@ -221,6 +264,17 @@ void ThreadPool::run(TaskFn fn, void* ctx, u32 count) {
         }
     }
     wstate_[0].store(0, std::memory_order_release);
+
+    if (inst) {
+        // Every busy_ write happens before its owner's fetch_sub, so once
+        // remaining_ reads zero the slots are complete.
+        f64 busy = 0.0;
+        for (u32 i = 0; i <= n_workers_ && i < kMaxThreads; ++i) busy += busy_[i];
+        timing_.wall_s = std::chrono::duration<f64>(std::chrono::steady_clock::now() - wall_begin).count();
+        timing_.busy_s = busy;
+        timing_.tasks = count;
+        timing_.threads = n_;
+    }
 }
 
 void ThreadPool::dump_stall() const {

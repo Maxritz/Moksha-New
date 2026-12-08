@@ -299,3 +299,70 @@ against dispatch wall, reported in the MoE trace row as utilisation. If
 utilisation < 85% the fix is dispatch structure; if ~100% the fix is per-thread
 memory behaviour, and the ceiling above says it is worth at most 1.39x on the
 MoE phase (1.14x end to end) — not the 3-4x the earlier dense-model numbers were.
+
+---
+
+## RUN-012 — synchronisation trap: is the MoE loss barrier wait or per-thread memory?
+
+Question (from RUN-011): the residual was not the kernel, granularity, page
+scatter, MLP or false sharing, so it hid either "between dispatches" (barrier /
+wake latency) or inside sustained per-thread requests. That was not
+distinguishable without a busy/idle number. This run builds the number first and
+is forbidden from touching the dispatch until it exists.
+
+### INSTRUMENT
+`ThreadPool` now times every task body (`steady_clock` around `fn(ctx,idx,id)`,
+accumulated per worker slot, summed when `remaining_` reaches zero) and records,
+per dispatch: `wall_s`, `busy_s` (sum over tasks, not average), `tasks`, `threads`.
+Utilisation = busy / (wall x threads); `moe_par` = utilisation x threads, i.e. the
+effective thread count. Gated on `MOKSHA_TRACE`, accumulated over the two MoE
+dispatches per layer and printed on the existing row:
+
+```
+TRACE stage=decode kernel=MoE GEMV ... moe_util=87.7% moe_par=14.03 moe_busy_ms=2672.57 moe_wall_ms=190.53 moe_threads=16
+```
+
+Cost of leaving it on: 57.6 -> 58.0 ms/token at 16 threads (+0.5%), measured with
+the trap off and on, two runs each. `tests/test_pool_util.cpp` pins the arithmetic
+(tasks counted, wall >= busy/threads, 1-thread reads 100%, heavy dispatch counts
+every worker).
+
+### MEASUREMENT — Qwen3-30B-A3B Q2_K, 8 tokens, MoE phase only
+| threads | MoE GB/s | Gdot/s | util | moe_par | busy_ms | wall_ms |
+|---|---|---|---|---|---|---|
+| 1 | 2.87 | 7.92 | 100.0% | 1.00 | 1829.93 | 1829.93 |
+| 4 | 10.93 | 30.20 | 96.4% | 3.85 | 1849.52 | 479.85 |
+| 8 | 19.90 | 54.96 | 94.0% | 7.52 | 1983.36 | 263.66 |
+| 16 | 27.50 | 76.00 | 87.7% | 14.03 | 2672.57 | 190.53 |
+
+### DECOMPOSITION of the 16-thread gap to ideal scaling
+Ideal wall = busy/threads. Two separable losses:
+- idle (wall - busy/threads): 0 / 17.5 / 15.8 / **23.5 ms** at 16 threads
+  = 12.3% of MoE wall. This is barrier, wake latency and caller spin.
+- slower per-task work (busy at T threads vs the 1-thread busy, i.e. work that
+  grows with contention): 0 / +19.6 / +153.4 / **+842.6 ms of thread-time**
+  = +52.7 ms of wall at 16 threads. Per-task busy goes 298 -> 301 -> 323 -> 435 us.
+
+So of the 40% shortfall from ideal at 16 threads, roughly two thirds is per-thread
+memory behaviour and one third is dispatch idle. `moe_util` = 87.7% is above the
+85% line RUN-011 set for calling it a dispatch problem.
+
+### CORRECTION TO RUN-011
+The 22.09 GB/s (72% of the 30.7 GB/s ceiling) was measured at 4 steps, where the
+first tokens still carry warm-up. At 8 steps the same phase runs 27.5 GB/s = **90%
+of the ceiling**, and end-to-end decode is 58.2 ms/token, not 68. The trap did not
+cause this: with it off the run is 57.6-57.7 ms/token. The remaining room is not
+28% but ~10%.
+
+### CONCLUSION
+The missing throughput is predominantly per-thread memory behaviour; barrier wait
+is real, grows with thread count (0 -> 12.3% from 1 to 16 threads) and is the
+smaller term. Even a free barrier buys busy/threads = 167 ms instead of 190.5 ms
+on a phase that is 41% of the token: **1.14x on the MoE phase, ~1.05x end to end**,
+which matches RUN-011's ceiling estimate. Not worth restructuring the dispatch.
+
+### OBSERVATION worth keeping
+With 8 tasks of ~50 us the caller claims every task before the workers wake
+(measured: 1 claimed thread, utilisation 25%). Utilisation numbers only mean
+something for dispatches heavy enough to engage the pool; MoE tasks (~300 us
+here) do. A future cheap-dispatch path would need to check `moe_par`, not assume.

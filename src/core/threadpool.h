@@ -36,6 +36,24 @@ class ThreadPool {
     void run(TaskFn fn, void* ctx, u32 count);
     u32 size() const { return n_; }
 
+    // Synchronisation trap, MOKSHA_TRACE only: what the dispatch that just
+    // returned actually spent, summed over workers rather than averaged.
+    //   utilisation = busy_s / (wall_s * threads)
+    // Near 100% means every thread was inside a task for the whole dispatch, so a
+    // shortfall in throughput is per-thread behaviour (memory latency, cache
+    // contention) and restructuring the dispatch cannot help. Well under 100%
+    // means threads were parked, spinning on the generation counter, or waiting
+    // at the completion barrier -- that is dispatch structure, and it is where a
+    // reshape pays. Both are taken from one steady_clock read per task, so the
+    // numbers carry roughly a 100 ns quantum per task.
+    struct Timing {
+        f64 wall_s = 0;
+        f64 busy_s = 0;
+        u32 tasks = 0;
+        u32 threads = 0;
+    };
+    const Timing& last_timing() const { return timing_; }
+
     // Print what every thread in the pool is doing right now. Called by
     // test_pool_stress's monitor so a hang explains itself instead of wedging
     // the run; callable from a debugger too.
@@ -65,6 +83,13 @@ class ThreadPool {
     // 0 = parked, 1 = inside a task, 2 = caller waiting for completion.
     std::atomic<u32> wstate_[kMaxThreads]{};
     std::atomic<u32> widx_[kMaxThreads]{};
+
+    // Per-worker busy seconds for the dispatch in flight, indexed like wstate_
+    // (0 = caller). Written only by its owner and read after remaining_ reaches
+    // zero, so the fetch_sub's release pairs with the caller's acquire.
+    f64 busy_[kMaxThreads]{};
+    Timing timing_{};
+    bool instrument_ = false;
 
     // Job descriptor, double-buffered by generation parity. A worker resolving
     // generation g reads slot (g & 1); the caller only rewrites that slot for

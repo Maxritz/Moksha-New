@@ -68,6 +68,11 @@ struct TraceMatmul {
     // larger half of a MoE token -- is invisible.
     f64 moe_s = 0;
     u64 moe_calls = 0, moe_bytes = 0, moe_products = 0;
+    // Synchronisation trap (RUN-011): per-task busy seconds summed over workers,
+    // and the dispatch walls they were measured against. busy/(wall*threads) is
+    // the utilisation printed on the MoE row.
+    f64 moe_busy_s = 0, moe_wall_s = 0;
+    u32 moe_threads = 1;
 };
 struct TraceStage {
     std::array<TraceLayer, 256> layer{};
@@ -137,14 +142,14 @@ struct DeepTrace {
         }
 
         auto print_kernel = [&](const char* label, u64 calls, u64 weight_bytes, u64 products,
-                                f64 sec) {
+                                f64 sec, const char* extra = "") {
             if (!calls) return;
             std::fprintf(stderr,
                          "TRACE stage=%s kernel=%-10s calls=%llu weights=%.1fMiB "
-                         "weight-token-dots=%.3fG host_ms=%.2f avg_us=%.2f equiv_Gdot/s=%.2f\n",
+                         "weight-token-dots=%.3fG host_ms=%.2f avg_us=%.2f equiv_Gdot/s=%.2f%s\n",
                          name, label, static_cast<unsigned long long>(calls),
                          weight_bytes / 1048576.0, products / 1.0e9, sec * 1000.0,
-                         sec * 1.0e6 / calls, rate(products, sec));
+                         sec * 1.0e6 / calls, rate(products, sec), extra);
         };
         print_kernel("PTQ1 GEMV", m.ptq1_gemv_calls, m.ptq1_gemv_bytes,
                      m.ptq1_gemv_products, m.ptq1_gemv_s);
@@ -154,7 +159,19 @@ struct DeepTrace {
                      m.ptq1_gemm_products, m.ptq1_gemm_s);
         print_kernel("other GEMM", m.other_gemm_calls, m.other_gemm_bytes,
                      m.other_gemm_products, m.other_gemm_s);
-        print_kernel("MoE GEMV", m.moe_calls, m.moe_bytes, m.moe_products, m.moe_s);
+        // The trap's reading, on the row it belongs to. moe_util is task time over
+        // the dispatch walls of this stage, so it is comparable across thread
+        // counts; moe_par is the same number as an effective thread count.
+        char moe_util[192] = "";
+        if (m.moe_wall_s > 0.0 && m.moe_threads > 0) {
+            const f64 util = 100.0 * m.moe_busy_s / (m.moe_wall_s * m.moe_threads);
+            std::snprintf(moe_util, sizeof(moe_util),
+                          " moe_util=%.1f%% moe_par=%.2f moe_busy_ms=%.2f moe_wall_ms=%.2f "
+                          "moe_threads=%u",
+                          util, util * m.moe_threads / 100.0, m.moe_busy_s * 1000.0,
+                          m.moe_wall_s * 1000.0, m.moe_threads);
+        }
+        print_kernel("MoE GEMV", m.moe_calls, m.moe_bytes, m.moe_products, m.moe_s, moe_util);
         for (u32 l = 0; l < kLayers; ++l) {
             const TraceLayer& t = stage.layer[l];
             if (!t.linear_calls && !t.full_calls && !t.ffn_calls) continue;
@@ -1949,13 +1966,24 @@ void Engine::gemv_gate_up(TensorType tg, TensorType tu, const u8* const* wg,
     }
     const f64 t_tr = trace_on() ? now_s() : 0.0;
     const u64 ru = type_row_bytes(tu, cols);
-    auto record_moe = [&]() {
+    // busy/wall come from the pool's trap; the serial path has no barrier to wait
+    // at, so it passes nothing and records itself as one thread at 100%.
+    auto record_moe = [&](f64 busy_s = -1.0, f64 wall_s = 0.0, u32 threads = 1) {
         if (!trace_on()) return;
         TraceMatmul& m = trace_stage(prefilling_).matmul;
-        m.moe_s += now_s() - t_tr;
+        const f64 elapsed = now_s() - t_tr;
+        m.moe_s += elapsed;
         m.moe_calls += k;
         m.moe_bytes += static_cast<u64>(k) * rows * (rb + ru);
         m.moe_products += static_cast<u64>(k) * rows * cols * 2;
+        if (busy_s < 0.0 || wall_s <= 0.0) {
+            busy_s = elapsed;
+            wall_s = elapsed;
+            threads = 1;
+        }
+        m.moe_busy_s += busy_s;
+        m.moe_wall_s += wall_s;
+        m.moe_threads = threads;
     };
     if (pool_.size() <= 1 || static_cast<u64>(k) * rows * cols < (1ull << 17)) {
         for (u32 e = 0; e < k; ++e) {
@@ -1988,7 +2016,10 @@ void Engine::gemv_gate_up(TensorType tg, TensorType tu, const u8* const* wg,
         job.xsums = xsums_.data();
     }
     pool_.run(gate_up_task, &job, tasks);
-    record_moe();
+    {
+        const auto& tm = pool_.last_timing();
+        record_moe(tm.busy_s, tm.wall_s, tm.threads);
+    }
 }
 
 void Engine::gemv_down(TensorType td, const u8* const* wd, const f32* const* x, f32* const* y,
@@ -2009,13 +2040,22 @@ void Engine::gemv_down(TensorType td, const u8* const* wd, const f32* const* x, 
                                           xsums2_.data() + static_cast<u64>(e) * ns, cols);
     }
     const f64 t_tr = trace_on() ? now_s() : 0.0;
-    auto record_moe = [&]() {
+    auto record_moe = [&](f64 busy_s = -1.0, f64 wall_s = 0.0, u32 threads = 1) {
         if (!trace_on()) return;
         TraceMatmul& m = trace_stage(prefilling_).matmul;
-        m.moe_s += now_s() - t_tr;
+        const f64 elapsed = now_s() - t_tr;
+        m.moe_s += elapsed;
         m.moe_calls += k;
         m.moe_bytes += static_cast<u64>(k) * rows * rb;
         m.moe_products += static_cast<u64>(k) * rows * cols;
+        if (busy_s < 0.0 || wall_s <= 0.0) {
+            busy_s = elapsed;
+            wall_s = elapsed;
+            threads = 1;
+        }
+        m.moe_busy_s += busy_s;
+        m.moe_wall_s += wall_s;
+        m.moe_threads = threads;
     };
     if (pool_.size() <= 1 || static_cast<u64>(k) * rows * cols < (1ull << 17)) {
         for (u32 e = 0; e < k; ++e) {
@@ -2043,7 +2083,10 @@ void Engine::gemv_down(TensorType td, const u8* const* wd, const f32* const* x, 
         job.xsums2 = xsums2_.data();
     }
     pool_.run(down_task, &job, tasks);
-    record_moe();
+    {
+        const auto& tm = pool_.last_timing();
+        record_moe(tm.busy_s, tm.wall_s, tm.threads);
+    }
 }
 
 void Engine::attention(u32 kv_slot, u32 pos, const f32* sinks) {
