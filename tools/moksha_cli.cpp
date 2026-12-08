@@ -42,6 +42,9 @@ struct Args {
     int loop_end = 0;
     bool evict_lfu = true;
     bool kv_compressed = false;
+    int bake = 0;  // 0 = source formats, 4 = Q4_0 bake, 8 = Q8_0 bake
+    const char* drafter = nullptr;  // dflash block drafter (DSpark)
+    bool spec = false;              // draft+verify instead of plain decode
     bool warm = false;
     int warm_gb = 12;
 };
@@ -67,6 +70,9 @@ void usage() {
         "  --loop-end N       one past the last looped layer (default all layers)\n"
         "  --evict RULE       slot victim rule: lfu (default) or next-use\n"
         "  --kvq4             store KV in the Q4_0-compressed ring (7.1x smaller)\n"
+        "  --bake 4|8         re-pack all routed experts into Q4_0/Q8_0 in RAM\n"
+        "  --drafter PATH     attach a dflash (DSpark) block drafter to this model\n"
+        "  --spec             decode by drafting blocks and verifying them greedily\n"
         "  --inspect          print GGUF tensor table and exit\n"
         "  --bench            run a decode benchmark and exit\n"
         "  --telemetry PATH   JSONL trace\n",
@@ -150,6 +156,18 @@ bool parse(int argc, char** argv, Args& a) {
             a.inspect = true;
         } else if (k == "--kvq4") {
             a.kv_compressed = true;
+        } else if (k == "--drafter") {
+            a.drafter = next("--drafter");
+        } else if (k == "--spec") {
+            a.spec = true;
+        } else if (k == "--bake") {
+            const char* v = next("--bake");
+            if (!v) return false;
+            a.bake = std::atoi(v);
+            if (a.bake != 0 && a.bake != 4 && a.bake != 8) {
+                std::fprintf(stderr, "--bake expects 0 (off), 4 (Q4_0) or 8 (Q8_0)\n");
+                return false;
+            }
         } else if (k == "--bench") {
             a.bench = true;
         } else if (k == "--greedy") {
@@ -209,6 +227,11 @@ void print_info(moksha::Engine& e) {
                     static_cast<double>(e.decode_expert_count()) * e.store().slot_bytes() /
                         (1024.0 * 1024.0 * 1024.0),
                     e.warm_seconds());
+    if (e.bake().active())
+        std::printf("  bake      all experts -> %s | %.2f GiB resident | %.2fs at load\n",
+                    moksha::type_name(e.bake().type()),
+                    static_cast<double>(e.bake().bytes()) / (1024.0 * 1024.0 * 1024.0),
+                    e.bake().seconds());
     std::printf("  memory    arena %.1f MiB | kv %.1f MiB | payload %.1f MiB\n",
                 static_cast<double>(s.arena_bytes) / (1024.0 * 1024.0),
                 static_cast<double>(s.kv_bytes) / (1024.0 * 1024.0),
@@ -336,6 +359,101 @@ bool generate(moksha::Engine& e, moksha::Sampler& s, const std::string& prompt, 
     return true;
 }
 
+// Speculative decode with a DSpark block drafter. Verification is greedy and
+// sequential: a candidate is committed only when the target's own next token is
+// identical, so the emitted sequence is exactly plain greedy's. The cost is one
+// target forward per committed token, so this measures acceptance, not speed.
+bool speculate(moksha::Engine& e, moksha::Sampler& s, const std::string& prompt, int max_tokens,
+               bool stream) {
+    const moksha::Tokenizer& tok = e.tokenizer();
+    std::vector<moksha::u32> ids(prompt.size() + 16);
+    const moksha::u32 n = tok.encode(prompt, ids.data(), static_cast<moksha::u32>(ids.size()));
+    char err[512];
+    const f64 tp0 = moksha::now_s();
+    if (!e.prefill(ids.data(), n, err, sizeof(err))) {
+        std::fprintf(stderr, "error: %s\n", err);
+        return false;
+    }
+    const f64 tp1 = moksha::now_s();
+    if (stream) {
+        std::fwrite(prompt.data(), 1, prompt.size(), stdout);
+        std::fflush(stdout);
+    }
+    u32 pos = e.position();
+    u32 last = n ? ids[n - 1] : 0;
+    std::vector<moksha::u32> cand(64);
+    u64 blocks = 0, proposed = 0, accepted = 0;
+    u32 slot_try[8] = {0}, slot_hit[8] = {0};
+    f64 draft_s = 0.0;
+    int emitted = 0;
+    char buf[256];
+    auto emit = [&](moksha::u32 t) {
+        const moksha::u64 len = tok.decode_token(t, buf, sizeof(buf));
+        if (stream && len) {
+            std::fwrite(buf, 1, static_cast<size_t>(len), stdout);
+            std::fflush(stdout);
+        }
+        ++emitted;
+    };
+    auto commit = [&](moksha::u32 t) -> bool {
+        emit(t);
+        if (!e.eval(t, pos)) return false;
+        ++pos;
+        last = t;
+        return true;
+    };
+    const f64 t0 = moksha::now_s();
+    bool done = false;
+    while (!done && emitted < max_tokens && pos < e.n_ctx()) {
+        moksha::u32 next = s.pick(e.logits(), e.vocab());
+        if (tok.is_eog(next)) break;
+        const u32 ncand = e.draft_propose(last, cand.data());
+        draft_s += e.drafter().last_seconds();
+        if (ncand) ++blocks;
+        proposed += ncand;
+        u32 i = 0;
+        while (i < ncand) {
+            const bool hit = cand[i] == next;
+            if (i < 8) {
+                ++slot_try[i];
+                if (hit) ++slot_hit[i];
+            }
+            if (!hit) break;
+            if (!commit(next)) { done = true; break; }
+            ++accepted;
+            ++i;
+            if (emitted >= max_tokens || pos >= e.n_ctx()) { done = true; break; }
+            next = s.pick(e.logits(), e.vocab());
+            if (tok.is_eog(next)) { done = true; break; }
+        }
+        if (done) break;
+        if (!commit(next)) break;
+    }
+    const f64 dt = moksha::now_s() - t0;
+    if (stream) std::printf("\n");
+    if (dt > 0.0 && emitted > 0) {
+        std::printf("[%d tokens | %.2f tok/s | %.1f ms/token]\n", emitted,
+                    static_cast<double>(emitted) / dt,
+                    1000.0 * dt / static_cast<double>(emitted));
+    }
+    std::printf("[spec blocks %llu | proposed %llu | accepted %llu (%.0f%%) | draft %.1f ms/block]\n",
+                (unsigned long long)blocks, (unsigned long long)proposed,
+                (unsigned long long)accepted,
+                proposed ? 100.0 * static_cast<double>(accepted) / static_cast<double>(proposed) : 0.0,
+                blocks ? 1000.0 * draft_s / static_cast<double>(blocks) : 0.0);
+    std::printf("[spec slots]");
+    for (u32 k = 0; k < 8; ++k) {
+        if (!slot_try[k]) continue;
+        std::printf(" %u:%u/%u", k + 1, slot_hit[k], slot_try[k]);
+    }
+    std::printf("\n");
+    if (n > 0 && tp1 > tp0)
+        std::printf("[prefill %u tok | %.2f tok/s | %.1f ms/token]\n", n,
+                    static_cast<double>(n) / (tp1 - tp0),
+                    1000.0 * (tp1 - tp0) / static_cast<double>(n));
+    return true;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -354,6 +472,7 @@ int main(int argc, char** argv) {
     o.loop_end = static_cast<u32>(a.loop_end > 0 ? a.loop_end : 0);
     o.evict = a.evict_lfu ? moksha::EvictPolicy::Lfu : moksha::EvictPolicy::NextUse;
     o.kv_compressed = a.kv_compressed;
+    o.bake_bits = static_cast<u32>(a.bake > 0 ? a.bake : 0);
     o.warm = a.warm;
     o.warm_gb = static_cast<u32>(a.warm_gb > 0 ? a.warm_gb : 0);
 
@@ -364,6 +483,16 @@ int main(int argc, char** argv) {
     if (!e.load(a.model, o, err, sizeof(err))) {
         std::fprintf(stderr, "load failed: %s\n", err);
         return 1;
+    }
+    if (a.drafter) {
+        if (!e.attach_drafter(a.drafter, err, sizeof(err))) {
+            std::fprintf(stderr, "drafter failed: %s\n", err);
+            return 1;
+        }
+        const moksha::Dflash::Params& dp = e.drafter().params();
+        std::printf("drafter    %s | %uL | block %u | taps", a.drafter, dp.n_layer, dp.block_size);
+        for (u32 t = 0; t < dp.n_taps; ++t) std::printf(" %u%s", dp.tap[t], dp.tap_final[t] ? "(final)" : "");
+        std::printf(" | vocab %u\n", dp.n_vocab);
     }
     print_info(e);
 
@@ -390,7 +519,8 @@ int main(int argc, char** argv) {
     }
 
     if (a.prompt) {
-        const bool ok = generate(e, s, a.prompt, a.tokens, true, a.ids);
+        const bool ok = a.spec ? speculate(e, s, a.prompt, a.tokens, true)
+                               : generate(e, s, a.prompt, a.tokens, true, a.ids);
         return ok ? 0 : 1;
     }
 

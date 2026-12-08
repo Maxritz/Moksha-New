@@ -74,6 +74,7 @@ void usage() {
                  "  --len N        repeat --ids cyclically until N tokens (8K prefill)\n"
                  "  --from N       only dump positions >= N; the prefix is batched\n"
                  "  --kvq4         store KV in the Q4_0 ring (7.1x smaller)\n"
+                 "  --bake 4|8     re-pack all routed experts into Q4_0/Q8_0 in RAM\n"
                  "  --out FILE     write here instead of stdout\n");
 }
 
@@ -85,6 +86,7 @@ int main(int argc, char** argv) {
     const char* out_path = nullptr;
     int ctx = 0;  // 0 = size it from the prompt
     bool kvq4 = false;
+    int bake_bits = 0;
     int threads = 8;
     int topk = 8;
     int len_arg = 0;
@@ -107,6 +109,13 @@ int main(int argc, char** argv) {
             if (v) threads = std::atoi(v);
         } else if (std::strcmp(k, "--kvq4") == 0) {
             kvq4 = true;
+        } else if (std::strcmp(k, "--bake") == 0) {
+            const char* v = val();
+            if (v) bake_bits = std::atoi(v);
+            if (bake_bits != 0 && bake_bits != 4 && bake_bits != 8) {
+                std::fprintf(stderr, "--bake expects 0 (off), 4 (Q4_0) or 8 (Q8_0)\n");
+                return 2;
+            }
         } else if (std::strcmp(k, "--len") == 0) {
             const char* v = val();
             if (v) len_arg = std::atoi(v);
@@ -168,6 +177,7 @@ int main(int argc, char** argv) {
     opts.n_threads = static_cast<u32>(threads);
     opts.n_ctx = static_cast<u32>(ctx);
     opts.kv_compressed = kvq4;
+    opts.bake_bits = static_cast<unsigned>(bake_bits > 0 ? bake_bits : 0);
     opts.paged = false;  // resident: the comparison is about math, not paging
 
     moksha::Engine engine;

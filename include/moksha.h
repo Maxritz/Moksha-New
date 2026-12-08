@@ -37,6 +37,12 @@ typedef struct moksha_opts {
     int evict;
     /* 1 => store KV in the Q4_0-compressed ring (7.1x smaller than FP32). */
     int kv_compressed;
+    /* Load-time expert bake: 0 => execute the checkpoint's own expert formats,
+     * 4 => re-pack every routed expert slab into Q4_0 in RAM, 8 => Q8_0. One
+     * conversion pass at load, then decode runs the Q4_0/Q8_0 int-dot GEMV over
+     * resident memory instead of the source format over the mapping. Costs
+     * elements * 4.5 or 8.5 bits of RAM and forces resident mode (no slots). */
+    int bake;
 } moksha_opts;
 
 /* Loads a GGUF model. Returns NULL and fills err on failure. */

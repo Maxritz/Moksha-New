@@ -51,6 +51,7 @@ moksha_ctx* moksha_load(const char* path, const moksha_opts* o, char* err, size_
     eo.evict = (o && o->evict == 1) ? moksha::EvictPolicy::NextUse
                                     : moksha::EvictPolicy::Lfu;
     eo.kv_compressed = o && o->kv_compressed;
+    eo.bake_bits = (o && (o->bake == 4 || o->bake == 8)) ? static_cast<unsigned>(o->bake) : 0;
     if (!ctx->engine.load(path, eo, err, err_len)) {
         delete ctx;
         return nullptr;

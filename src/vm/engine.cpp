@@ -987,15 +987,23 @@ bool Engine::load(const char* path, const EngineOpts& opts, char* err, u64 err_l
         if (cfg_.ink_states > kMaxInkStates) return fail("inkling block stack is too deep");
     }
 
+    const bool baked = !dense && opts.bake_bits != 0;
     if (!dense) {
         StoreConfig sc;
-        sc.paged = opts.paged;
-        sc.zero_copy = opts.zero_copy;
+        // A baked model never reads the checkpoint's expert bytes again, so the
+        // store is only a bookkeeping shell: no slots, no streaming, no eviction.
+        sc.paged = baked ? false : opts.paged;
+        sc.zero_copy = baked ? true : opts.zero_copy;
         sc.n_slots = slots;
         sc.evict = opts.evict;
         if (!store_.init(gguf_, experts_, arena_, sc, err, err_len)) {
             return fail("expert store init failed");
         }
+    }
+    if (baked) {
+        // Re-pack every expert slab into RAM once. Refused (not downgraded) when
+        // it does not fit, so a half-baked store can never serve tokens.
+        if (!bake_.init(experts_, opts.bake_bits, &pool_, err, err_len)) return false;
     }
 
     if (!resolve_tensors(err, err_len)) return fail("tensor binding failed");
@@ -1084,6 +1092,8 @@ bool Engine::load(const char* path, const EngineOpts& opts, char* err, u64 err_l
     std::memset(logits_, 0, static_cast<u64>(cfg_.n_vocab) * sizeof(f32));
 
     stats_.arena_bytes = arena_.used();
+    stats_.bake_bytes = bake_.bytes();
+    stats_.bake_s = bake_.seconds();
     stats_.kv_bytes = kv_.bytes();
     stats_.slot_bytes = slot_bytes;
     stats_.slots = opts.paged && !opts.zero_copy ? slots : 0;
@@ -1105,6 +1115,7 @@ void Engine::unload() {
     }
     prefilling_ = decoding_ = false;
     pool_.shutdown();
+    bake_.reset();
     store_.reset();
     logical_ = LogicalCache{};
     experts_ = ExpertIndex{};
@@ -2365,21 +2376,26 @@ bool Engine::moe(u32 layer, const f32* xin) {
     // runs again. Feeding the previous pass's selection in as well was measured
     // on both real checkpoints and changed no miss or eviction count, so it is
     // not done here — see README "Measured on real checkpoints".
-    store_.hint(layer, sel, k);
+    // A baked model has every expert resident, so there is nothing to hint or
+    // prefetch; the store would otherwise still issue per-expert file advice.
+    const bool baked = bake_.active();
+    if (!baked) store_.hint(layer, sel, k);
 
     // Fate lookahead prefetch computed at the previous layer. The eviction hint
     // only takes the top `k` predictions: that is how many experts the layer can
     // consume, so protecting more would protect slots that cannot be used before
     // the next eviction anyway. Prefetch still warms the full predicted list.
     if (pred_n_) {
-        store_.hint(layer, pred_, std::min(pred_n_, k));
-        store_.prefetch(layer, pred_, pred_n_, &pool_);
+        if (!baked) {
+            store_.hint(layer, pred_, std::min(pred_n_, k));
+            store_.prefetch(layer, pred_, pred_n_, &pool_);
+        }
         pred_n_ = 0;
     }
     // Kraken sidecar: the file's per-layer popularity order is a ready-made
     // residency/prefetch hint (advisory only, never changes the result).
     // Prefetch the NEXT layer so its expert reads overlap this layer's compute.
-    if (sidecar_n_) {
+    if (sidecar_n_ && !baked) {
         const u32* hot = sidecar_hot_ + static_cast<u64>(layer) * sidecar_n_;
         store_.hint(layer, hot, sidecar_n_);
         if (layer + 1 < cfg_.n_layer)
@@ -2388,9 +2404,13 @@ bool Engine::moe(u32 layer, const f32* xin) {
     }
 
     std::memset(moe_out_, 0, static_cast<u64>(cfg_.n_embd) * sizeof(f32));
-    const TensorType tg = experts_.tensor(layer, 0)->type;
-    const TensorType tu = experts_.tensor(layer, 1)->type;
-    const TensorType td = experts_.tensor(layer, 2)->type;
+    const TensorType tg = baked ? bake_.type() : experts_.tensor(layer, 0)->type;
+    const TensorType tu = baked ? bake_.type() : experts_.tensor(layer, 1)->type;
+    const TensorType td = baked ? bake_.type() : experts_.tensor(layer, 2)->type;
+    // Expert payload source: the resident bake when enabled, else the store.
+    auto wpart = [&](u32 e, u32 p) -> const u8* {
+        return baked ? bake_.part(layer, e, p) : store_.acquire(layer, e, p);
+    };
 
     // Read exactly this layer's width: layers may differ, and using the
     // model-wide maximum here would read past the expert slab.
@@ -2403,9 +2423,9 @@ bool Engine::moe(u32 layer, const f32* xin) {
         for (u32 i = 0; i < k; ++i) {
             const u32 e = sel[i];
             const f64 t_a0 = prof_on() ? now_s() : 0.0;
-            const u8* wg = store_.acquire(layer, e, 0);
-            const u8* wu = store_.acquire(layer, e, 1);
-            const u8* wd = store_.acquire(layer, e, 2);
+            const u8* wg = wpart(e, 0);
+            const u8* wu = wpart(e, 1);
+            const u8* wd = wpart(e, 2);
             if (prof_on()) g_prof.acquire += now_s() - t_a0;
             if (!wg || !wu || !wd) return false;
             const f64 t_g0 = prof_on() ? now_s() : 0.0;
@@ -2441,9 +2461,9 @@ bool Engine::moe(u32 layer, const f32* xin) {
     const f64 t_a0 = prof_on() ? now_s() : 0.0;
     for (u32 i = 0; i < k; ++i) {
         const u32 e = sel[i];
-        wg_[i] = store_.acquire(layer, e, 0);
-        wu_[i] = store_.acquire(layer, e, 1);
-        wd_[i] = store_.acquire(layer, e, 2);
+        wg_[i] = wpart(e, 0);
+        wu_[i] = wpart(e, 1);
+        wd_[i] = wpart(e, 2);
         if (!wg_[i] || !wu_[i] || !wd_[i]) {
             // A rejected part means the expert index is inconsistent. Abort the
             // token instead of summing a partial set and returning plausible
@@ -3694,14 +3714,18 @@ void Engine::inkling_moe(u32 l, const f32* x, f32* out) {
 
     if (tr) tr->linear_aux += now_s() - t_route;
     const u32 e_ff = static_cast<u32>(L.gate_up_exps->ne[1] / 2);
-    const TensorType tg = L.gate_up_exps->type, td = L.down_exps->type;
+    // Baked runs execute the resident Q4_0/Q8_0 copy of every slab instead of the
+    // checkpoint's IQ2_S/Q2_0 bytes.
+    const bool baked = bake_.active();
+    const TensorType tg = baked ? bake_.type() : L.gate_up_exps->type;
+    const TensorType td = baked ? bake_.type() : L.down_exps->type;
     std::memset(out, 0, static_cast<u64>(n) * sizeof(f32));
     if (tr) ++tr->ffn_calls;
     for (u32 i = 0; i < k; ++i) {
         const u32 e = sel[i];
-        const u8* wg = store_.acquire(l, e, 0);
-        const u8* wu = store_.acquire(l, e, 1);
-        const u8* wd = store_.acquire(l, e, 2);
+        const u8* wg = baked ? bake_.part(l, e, 0) : store_.acquire(l, e, 0);
+        const u8* wu = baked ? bake_.part(l, e, 1) : store_.acquire(l, e, 1);
+        const u8* wd = baked ? bake_.part(l, e, 2) : store_.acquire(l, e, 2);
         if (!wg || !wu || !wd) return;
         const f32 sg = L.gate_up_scale ? L.gate_up_scale[e] : 1.0f;
         const f32 sd = L.down_scale ? L.down_scale[e] : 1.0f;
@@ -3901,6 +3925,39 @@ bool Engine::inkling_apply(u32 l, u32 app, u32 pos, const f32* messages) {
     return true;
 }
 
+bool Engine::attach_drafter(const char* path, char* err, u64 err_len) {
+    if (!drafter_.load(path, err, err_len)) return false;
+    const Dflash::Params& dp = drafter_.params();
+    const u32 real = cfg_.n_vocab_real ? cfg_.n_vocab_real : cfg_.n_vocab;
+    auto fail = [&](const char* msg) {
+        if (err && err_len) std::snprintf(err, err_len, "drafter: %s", msg);
+        drafter_.reset();
+        return false;
+    };
+    if (dp.n_embd != cfg_.n_embd) return fail("draft width differs from the target's");
+    if (dp.n_vocab != real) return fail("draft vocabulary differs from the target's");
+    Dflash::Source src;
+    src.embd = tok_embd_.p;
+    src.embd_type = tok_embd_.t;
+    src.embd_cols = tok_embd_.cols;
+    src.head = out_w_.p;
+    src.head_type = out_w_.t;
+    src.head_rows = real;
+    src.head_cols = out_w_.cols;
+    drafter_.share(src);
+    // Tap indices are 1-based target *application* indices; one that names the
+    // last application is the goal's final normed row instead of a residual.
+    drafter_.shape_taps(kv_slots_);
+    if (!drafter_.reserve(n_ctx_, err, err_len)) return fail("cannot reserve the draft context");
+    tapv_.assign(static_cast<u64>(std::max<u32>(dp.n_taps, 1)) * cfg_.n_embd, 0.0f);
+    return true;
+}
+
+u32 Engine::draft_propose(u32 anchor, u32* out) {
+    if (!drafter_.loaded()) return 0;
+    return drafter_.propose(anchor, out);
+}
+
 bool Engine::forward_inkling(u32 token, u32 pos) {
     if (token >= cfg_.n_vocab) return false;
     if (pos >= n_ctx_) return false;
@@ -3914,8 +3971,20 @@ bool Engine::forward_inkling(u32 token, u32 pos) {
 
     ink_stack_n_ = 0;
     u32 app = 0;
-    for (u32 l = 0; l < start; ++l)
-        if (!inkling_apply(l, app++, pos, nullptr)) return false;
+    // Drafter tap capture: the residual after application `done` is the feature
+    // row the draft's context mixes. Copying one row per tap costs 36 kB/token.
+    auto grab_taps = [&](u32 done) {
+        if (!drafter_.loaded() || tapv_.empty()) return;
+        const Dflash::Params& dp = drafter_.params();
+        for (u32 t = 0; t < dp.n_taps; ++t)
+            if (!dp.tap_final[t] && dp.tap[t] == done + 1)
+                std::memcpy(tapv_.data() + static_cast<u64>(t) * n, x_,
+                            static_cast<u64>(n) * sizeof(f32));
+    };
+    for (u32 l = 0; l < start; ++l) {
+        if (!inkling_apply(l, app, pos, nullptr)) return false;
+        grab_taps(app++);
+    }
     std::memcpy(ink_hold_, x_, static_cast<u64>(n) * sizeof(f32));
     const u32 pre_n = ink_stack_n_;
     std::memcpy(ink_pre_, ink_stack_, static_cast<u64>(pre_n) * n * sizeof(f32));
@@ -3944,11 +4013,14 @@ bool Engine::forward_inkling(u32 token, u32 pos) {
                 inkling_mix(st, bank_n, ink_prev_, layers_[l].loop_msg_query, 4, ink_msgs_);
                 msgs = ink_msgs_;
             }
-            if (!inkling_apply(l, app++, pos, msgs)) return false;
+            if (!inkling_apply(l, app, pos, msgs)) return false;
+            grab_taps(app++);
         }
     }
-    for (u32 l = end; l < cfg_.n_layer; ++l)
-        if (!inkling_apply(l, app++, pos, nullptr)) return false;
+    for (u32 l = end; l < cfg_.n_layer; ++l) {
+        if (!inkling_apply(l, app, pos, nullptr)) return false;
+        grab_taps(app++);
+    }
 
     {
         const f32* st[kMaxInkStates];
@@ -3957,6 +4029,14 @@ bool Engine::forward_inkling(u32 token, u32 pos) {
         inkling_mix(st, ns, x_, ink_out_res_query_, 1, xb_);
     }
     kern::rmsnorm(xb_, xb_, out_norm_, n, cfg_.rms_eps);
+    if (drafter_.loaded() && !tapv_.empty()) {
+        // A tap that names the final application is the goal's normed output.
+        const Dflash::Params& dp = drafter_.params();
+        for (u32 t = 0; t < dp.n_taps; ++t)
+            if (dp.tap_final[t])
+                std::memcpy(tapv_.data() + static_cast<u64>(t) * n, xb_, static_cast<u64>(n) * sizeof(f32));
+        drafter_.push(tapv_.data());
+    }
     if (want_logits_) {
         const u32 real = cfg_.n_vocab_real ? cfg_.n_vocab_real : cfg_.n_vocab;
         gemv(out_w_.t, out_w_.p, xb_, logits_, real, n);

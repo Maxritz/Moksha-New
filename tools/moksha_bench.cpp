@@ -99,6 +99,7 @@ int main(int argc, char** argv) {
     int loop_end = 0;
     moksha::EvictPolicy evict = moksha::EvictPolicy::Lfu;
     bool kv_compressed = false;
+    int bake_bits = 0;  // 0 = source formats, 4 = Q4_0 bake, 8 = Q8_0 bake
     int ctx_tokens = 0;
     int ctx = 0;   // fitted context override; 0 = fit from the model and RAM
     const char* dense_probe_path = nullptr;
@@ -138,6 +139,13 @@ int main(int argc, char** argv) {
             if (v) slots = std::atoi(v);
         } else if (std::strcmp(k, "--kvq4") == 0) {
             kv_compressed = true;
+        } else if (std::strcmp(k, "--bake") == 0) {
+            const char* v = val();
+            if (v) bake_bits = std::atoi(v);
+            if (bake_bits != 0 && bake_bits != 4 && bake_bits != 8) {
+                std::fprintf(stderr, "--bake expects 0 (off), 4 (Q4_0) or 8 (Q8_0)\n");
+                return 2;
+            }
         } else if (std::strcmp(k, "--ctx") == 0) {
             const char* v = val();
             if (v) ctx = std::atoi(v);
@@ -187,7 +195,7 @@ int main(int argc, char** argv) {
                      "usage: moksha_bench --model M.gguf [--prompt TEXT] [--threads N] [--paged] [--copy] [--slots N]\n"
                      "                    [--evict lfu|next-use] [--loops N] [--loop-begin N] [--loop-end N]\n"
                      "                    [--steps N] [--trim-every N] [--trim-slice N]\n"
-                     "                    [--dense-probe CSV] [--dense-probe-every N]\n");
+                     "                    [--dense-probe CSV] [--dense-probe-every N] [--bake 0|4|8]\n");
         return 2;
     }
 
@@ -210,6 +218,7 @@ int main(int argc, char** argv) {
     o.loop_begin = static_cast<u32>(loop_begin > 0 ? loop_begin : 0);
     o.loop_end = static_cast<u32>(loop_end > 0 ? loop_end : 0);
     o.kv_compressed = kv_compressed;
+    o.bake_bits = static_cast<moksha::u32>(bake_bits > 0 ? bake_bits : 0);
     o.n_ctx = static_cast<moksha::u32>(ctx > 0 ? ctx : 0);
     o.dense_probe_path = dense_probe_path;
     o.dense_probe_every = static_cast<u32>(dense_probe_every > 0 ? dense_probe_every : 1);
@@ -229,6 +238,11 @@ int main(int argc, char** argv) {
     std::printf("model      %s | %uL | embd %u | %u experts top-%u | %s\n", c.arch, c.n_layer,
                 c.n_embd, c.n_expert, c.n_expert_used, e.store().paged() ? "paged" : "resident");
     std::printf("kernels    %s\n", e.kernel_table().isa);
+    if (e.bake().active())
+        std::printf("bake       all experts -> %s | %.2f GiB resident | %.2fs at load\n",
+                    moksha::type_name(e.bake().type()),
+                    static_cast<double>(e.bake().bytes()) / (1024.0 * 1024.0 * 1024.0),
+                    e.bake().seconds());
 
     const char* prompt = prompt_text;
     std::vector<moksha::u32> ids(std::strlen(prompt) + 16);

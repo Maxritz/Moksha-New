@@ -11,10 +11,12 @@
 #include "gguf/gguf_reader.h"
 #include "kernels/kernels.h"
 #include "kv/kv_cache.h"
+#include "moe/expert_bake.h"
 #include "moe/expert_index.h"
 #include "moe/logical_cache.h"
 #include "moe/physical_store.h"
 #include "tokenizer/tokenizer.h"
+#include "vm/dflash.h"
 
 namespace moksha {
 
@@ -56,6 +58,11 @@ struct EngineOpts {
     // Ceiling (GiB) for the warm ring. Stingy: the ring is sized to the predicted
     // hot set (sidecar popularity), capped by this. 0 = no cap beyond free RAM.
     u32 warm_gb = 12;
+    // Load-time expert bake: 0 = stream the checkpoint's own formats, 4 = re-pack
+    // every routed expert slab into Q4_0 in RAM, 8 = into Q8_0. The bake replaces
+    // the expert payload at every use, so it forces resident mode (no slots) and
+    // costs one conversion pass at load. See moe/expert_bake.h.
+    u32 bake_bits = 0;
 };
 
 struct EngineStats {
@@ -63,6 +70,8 @@ struct EngineStats {
     u64 expert_loads = 0;
     u64 expert_bytes = 0;
     u64 arena_bytes = 0;
+    u64 bake_bytes = 0;   // resident re-quantized expert payload (0 = no bake)
+    f64 bake_s = 0;       // conversion pass at load
     u64 kv_bytes = 0;
     u64 slot_bytes = 0;
     u32 slots = 0;
@@ -113,6 +122,14 @@ class Engine {
     const GgufFile& file() const { return gguf_; }
     const kern::KernelTable& kernel_table() const { return kern::table(); }
     const ExpertIndex& experts() const { return experts_; }
+    const ExpertBake& bake() const { return bake_; }
+    // Optional DSpark block drafter (GGUF arch `dflash`). It borrows this
+    // model's embedding and LM head, and consumes the residuals of its tap
+    // applications, so it can only be attached to a loaded, running engine.
+    bool attach_drafter(const char* path, char* err, u64 err_len);
+    const Dflash& drafter() const { return drafter_; }
+    // Proposes tokens after `anchor` (the last committed token). 0 = no draft.
+    u32 draft_propose(u32 anchor, u32* out);
     const PhysicalStore& store() const { return store_; }
     const LogicalCache& logical() const { return logical_; }
     const EngineStats& stats() const { return stats_; }
@@ -274,6 +291,9 @@ class Engine {
     Arena arena_;
     Tokenizer tok_;
     ExpertIndex experts_;
+    ExpertBake bake_;
+    Dflash drafter_;
+    std::vector<f32> tapv_;  // one row per drafter tap of the token in flight
     // qwen4exp n-gram PLE / output hyper-connection (global tensors).
     Mat ple_per_layer_embd, ple_conv1d, ple_key, ple_value, ple_query;
     f32* ple_norm_conv = nullptr;

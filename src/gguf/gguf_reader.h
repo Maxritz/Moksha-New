@@ -82,6 +82,9 @@ class GgufFile {
     u64 n_kv() const { return n_kv_; }
     u64 n_tensors() const { return n_tensors_; }
     const GgufKv* kv(const char* key) const;
+    // Metadata by table position, for tools that describe a file they do not
+    // know the keys of (a new architecture's hyperparameters).
+    const GgufKv* kv_index(u64 i) const { return i < n_kv_ ? &kvs_[i] : nullptr; }
     const GgufTensor* tensor(const char* name) const;
     const GgufTensor* tensor_index(u32 i) const { return i < n_tensors_ ? &tensors_[i] : nullptr; }
     // gptoss_moe uses HF-style names; map blk.N.<suffix> to the HF equivalent.
