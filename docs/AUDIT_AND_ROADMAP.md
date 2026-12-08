@@ -580,11 +580,11 @@ prompt takes exactly the path the old build took, confirmed at 4 alternating run
 on a 67-token Llama-3.2-1B Q8_0 prompt (157.4 vs 153.5 tok/s, inside the ~5%
 run spread); tiling 8 at every width is what the rule avoids, 157.4 vs 122.7
 tok/s over 4 alternating runs (1.28× slower), and the one case the rule does
-change — a 5–8 token prompt — is not slower: 5 alternating runs at 5 tokens
-(47.1 vs 48.6 ms/token), 5 at 6 tokens on two prompts (39.7 vs 39.6, 39.2 vs
-39.2), 6 at 8 tokens (29.9 vs 29.9). Power is limited because such a prompt costs
-~237 ms regardless of token count (dense weights fault in once per process), so
-this bounds a GEMM penalty at a few percent instead of proving equality; the rule
+change — a 5–8 token prompt — is 3–13% faster: measured warm on Llama-3.2-1B Q8_0
+(interactive mode + `--ids`, weights resident, 20 samples, best sample, ms/token
+and total per prefill) 5 tokens 9.2 vs 10.6 (46.0 vs 53.0 ms), 6 tokens 8.0 vs 8.7
+(48.0 vs 52.2), 7 tokens 7.1 vs 7.9 (49.7 vs 55.3), 8 tokens 7.1 vs 7.3
+(56.8 vs 58.4); the identical-code 4-token control was 42.8 vs 42.8 ms. The rule
 stays because tile 8 covers 5–8 tokens in one weight pass where tile 4 needs two. Output byte-identical to an A/B build of the same
 source with the tile forced to 4. The 2× the replay removal should have bought is not reached, and the
 cause is activation traffic, not DRAM: the one-row form re-reads x once per weight
