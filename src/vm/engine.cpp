@@ -63,6 +63,11 @@ struct TraceMatmul {
     u64 ptq1_gemm_token_bytes = 0;
     u64 ptq1_gemv_products = 0, other_gemv_products = 0;
     u64 ptq1_gemm_products = 0, other_gemm_products = 0;
+    // Expert path: gemv_gate_up/gemv_down call the kernel directly, so without
+    // these the trace reports attention bytes only and the expert stream -- the
+    // larger half of a MoE token -- is invisible.
+    f64 moe_s = 0;
+    u64 moe_calls = 0, moe_bytes = 0, moe_products = 0;
 };
 struct TraceStage {
     std::array<TraceLayer, 256> layer{};
@@ -149,6 +154,7 @@ struct DeepTrace {
                      m.ptq1_gemm_products, m.ptq1_gemm_s);
         print_kernel("other GEMM", m.other_gemm_calls, m.other_gemm_bytes,
                      m.other_gemm_products, m.other_gemm_s);
+        print_kernel("MoE GEMV", m.moe_calls, m.moe_bytes, m.moe_products, m.moe_s);
         for (u32 l = 0; l < kLayers; ++l) {
             const TraceLayer& t = stage.layer[l];
             if (!t.linear_calls && !t.full_calls && !t.ffn_calls) continue;
@@ -1693,6 +1699,22 @@ void Engine::prefetch_layer(u32 l) {
 #endif
 }
 
+// Rows per task for the fused expert GEMV. Tasks are (expert, chunk) pairs in a
+// single pool job, so this sets both the parallelism and how many bytes one
+// kernel call streams: k * ceil(rows/chunk) tasks over k whole experts.
+u32 moe_chunk(u32 rows, u32 k, u32 threads) {
+    // One chunk per thread measured best (and 16-48 are within noise of each
+    // other); coarser tasks starve the pool when k < threads. MOKSHA_MOE_SPLIT
+    // overrides it for experiments.
+    u32 split = threads ? threads : 1;
+    if (const char* e = std::getenv("MOKSHA_MOE_SPLIT")) {
+        const int v = std::atoi(e);
+        if (v > 0) split = static_cast<u32>(v);
+    }
+    if (split == 0) split = 1;
+    return std::max<u32>(1, (rows + split - 1) / split);
+}
+
 // True when the integer-dot path can serve this GEMV (quantize + gemv_q).
 // K-quants need super-block alignment; legacy Q4_0/Q4_1/Q5_0/Q5_1 need 32.
 bool qpath(TensorType t, u32 cols) {
@@ -1916,7 +1938,7 @@ void Engine::gemv_gate_up(TensorType tg, TensorType tu, const u8* const* wg,
                           u32 k, u32 rows, u32 cols) {
     if (k == 0 || rows == 0 || cols == 0) return;
     const u64 rb = type_row_bytes(tg, cols);
-    const u32 chunk = std::max<u32>(1, rows / (pool_.size() ? pool_.size() : 1));
+    const u32 chunk = moe_chunk(rows, k, pool_.size());
     const u32 tasks = k * ((rows + chunk - 1) / chunk);
     // Gate and up share the input: one quantize serves all k experts.
     const bool use_q = qpath(tg, cols) && qpath(tu, cols);
@@ -1925,6 +1947,16 @@ void Engine::gemv_gate_up(TensorType tg, TensorType tu, const u8* const* wg,
         xsums_.resize(cols / 16);
         kern::box::quantize_q8_0_sums(x, xq_.data(), xsums_.data(), cols);
     }
+    const f64 t_tr = trace_on() ? now_s() : 0.0;
+    const u64 ru = type_row_bytes(tu, cols);
+    auto record_moe = [&]() {
+        if (!trace_on()) return;
+        TraceMatmul& m = trace_stage(prefilling_).matmul;
+        m.moe_s += now_s() - t_tr;
+        m.moe_calls += k;
+        m.moe_bytes += static_cast<u64>(k) * rows * (rb + ru);
+        m.moe_products += static_cast<u64>(k) * rows * cols * 2;
+    };
     if (pool_.size() <= 1 || static_cast<u64>(k) * rows * cols < (1ull << 17)) {
         for (u32 e = 0; e < k; ++e) {
             if (use_q) {
@@ -1935,6 +1967,7 @@ void Engine::gemv_gate_up(TensorType tg, TensorType tu, const u8* const* wg,
                 kern::matvec(tu, wu[e], x, uu[e], rows, cols);
             }
         }
+        record_moe();
         return;
     }
     GateUpJob job;
@@ -1955,13 +1988,14 @@ void Engine::gemv_gate_up(TensorType tg, TensorType tu, const u8* const* wg,
         job.xsums = xsums_.data();
     }
     pool_.run(gate_up_task, &job, tasks);
+    record_moe();
 }
 
 void Engine::gemv_down(TensorType td, const u8* const* wd, const f32* const* x, f32* const* y,
                        u32 k, u32 rows, u32 cols) {
     if (k == 0 || rows == 0 || cols == 0) return;
     const u64 rb = type_row_bytes(td, cols);
-    const u32 chunk = std::max<u32>(1, rows / (pool_.size() ? pool_.size() : 1));
+    const u32 chunk = moe_chunk(rows, k, pool_.size());
     const u32 tasks = k * ((rows + chunk - 1) / chunk);
     // Each expert has its own activation: quantize each once (k quantizes, not
     // one per thread task), then fan out over the row chunks.
@@ -1974,6 +2008,15 @@ void Engine::gemv_down(TensorType td, const u8* const* wd, const f32* const* x, 
             kern::box::quantize_q8_0_sums(x[e], xq2_.data() + static_cast<u64>(e) * nb,
                                           xsums2_.data() + static_cast<u64>(e) * ns, cols);
     }
+    const f64 t_tr = trace_on() ? now_s() : 0.0;
+    auto record_moe = [&]() {
+        if (!trace_on()) return;
+        TraceMatmul& m = trace_stage(prefilling_).matmul;
+        m.moe_s += now_s() - t_tr;
+        m.moe_calls += k;
+        m.moe_bytes += static_cast<u64>(k) * rows * rb;
+        m.moe_products += static_cast<u64>(k) * rows * cols;
+    };
     if (pool_.size() <= 1 || static_cast<u64>(k) * rows * cols < (1ull << 17)) {
         for (u32 e = 0; e < k; ++e) {
             if (use_q)
@@ -1982,6 +2025,7 @@ void Engine::gemv_down(TensorType td, const u8* const* wd, const f32* const* x, 
             else
                 kern::matvec(td, wd[e], x[e], y[e], rows, cols);
         }
+        record_moe();
         return;
     }
     DownJob job;
@@ -1999,6 +2043,7 @@ void Engine::gemv_down(TensorType td, const u8* const* wd, const f32* const* x, 
         job.xsums2 = xsums2_.data();
     }
     pool_.run(down_task, &job, tasks);
+    record_moe();
 }
 
 void Engine::attention(u32 kv_slot, u32 pos, const f32* sinks) {
