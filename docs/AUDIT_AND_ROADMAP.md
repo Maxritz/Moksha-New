@@ -464,10 +464,12 @@ identified.
 Code prompts 51–57%, prose 14%. The upstream card reports 65%/36% on two
 prompts; this drafter reproduces that range on code but not on open prose.
 
-**Cost** (same box, 32 threads): draft block 104 ms = block 37 + LM head 21 +
-Markov 46; 417 ms before the head/block batching. Plain decode 241 ms/token, so
-`--spec` is 0.90× (code) and 0.82× (prose): verification costs one target
-forward per committed token and `inkling2_loop` has no batched forward path.
+**Cost** (same box, 32 threads): draft block 94 ms = block 30 + LM head 18 +
+Markov 46; 417 ms before the head/block batching, 104 ms before the rope
+cos/sin table was hoisted and masked scores skipped. Plain decode 241–244
+ms/token, so `--spec` is 0.92× (code) and 0.85× (prose): verification costs one
+target forward per committed token and `inkling2_loop` has no batched forward
+path.
 
 **Open work, in order of payoff:** a batched Inkling verify (the only route to
 a speedup; per-token expert streaming caps the gain at roughly 1.1–1.2×, an

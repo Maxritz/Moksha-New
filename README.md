@@ -211,14 +211,14 @@ on 32 tokens for both `IQ3_S` and `Q2_K_XL`.
 
 | | tokens/s | ms/token |
 |---|---|---|
-| plain decode, Q2_K_XL | 4.15 | 241 |
-| `--spec`, code prompts | 3.73–3.76 | 266–268 |
-| `--spec`, prose prompt | 3.41 | 293 |
+| plain decode, Q2_K_XL | 4.10–4.15 | 241–244 |
+| `--spec`, code prompts | 3.79 | 264 |
+| `--spec`, prose prompt | 3.49 | 286 |
 
 So it is **not yet a speedup**: verification is one target forward per
 committed token and the Inkling path in this engine has no batched forward, so
 speculative decode pays the full undecoded prompt cost plus the drafter. The
-draft block itself is 104 ms (block 37, LM head 21, Markov head 46).
+draft block itself is 94 ms (block 30, LM head 18, Markov head 46).
 
 Acceptance over those 7 greedy prompts: **36.0% of 455 proposals**, per slot
 (hits/tries) 1: 48/65 (74%), 2: 35/47 (74%), 3: 28/34 (82%), 4: 19/26 (73%),
@@ -231,16 +231,16 @@ along with `[spec blocks]` and `[draft split]`.
 
 | factor | acceptance | note |
 |---|---|---|
-| rotate-half rope (default) | 36.0% of 455 | vs 25.0% of 581 interleaved, 7 prompts |
+| rotate-half rope | 36.0% of 455 | fixed choice; vs 25.0% of 581 with interleaved rope, 7 prompts |
 | anchor `token_embd_norm` (default) | +3 points | what the reference `build_dspark_inp_block` does |
 | BF16 mask rows read through `dequant_row` | required | they are BF16, not F32 |
 | context row 0 = anchor **before** the block | required | not one of the block's own rows |
 | `markov_w2` kept in source precision | — | streamed 7x per block (46 ms); a RAM Q8_0 re-pack like `--bake` is the obvious next step |
 
-Three switches exist only to reproduce measurements:
-`MOKSHA_DFLASH_ROPE=norm` selects interleaved rope, `MOKSHA_DFLASH_TOKNORM=0`
-skips the anchor norm, and `MOKSHA_DFLASH_NOBATCH=1` restores one GEMV per
-block row and head slot (417 ms/block). None of them change the emitted text.
+The rope order and the anchor norm are fixed at the measured-best setting, so
+there are no switches to turn. `Engine::reset()` (including the CLI's `/reset`)
+drops the draft context rows along with the target KV, so a reset starts a fresh
+sequence instead of leaving proposals at stale positions.
 
 > The `dflash` families stay in the not-executable table below for a different
 > reason: `--model` on a draft file is still refused, because a draft is not a

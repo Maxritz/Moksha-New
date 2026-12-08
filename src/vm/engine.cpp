@@ -4613,6 +4613,9 @@ void Engine::reset() {
     pred_n_ = 0;
     kv_.reset();
     logical_.reset();
+    // The drafter's context rows are keyed to the KV positions it fed, so they
+    // have to go with the cache or its proposals would sit at stale positions.
+    drafter_.clear_context();
     if (warm_map_) {
         std::memset(warm_map_, 0, static_cast<u64>(cfg_.n_layer) * cfg_.n_expert);
         warm_count_ = 0;
