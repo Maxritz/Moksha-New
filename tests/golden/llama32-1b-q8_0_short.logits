@@ -2,7 +2,7 @@
 ref 0.5.0-dev (build 11146, commit 7fe450e19)
 model_name Llama-3.2-1B-Instruct-Q8_0.gguf
 model_bytes 1321083008
-n_vocab 0
+n_vocab 128256
 ctx 512
 topk 8
 prompt_ids 128000 791 6864

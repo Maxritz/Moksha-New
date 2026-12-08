@@ -24,12 +24,66 @@ Standard library only (urllib), so it runs anywhere a GGUF and llama-server do.
 import argparse
 import json
 import os
+import struct
 import subprocess
 import sys
 import tempfile
 import time
 import urllib.error
 import urllib.request
+
+
+# GGUF header value types -> fixed byte width (strings and arrays handled apart).
+_GGUF_FIXED = {0: 1, 1: 1, 2: 2, 3: 2, 4: 4, 5: 4, 6: 4, 7: 1, 10: 8, 11: 8, 12: 8}
+
+
+def _gguf_str(f):
+    (n,) = struct.unpack("<Q", f.read(8))
+    return f.read(n).decode("utf-8", "replace")
+
+
+def _gguf_skip(f, t):
+    if t == 8:
+        _gguf_str(f)
+    elif t == 9:
+        (etype,) = struct.unpack("<I", f.read(4))
+        (count,) = struct.unpack("<Q", f.read(8))
+        if etype in _GGUF_FIXED:
+            f.seek(count * _GGUF_FIXED[etype], 1)
+        else:
+            for _ in range(count):
+                _gguf_skip(f, etype)
+    elif t in _GGUF_FIXED:
+        f.seek(_GGUF_FIXED[t], 1)
+    else:
+        raise ValueError(f"unknown gguf value type {t}")
+
+
+def gguf_vocab(path):
+    """Row count of tokenizer.ggml.tokens, read from the GGUF header.
+
+    Taken from the file rather than from llama-server's response: the server
+    reports n_vocab on /props, not on /completion, so relying on the response
+    silently wrote 'n_vocab 0' and disabled the vocabulary check downstream.
+    """
+    with open(path, "rb") as f:
+        if f.read(4) != b"GGUF":
+            raise ValueError(f"not a gguf file: {path}")
+        (version,) = struct.unpack("<I", f.read(4))
+        if version < 2:
+            raise ValueError(f"unsupported gguf version {version}")
+        _n_tensors, n_kv = struct.unpack("<QQ", f.read(16))
+        for _ in range(n_kv):
+            key = _gguf_str(f)
+            (t,) = struct.unpack("<I", f.read(4))
+            if key == "tokenizer.ggml.tokens" and t == 9:
+                (etype,) = struct.unpack("<I", f.read(4))
+                (count,) = struct.unpack("<Q", f.read(8))
+                if etype != 8:
+                    raise ValueError(f"tokenizer.ggml.tokens has element type {etype}")
+                return count
+            _gguf_skip(f, t)
+    raise ValueError("tokenizer.ggml.tokens missing from gguf header")
 
 
 def parse_ids(text):
@@ -85,6 +139,12 @@ def main():
     if not os.path.isfile(args.model):
         sys.exit(f"error: model not found: {args.model}")
 
+    # The vocabulary size goes into the dump so the consumer can refuse a golden
+    # made against a different model; a zero there disables that check silently.
+    n_vocab = gguf_vocab(args.model)
+    if n_vocab <= 0:
+        sys.exit("error: could not determine n_vocab from the gguf header")
+
     # llama.cpp reports its own version when asked; record it so a golden file
     # can be traced to the exact oracle that produced it.
     ref_tag = args.ref_tag
@@ -116,12 +176,11 @@ def main():
         lines = ["# moksha logits differential v1", f"ref {ref_tag}"]
         lines.append(f"model_name {os.path.basename(args.model)}")
         lines.append(f"model_bytes {os.path.getsize(args.model)}")
-        lines.append("n_vocab 0")  # filled from the first response
+        lines.append(f"n_vocab {n_vocab}")
         lines.append(f"ctx {args.ctx}")
         lines.append(f"topk {args.top_k}")
         lines.append("prompt_ids " + " ".join(str(i) for i in ids))
 
-        n_vocab = 0
         for pos in range(len(ids)):
             # Prompt of pos+1 tokens -> distribution after those tokens, which
             # is the distribution Moksha reports for position `pos`.
@@ -157,15 +216,11 @@ def main():
             lines.append(f"pos {pos} argmax {top[0]['id']}")
             for t in top:
                 lines.append(f"tok {t['id']} {t['logprob']:.6f}")
-            if not n_vocab:
-                n_vocab = int(resp.get("n_vocab") or 0)
-                if not n_vocab:
-                    try:
-                        props = post_json(base + "/props", None, timeout=60)
-                        n_vocab = int(props.get("default_generation_settings", {}).get("n_vocab") or 0)
-                    except Exception:
-                        pass
-        lines[4] = f"n_vocab {n_vocab}"
+            # Cross-check the header value against whatever the server states,
+            # so a golden is never written for the wrong artifact.
+            server_vocab = int(resp.get("n_vocab") or 0)
+            if server_vocab and server_vocab != n_vocab:
+                sys.exit(f"error: n_vocab mismatch at pos {pos}: gguf {n_vocab}, server {server_vocab}")
 
         with open(args.out, "w", encoding="utf-8", newline="\n") as f:
             f.write("\n".join(lines) + "\n")
