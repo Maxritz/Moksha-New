@@ -47,6 +47,7 @@ struct Args {
     bool spec = false;              // draft+verify instead of plain decode
     bool warm = false;
     int warm_gb = 12;
+    int ram_gb = 0;  // 0 = fit to this machine's free RAM
 };
 
 void usage() {
@@ -66,6 +67,8 @@ void usage() {
         "  --copy             Regime B (copy experts into slots; implies --paged)\n"
         "  --ctx N            context length\n"
         "  --loops N          weight-tied loop passes over the loop span (default 1)\n"
+        "  --ram-gb N         fit the whole load into N GiB (default: free RAM);\n"
+        "                     streams experts automatically when they do not fit\n"
         "  --loop-begin N     first layer of the looped span (default 0)\n"
         "  --loop-end N       one past the last looped layer (default all layers)\n"
         "  --evict RULE       slot victim rule: lfu (default) or next-use\n"
@@ -125,6 +128,9 @@ bool parse(int argc, char** argv, Args& a) {
         } else if (k == "--warm-gb") {
             const char* v = next("--warm-gb");
             if (v) a.warm_gb = std::atoi(v);
+        } else if (k == "--ram-gb") {
+            const char* v = next("--ram-gb");
+            if (v) a.ram_gb = std::atoi(v);
         } else if (k == "--slots") {
             const char* v = next("--slots");
             if (v) a.slots = std::atoi(v);
@@ -208,6 +214,15 @@ void print_info(moksha::Engine& e) {
         std::printf("  ffn       %u | vocab %u\n", c.n_ff, c.n_vocab);
     }
     std::printf("  context   %u (trained %u) | pos %u\n", e.n_ctx(), c.n_ctx_train, e.position());
+    if (s.budget_bytes) {
+        const double g = 1024.0 * 1024.0 * 1024.0;
+        const double ring = static_cast<double>(s.slots) * static_cast<double>(s.slot_bytes);
+        const double arena = static_cast<double>(s.arena_bytes);
+        std::printf("  budget    %.2f GiB = dense %.2f + kv %.2f + ring %.2f + scratch %.2f\n",
+                    static_cast<double>(s.budget_bytes) / g, static_cast<double>(s.dense_bytes) / g,
+                    static_cast<double>(s.kv_bytes) / g, ring / g,
+                    (arena > ring ? arena - ring : 0.0) / g);
+    }
     if (e.loops() > 1) {
         std::printf("  looping   %u passes over layers [%u, %u) | kv rows %u\n", e.loops(),
                     e.loop_begin(), e.loop_end(), e.kv_slots());
@@ -504,6 +519,7 @@ int main(int argc, char** argv) {
     o.bake_bits = static_cast<u32>(a.bake > 0 ? a.bake : 0);
     o.warm = a.warm;
     o.warm_gb = static_cast<u32>(a.warm_gb > 0 ? a.warm_gb : 0);
+    o.ram_gb = static_cast<u32>(a.ram_gb > 0 ? a.ram_gb : 0);
 
     if (a.inspect) return inspect_file(a.model);
 

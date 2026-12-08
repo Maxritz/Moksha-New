@@ -35,6 +35,11 @@ struct EngineOpts {
     u32 slots = 0;            // 0 = derive from free RAM
     EvictPolicy evict = EvictPolicy::Lfu;  // victim rule when slots are full
     u32 n_ctx = 0;            // 0 = fit the training context to the RAM budget
+    // Total RAM budget the load is fitted to, in GiB (0 = this machine's free
+    // memory). Dense weights are subtracted first, then the KV ring and the
+    // expert ring share what is left; a model whose experts do not fit is
+    // streamed through a bounded ring instead of being mapped and thrashed.
+    u32 ram_gb = 0;
     const char* telemetry = nullptr;
     // Weight-tied looping: layers [loop_begin, loop_end) are executed `loops`
     // times over the same weights. loops = 1 is the plain decoder and stays
@@ -75,6 +80,10 @@ struct EngineStats {
     u64 kv_bytes = 0;
     u64 slot_bytes = 0;
     u32 slots = 0;
+    // The RAM policy the load was fitted to: total budget, the dense (non-expert)
+    // bytes that had to stay mapped, and what the store reports as resident.
+    u64 budget_bytes = 0;
+    u64 dense_bytes = 0;
     f64 load_s = 0;
     f64 prefill_s = 0;
     f64 decode_s = 0;

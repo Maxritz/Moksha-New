@@ -102,6 +102,7 @@ int main(int argc, char** argv) {
     int bake_bits = 0;  // 0 = source formats, 4 = Q4_0 bake, 8 = Q8_0 bake
     int ctx_tokens = 0;
     int ctx = 0;   // fitted context override; 0 = fit from the model and RAM
+    int ram_gb = 0;  // 0 = fit to this machine's free RAM
     const char* dense_probe_path = nullptr;
     int dense_probe_every = 1;
     // Evict the whole working set every N decoded tokens (0 = never). A token
@@ -146,6 +147,9 @@ int main(int argc, char** argv) {
                 std::fprintf(stderr, "--bake expects 0 (off), 4 (Q4_0) or 8 (Q8_0)\n");
                 return 2;
             }
+        } else if (std::strcmp(k, "--ram-gb") == 0) {
+            const char* v = val();
+            if (v) ram_gb = std::atoi(v);
         } else if (std::strcmp(k, "--ctx") == 0) {
             const char* v = val();
             if (v) ctx = std::atoi(v);
@@ -195,7 +199,7 @@ int main(int argc, char** argv) {
                      "usage: moksha_bench --model M.gguf [--prompt TEXT] [--threads N] [--paged] [--copy] [--slots N]\n"
                      "                    [--evict lfu|next-use] [--loops N] [--loop-begin N] [--loop-end N]\n"
                      "                    [--steps N] [--trim-every N] [--trim-slice N]\n"
-                     "                    [--dense-probe CSV] [--dense-probe-every N] [--bake 0|4|8]\n");
+                     "                    [--ram-gb N] [--dense-probe CSV] [--dense-probe-every N] [--bake 0|4|8]\n");
         return 2;
     }
 
@@ -220,6 +224,7 @@ int main(int argc, char** argv) {
     o.kv_compressed = kv_compressed;
     o.bake_bits = static_cast<moksha::u32>(bake_bits > 0 ? bake_bits : 0);
     o.n_ctx = static_cast<moksha::u32>(ctx > 0 ? ctx : 0);
+    o.ram_gb = static_cast<moksha::u32>(ram_gb > 0 ? ram_gb : 0);
     o.dense_probe_path = dense_probe_path;
     o.dense_probe_every = static_cast<u32>(dense_probe_every > 0 ? dense_probe_every : 1);
 
@@ -237,6 +242,16 @@ int main(int argc, char** argv) {
     const moksha::ModelConfig& c = e.config();
     std::printf("model      %s | %uL | embd %u | %u experts top-%u | %s\n", c.arch, c.n_layer,
                 c.n_embd, c.n_expert, c.n_expert_used, e.store().paged() ? "paged" : "resident");
+    {
+        const moksha::EngineStats& s = e.stats();
+        const double g = 1024.0 * 1024.0 * 1024.0;
+        const double ring = static_cast<double>(s.slots) * static_cast<double>(s.slot_bytes);
+        const double arena = static_cast<double>(s.arena_bytes);
+        std::printf("budget     %.2f GiB = dense %.2f + kv %.2f + ring %.2f + scratch %.2f | %u slots\n",
+                    static_cast<double>(s.budget_bytes) / g, static_cast<double>(s.dense_bytes) / g,
+                    static_cast<double>(s.kv_bytes) / g, ring / g,
+                    (arena > ring ? arena - ring : 0.0) / g, s.slots);
+    }
     std::printf("kernels    %s\n", e.kernel_table().isa);
     if (e.bake().active())
         std::printf("bake       all experts -> %s | %.2f GiB resident | %.2fs at load\n",

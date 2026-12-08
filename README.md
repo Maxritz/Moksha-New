@@ -153,10 +153,38 @@ logits of every step, and the two routing rates the eviction hint lives or dies 
 makes the paged-vs-resident and policy-vs-policy comparisons below checkable
 instead of asserted.
 
-`--paged` streams experts through the slot arena; `--copy` selects Regime B
-(copy into slots) instead of Regime A (execute over the mapping) and implies
-`--paged` — copy mode has no meaning while running resident from the mmap.
-Omitting both runs fully resident from the mmap.
+`--paged` streams experts through the slot arena; `--copy` selects Regime B
+(copy into slots) instead of Regime A (execute over the mapping) and implies
+`--paged` — copy mode has no meaning while running resident from the mmap.
+Omitting both runs fully resident from the mmap.
+
+`--ram-gb N` fits the entire load into N GiB instead of this machine's free
+memory, which is what makes a 16 or 32 GiB target reproducible on a bigger box.
+The budget is spent in a fixed order: dense (non-expert) weights come off the top
+because they are read from the mapping on every token and cannot be streamed;
+the KV ring and the expert ring then share the rest, KV capped at a third and the
+ring taking the remainder — at most one slot per `(layer, expert)`, so the ring
+never grows past the model. If the experts do not fit the reserve, the engine
+streams them in copy mode by default, because resident mode on an over-budget
+model only thrashes the page cache. A *dense* model bigger than the budget is
+refused by name rather than run at a crawl, since streaming cannot shrink it.
+Both tools print the breakdown (`budget = dense + kv + ring + scratch`).
+
+Measured here (Ryzen 9 5900XT, 96 GiB installed), 21.2 GB
+MiniCPM-V-4.7-35B-A3B Q4_K_M — 40 layers, 256 experts top-8 — 16 threads:
+
+| `--ram-gb` | mode chosen | ring | peak RSS | decode |
+| --- | --- | --- | --- | --- |
+| 16 | paged/copy (automatic) | 5693 slots = 13.68 GiB | **15.70 GiB** | 6.66 tok/s (150 ms/token) |
+| 32 | resident/mmio (fits) | — | 5.6 GiB touched | 7.35 tok/s |
+
+The 16 GiB column is a 21.2 GB model on a budget a third smaller than itself with
+no evictions in the measured run (`loads 1953, evictions 0`): the ring is bigger
+than the token's working set, which is the point of sizing it from the budget
+instead of from a fixed fraction of free RAM. An 18.7 GB *dense* model at
+`--ram-gb 16` is refused: `17.40 GiB of dense weights exceed the 16.0 GiB budget;
+expert streaming cannot shrink a dense model`.
+
 
 `--loops N` (optionally bounded by `--loop-begin`/`--loop-end`) applies
 weight-tied looping: every layer in the span is executed N times over the same

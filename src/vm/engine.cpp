@@ -718,31 +718,42 @@ bool Engine::load(const char* path, const EngineOpts& opts, char* err, u64 err_l
     }
     const u64 slot_bytes = align64(max_part) * kExpertParts;
 
-    u32 slots = opts.slots;
-    if (opts.paged && !opts.zero_copy) {
-        if (slots == 0) {
-            // Expert-based sizing: the ring is sized to the expert working set,
-            // not an arbitrary fraction of RAM. Warm mode targets the prompt's
-            // hot set (n_layer * experts-used, with 2x headroom for drift); the
-            // cold tail streams from disk. Non-warm falls back to a RAM budget.
-            u64 s;
-            if (opts.warm && cfg_.n_expert_used) {
-                // Stingy: the switch is the budget; size the ring to it, never
-                // past the model. Provision up to the knee, not beyond.
-                u64 cap = opts.warm_gb ? (static_cast<u64>(opts.warm_gb) << 30) : ~0ull;
-                const u64 avail_cap = pal::mem_available_bytes() / 4;
-                if (avail_cap < cap) cap = avail_cap;
-                s = slot_bytes ? cap / slot_bytes : 0;
-                const u64 model = static_cast<u64>(cfg_.n_layer) * cfg_.n_expert;
-                if (s > model) s = model;
-            } else {
-                const u64 budget = pal::mem_available_bytes() / 10;
-                s = slot_bytes ? budget / slot_bytes : 0;
-            }
-            slots = static_cast<u32>(std::min<u64>(s > 4096 ? 4096 : (s < 4 ? 4 : s), 4096));
+    // RAM budget: one number the whole load is fitted to. Dense (non-expert)
+    // weights are executed straight out of the mapping on every token, so they
+    // cannot be streamed and come off the top; the rest is the reserve the KV
+    // ring and the expert ring share. --ram-gb pins the number, so a 16 or 32 GiB
+    // machine is reproducible on a larger one instead of depending on what this
+    // box happens to have free.
+    const u64 hw_avail = pal::mem_available_bytes();
+    const u64 budget = opts.ram_gb ? (static_cast<u64>(opts.ram_gb) << 30) : hw_avail;
+    const u64 expert_total = dense ? 0 : experts_.total_payload_bytes();
+    const u64 file_bytes = gguf_.mapping_size();
+    const u64 dense_bytes = file_bytes > expert_total ? file_bytes - expert_total : 0;
+    constexpr f64 kGiB = 1024.0 * 1024.0 * 1024.0;
+    if (dense_bytes > budget) {
+        if (err && err_len) {
+            std::snprintf(err, err_len,
+                          "engine: %.2f GiB of dense weights exceed the %.1f GiB budget; "
+                          "expert streaming cannot shrink a dense model",
+                          static_cast<double>(dense_bytes) / kGiB,
+                          static_cast<double>(budget) / kGiB);
         }
+        unload();
+        return false;
     }
-    if (slots == 0) slots = 4;
+    const u64 reserve = budget - dense_bytes;
+    // A model whose experts do not fit the reserve streams by default: resident
+    // mode would leave the page cache to thrash, which is slower than a ring. Copy
+    // mode, because only that bounds what stays resident.
+    const bool baked_model = !dense && opts.bake_bits != 0;
+    bool paged = opts.paged;
+    bool zero_copy = opts.zero_copy;
+    if (!paged && !baked_model && expert_total && file_bytes > reserve) {
+        paged = true;
+        zero_copy = false;
+    }
+    if (!paged) zero_copy = true;  // resident mode always executes over the mapping
+    u32 slots = 0;
 
     // Weight-tied looping geometry. The looped span keeps one KV row per
     // (layer, pass); everything outside the span runs once.
@@ -835,7 +846,7 @@ bool Engine::load(const char* path, const EngineOpts& opts, char* err, u64 err_l
         ? mla_row * kv_slots_ * sizeof(f32)
         : (kvq ? 2ull * kv_blocks_sum * sizeof(block_q4_0)
                : 2ull * kv_dim_sum * sizeof(f32));
-    const u64 kv_budget = pal::mem_available_bytes() / 3;
+    const u64 kv_budget = reserve / 3;
     if (kv_per_pos && kv_per_pos * n_ctx > kv_budget) {
         n_ctx = static_cast<u32>(std::max<u64>(64, kv_budget / kv_per_pos));
     }
@@ -858,7 +869,6 @@ bool Engine::load(const char* path, const EngineOpts& opts, char* err, u64 err_l
 
     u64 need = 0;
     need += kv_bytes;
-    need += align64((u64)slots * slot_bytes) + (u64)slots * 128ull;
     need += align64((u64)cfg_.n_vocab * sizeof(f32));
     need += align64((u64)(n_ctx_ + 1) * sizeof(f32) * nt);  // scores (+1 sink slot)
     need += 2ull * nt * cfg_.n_head_dim * sizeof(f32);  // attention k/v scratch
@@ -916,6 +926,26 @@ bool Engine::load(const char* path, const EngineOpts& opts, char* err, u64 err_l
         need += (cfg_.ink_gate_rank + 2ull * cfg_.n_head * cfg_.n_head_dim) * sizeof(f32);
         need += (u64)n_ctx_ * cfg_.n_head * sizeof(f32);  // per-head attention scores
     }
+    // Expert ring: whatever the budget has left after the dense weights, the KV
+    // ring and the fixed scratch. Sized here rather than from a fixed fraction of
+    // free RAM, so the load either fits the budget or the ring shrinks to fit it.
+    slots = opts.slots;
+    if (!dense && paged && !zero_copy && slots == 0) {
+        u64 left = reserve > need ? reserve - need : 0;
+        if (opts.warm && opts.warm_gb) {
+            const u64 cap = static_cast<u64>(opts.warm_gb) << 30;
+            if (left > cap) left = cap;
+        }
+        u64 s = slot_bytes ? left / slot_bytes : 0;
+        const u64 model_slots = static_cast<u64>(cfg_.n_layer) * cfg_.n_expert;
+        // One slot per (layer, expert) is the whole model: beyond that the extra
+        // slots could never be filled. The u16 index caps the ring at 65535.
+        if (s > model_slots) s = model_slots;
+        if (s > 65535) s = 65535;
+        slots = static_cast<u32>(s < 4 ? 4 : s);
+    }
+    if (slots == 0) slots = 4;
+    need += align64((u64)slots * slot_bytes) + (u64)slots * 128ull;
     if (!arena_.init(need)) return fail("cannot reserve engine arena");
 
     layers_ = arena_.alloc_array<Layer>(cfg_.n_layer);
@@ -1039,8 +1069,8 @@ bool Engine::load(const char* path, const EngineOpts& opts, char* err, u64 err_l
         StoreConfig sc;
         // A baked model never reads the checkpoint's expert bytes again, so the
         // store is only a bookkeeping shell: no slots, no streaming, no eviction.
-        sc.paged = baked ? false : opts.paged;
-        sc.zero_copy = baked ? true : opts.zero_copy;
+        sc.paged = baked ? false : paged;
+        sc.zero_copy = baked ? true : zero_copy;
         sc.n_slots = slots;
         sc.evict = opts.evict;
         if (!store_.init(gguf_, experts_, arena_, sc, err, err_len)) {
@@ -1143,7 +1173,9 @@ bool Engine::load(const char* path, const EngineOpts& opts, char* err, u64 err_l
     stats_.bake_s = bake_.seconds();
     stats_.kv_bytes = kv_.bytes();
     stats_.slot_bytes = slot_bytes;
-    stats_.slots = opts.paged && !opts.zero_copy ? slots : 0;
+    stats_.slots = paged && !zero_copy ? slots : 0;
+    stats_.budget_bytes = budget;
+    stats_.dense_bytes = dense_bytes;
     stats_.load_s = 0;
     stats_.tokens = 0;
     pos_ = 0;
