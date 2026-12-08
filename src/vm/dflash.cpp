@@ -334,12 +334,15 @@ void Dflash::mv(const W& w, const f32* x, f32* y) const {
 }
 
 void Dflash::mm(const W& w, const f32* x, f32* y, u32 nt) const {
+    const auto t0 = std::chrono::steady_clock::now();
     if (src_.gemm && nt > 1) {
         src_.gemm(src_.gemm_ctx, w.t, w.p, x, y, w.rows, w.cols, nt);
-        return;
+    } else {
+        for (u32 i = 0; i < nt; ++i)
+            mv(w, x + static_cast<u64>(i) * w.cols, y + static_cast<u64>(i) * w.rows);
     }
-    for (u32 i = 0; i < nt; ++i)
-        mv(w, x + static_cast<u64>(i) * w.cols, y + static_cast<u64>(i) * w.rows);
+    prof_.proj_s += secs(t0, std::chrono::steady_clock::now());
+    prof_.proj_bytes += static_cast<u64>(w.rows) * type_row_bytes(w.t, w.cols);
 }
 
 // Row-split GEMV over the target's pool. Each output row is produced by exactly
@@ -551,7 +554,9 @@ void Dflash::run_layer(u32 l, u32 pos0) {
     aj.n_head = p_.n_head;
     aj.stride = attn_stride_;
     aj.scores = attn_scores_.data();
+    const auto t_att = std::chrono::steady_clock::now();
     run_tasks(&Dflash::attn_task, &aj, rows * p_.n_head);
+    prof_.attn_s += secs(t_att, std::chrono::steady_clock::now());
     mm(L.wo, att_.data(), o_.data(), rows);
     for (u64 i = 0; i < static_cast<u64>(rows) * n; ++i) x_[i] += o_[i];
 

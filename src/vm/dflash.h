@@ -92,6 +92,11 @@ class Dflash {
     // Accumulated propose() time by phase, for "where did the block go".
     struct Prof {
         f64 block_s = 0, head_s = 0, markov_s = 0;
+        // Block-phase split: the weight-pass half (every mm() call) against the
+        // attention half, in seconds and weight bytes, so the projection
+        // bandwidth is a measurement rather than an inference.
+        f64 proj_s = 0, attn_s = 0;
+        u64 proj_bytes = 0;
     };
 
     bool load(const char* path, char* err, u64 err_len);
@@ -177,7 +182,7 @@ class Dflash {
     u32 n_ctx_rows_ = 0;  // all pushed rows
     bool ready_ = false;
     f64 last_s_ = 0.0;
-    Prof prof_;
+    mutable Prof prof_;  // mm() is const but records the projection split
 
     // Block scratch, sized in reserve().
     std::vector<f32> x_, mix_, hn_, hb_, q_, k_, v_, att_, o_, gate_, up_, base_;

@@ -933,6 +933,115 @@ MOKSHA_BOX void emit_fma_q8_0_batch(const TileOp& op, u32 t0, u32 tn) {
     const block_q8_0* W = static_cast<const block_q8_0*>(op.w);
     const u32 nb = op.cols / QK;
     const u32 ys = op.ystride ? op.ystride : op.rows;
+    // Wide tile (5..8 tokens): one weight row per pass. Eight accumulators plus
+    // four weight and four x vectors fill the 16 ymm registers; the two-row form
+    // below would need sixteen accumulators, which is why the tile used to stop
+    // at four and the scheduler walked every weight row again for the next four
+    // tokens. That replay doubled the weight stream (issued 2x unique, sitting on
+    // the 40 GB/s DRAM ceiling) for a measured 21 GB/s of useful read; this form
+    // reads each row once.
+    if (tn > 4) {
+        for (u32 r = 0; r < op.rows; ++r) {
+            const block_q8_0* row = W + static_cast<u64>(r) * nb;
+            __m256 a0 = _mm256_setzero_ps(), a1 = _mm256_setzero_ps();
+            __m256 a2 = _mm256_setzero_ps(), a3 = _mm256_setzero_ps();
+            __m256 a4 = _mm256_setzero_ps(), a5 = _mm256_setzero_ps();
+            __m256 a6 = _mm256_setzero_ps(), a7 = _mm256_setzero_ps();
+            for (u32 b = 0; b < nb; ++b) {
+                const f32 d = half_fast(row[b].d);
+                const __m256 dv = _mm256_set1_ps(d);
+                const __m256 w0 = _mm256_mul_ps(load8_i8_as_f32(row[b].qs + 0), dv);
+                const __m256 w1 = _mm256_mul_ps(load8_i8_as_f32(row[b].qs + 8), dv);
+                const __m256 w2 = _mm256_mul_ps(load8_i8_as_f32(row[b].qs + 16), dv);
+                const __m256 w3 = _mm256_mul_ps(load8_i8_as_f32(row[b].qs + 24), dv);
+                const u32 pf_b = (b + op.pf < nb) ? (b + op.pf) : (nb - 1);
+                _mm_prefetch(reinterpret_cast<const char*>(row + pf_b), _MM_HINT_T0);
+                const f32* xb = op.x + static_cast<u64>(b) * QK;
+                const f32* xt = xb + static_cast<u64>(t0) * op.cols;
+                {
+                    const __m256 x0 = _mm256_loadu_ps(xt + 0), x1 = _mm256_loadu_ps(xt + 8);
+                    const __m256 x2 = _mm256_loadu_ps(xt + 16), x3 = _mm256_loadu_ps(xt + 24);
+                    a0 = _mm256_fmadd_ps(w0, x0, a0);
+                    a0 = _mm256_fmadd_ps(w1, x1, a0);
+                    a0 = _mm256_fmadd_ps(w2, x2, a0);
+                    a0 = _mm256_fmadd_ps(w3, x3, a0);
+                }
+                if (tn > 1) {
+                    xt = xb + static_cast<u64>(t0 + 1) * op.cols;
+                    const __m256 x0 = _mm256_loadu_ps(xt + 0), x1 = _mm256_loadu_ps(xt + 8);
+                    const __m256 x2 = _mm256_loadu_ps(xt + 16), x3 = _mm256_loadu_ps(xt + 24);
+                    a1 = _mm256_fmadd_ps(w0, x0, a1);
+                    a1 = _mm256_fmadd_ps(w1, x1, a1);
+                    a1 = _mm256_fmadd_ps(w2, x2, a1);
+                    a1 = _mm256_fmadd_ps(w3, x3, a1);
+                }
+                if (tn > 2) {
+                    xt = xb + static_cast<u64>(t0 + 2) * op.cols;
+                    const __m256 x0 = _mm256_loadu_ps(xt + 0), x1 = _mm256_loadu_ps(xt + 8);
+                    const __m256 x2 = _mm256_loadu_ps(xt + 16), x3 = _mm256_loadu_ps(xt + 24);
+                    a2 = _mm256_fmadd_ps(w0, x0, a2);
+                    a2 = _mm256_fmadd_ps(w1, x1, a2);
+                    a2 = _mm256_fmadd_ps(w2, x2, a2);
+                    a2 = _mm256_fmadd_ps(w3, x3, a2);
+                }
+                if (tn > 3) {
+                    xt = xb + static_cast<u64>(t0 + 3) * op.cols;
+                    const __m256 x0 = _mm256_loadu_ps(xt + 0), x1 = _mm256_loadu_ps(xt + 8);
+                    const __m256 x2 = _mm256_loadu_ps(xt + 16), x3 = _mm256_loadu_ps(xt + 24);
+                    a3 = _mm256_fmadd_ps(w0, x0, a3);
+                    a3 = _mm256_fmadd_ps(w1, x1, a3);
+                    a3 = _mm256_fmadd_ps(w2, x2, a3);
+                    a3 = _mm256_fmadd_ps(w3, x3, a3);
+                }
+                if (tn > 4) {
+                    xt = xb + static_cast<u64>(t0 + 4) * op.cols;
+                    const __m256 x0 = _mm256_loadu_ps(xt + 0), x1 = _mm256_loadu_ps(xt + 8);
+                    const __m256 x2 = _mm256_loadu_ps(xt + 16), x3 = _mm256_loadu_ps(xt + 24);
+                    a4 = _mm256_fmadd_ps(w0, x0, a4);
+                    a4 = _mm256_fmadd_ps(w1, x1, a4);
+                    a4 = _mm256_fmadd_ps(w2, x2, a4);
+                    a4 = _mm256_fmadd_ps(w3, x3, a4);
+                }
+                if (tn > 5) {
+                    xt = xb + static_cast<u64>(t0 + 5) * op.cols;
+                    const __m256 x0 = _mm256_loadu_ps(xt + 0), x1 = _mm256_loadu_ps(xt + 8);
+                    const __m256 x2 = _mm256_loadu_ps(xt + 16), x3 = _mm256_loadu_ps(xt + 24);
+                    a5 = _mm256_fmadd_ps(w0, x0, a5);
+                    a5 = _mm256_fmadd_ps(w1, x1, a5);
+                    a5 = _mm256_fmadd_ps(w2, x2, a5);
+                    a5 = _mm256_fmadd_ps(w3, x3, a5);
+                }
+                if (tn > 6) {
+                    xt = xb + static_cast<u64>(t0 + 6) * op.cols;
+                    const __m256 x0 = _mm256_loadu_ps(xt + 0), x1 = _mm256_loadu_ps(xt + 8);
+                    const __m256 x2 = _mm256_loadu_ps(xt + 16), x3 = _mm256_loadu_ps(xt + 24);
+                    a6 = _mm256_fmadd_ps(w0, x0, a6);
+                    a6 = _mm256_fmadd_ps(w1, x1, a6);
+                    a6 = _mm256_fmadd_ps(w2, x2, a6);
+                    a6 = _mm256_fmadd_ps(w3, x3, a6);
+                }
+                if (tn > 7) {
+                    xt = xb + static_cast<u64>(t0 + 7) * op.cols;
+                    const __m256 x0 = _mm256_loadu_ps(xt + 0), x1 = _mm256_loadu_ps(xt + 8);
+                    const __m256 x2 = _mm256_loadu_ps(xt + 16), x3 = _mm256_loadu_ps(xt + 24);
+                    a7 = _mm256_fmadd_ps(w0, x0, a7);
+                    a7 = _mm256_fmadd_ps(w1, x1, a7);
+                    a7 = _mm256_fmadd_ps(w2, x2, a7);
+                    a7 = _mm256_fmadd_ps(w3, x3, a7);
+                }
+            }
+            const u32 orow = op.row0 + r;
+            op.y[static_cast<u64>(t0 + 0) * ys + orow] = hsum256(a0);
+            if (tn > 1) op.y[static_cast<u64>(t0 + 1) * ys + orow] = hsum256(a1);
+            if (tn > 2) op.y[static_cast<u64>(t0 + 2) * ys + orow] = hsum256(a2);
+            if (tn > 3) op.y[static_cast<u64>(t0 + 3) * ys + orow] = hsum256(a3);
+            if (tn > 4) op.y[static_cast<u64>(t0 + 4) * ys + orow] = hsum256(a4);
+            if (tn > 5) op.y[static_cast<u64>(t0 + 5) * ys + orow] = hsum256(a5);
+            if (tn > 6) op.y[static_cast<u64>(t0 + 6) * ys + orow] = hsum256(a6);
+            if (tn > 7) op.y[static_cast<u64>(t0 + 7) * ys + orow] = hsum256(a7);
+        }
+        return;
+    }
     // 2-row blocking: 8 independent FMA chains (saturates Zen3's 2 FMA ports at
     // latency 4) and each x vector is loaded once for BOTH rows.
     for (u32 r = 0; r + 2 <= op.rows; r += 2) {
@@ -1150,8 +1259,20 @@ MOKSHA_BOX void matmul_q8_0_batch_rows(const void* w, const f32* x, f32* y, u32 
     TileOp op; op.w = w; op.x = x; op.y = y; op.rows = rown; op.cols = cols; op.nt = n_tokens;
     op.wt = TensorType::Q8_0; op.low = Lowering::FMA_Q8_0_BATCH;
     op.row0 = row0; op.ystride = ystride;
-    // Q8_0 dequant is cheap (few cvt) so registers matter more than reuse: 4.
-    const CostModel& c = cost(); op.tile = 4; op.pf = c.pf;
+    // The emitter has an 8-token form (one weight row per pass) and a 4-token
+    // form (two rows, x reused across them). The 4-token tile re-walks every
+    // weight row for each tile, which is why an nt=8 block used to issue twice
+    // the bytes it read; the 8-token form re-loads x per row, which costs more
+    // once the token block outgrows L1 (wide prefill). So: 8 for a single block
+    // width (the drafter), 4 for wide batches.
+    // The emitter has an 8-token form (one weight row per pass) and a 4-token
+    // form (two rows, with x reused across them). A 4-token tile re-walks every
+    // weight row once per tile, which is why an nt=8 block used to issue twice
+    // the bytes it read; the 8-token form instead re-loads x per row, which
+    // costs more once the token block outgrows L1 (wide prefill). So: 8 tokens
+    // for a single block width (the drafter's nt = block_size), 4 for batches
+    // wider than that.
+    const CostModel& c = cost(); op.tile = (n_tokens <= kTileT) ? kTileT : 4; op.pf = c.pf;
     if (cols / QK == 0 || n_tokens == 0 || rown == 0) return;
     // Weight rows [row0, row0+rown); the base pointer already points at row0.
     schedule(op);

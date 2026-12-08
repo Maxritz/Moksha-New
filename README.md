@@ -225,11 +225,36 @@ conclusion is unchanged.
 So it is **not yet a speedup**: verification is one target forward per
 committed token, so speculative decode pays the full undecoded prompt cost plus
 the drafter. The
-draft block itself is 60 ms (block 30, LM head 18, Markov head 12): the block's
-attention runs one task per (block row, head) and the Markov GEMV is split by
-row across the target's worker pool. Both split without any reduction — every
-output element is still produced by one task in the serial order — so the
+draft block is 49.1 ms/block over 16 blocks (block 22.6 = projections 12.1 +
+attention 0.3 + 10.2 of norms/rope/activation, LM head 14.8, Markov head 11.7):
+the block's attention runs one task per (block row, head) and the Markov GEMV is
+split by row across the target's worker pool. Both split without any reduction —
+every output element is still produced by one task in the serial order — so the
 proposals are bit-identical to the single-threaded path.
+
+**Why the block's projections looked like 8 GB/s.** The three block layers
+re-read 251 MiB of Q8_0 weights per block, and that cost used to be written here
+as "30 ms, ≈8 GB/s" — read as a kernel problem. It was two other things. First,
+the first block of every process pays first-touch faults on the drafter's
+mappings (its 21 projections run at 6.0–6.4 GB/s against 20–31 for every later
+block), and that one-off was averaged into the figure. Second, the multi-row GEMM
+(`matmul_q8_0_batch_rows`) tiled tokens four at a time, so a block of
+`block_size` = 8 walked every weight row **twice**: the kernel issued 2× the bytes
+it read and sat on the box's 40 GB/s DRAM ceiling at ~21 GB/s of useful read, so
+the shortfall was duplicated traffic, not a slow kernel. The Q8_0 emitter now has
+an 8-token form (one weight row per pass: eight accumulators + four weight + four
+x vectors in the 16 ymm registers, where the two-row form would need sixteen
+accumulators) and the batch entry tiles 8 tokens when the call is that narrow and
+4 for wider prefill batches, where re-loading x per row costs more than the replay
+saves. Measured on 48 greedy tokens (16 blocks): projections 14.2 → 12.1 ms/block
+(18.5 → 21.8 GB/s), block 24.9 → 22.6 ms, draft 51.6 → 49.1 ms/block, `--spec`
+157.3 → 154.4 ms/token. Per-projection steady state is 1.0–1.3 → 0.72–0.95 ms
+(21 → 27–31 GB/s); the aggregate shows ~1.4× rather than the full 2× because the
+first block is fault-bound. Dense prefill is unchanged within noise (113.0 vs
+115.4 tok/s on a 33-token Llama-3.2-1B Q8_0 prompt) and 48 greedy tokens of
+`--spec` output are byte-identical to the previous binary. What is left of the
+block is 10.2 ms/block outside its projections: norms, rope and a scalar swiglu
+over 8 × 9216 × 3 rows.
 
 **The expert activation is now split across the pool.** SITU — two `tanh` and an
 `exp` per element of every routed expert's gate/up output — was 12.3% of decode

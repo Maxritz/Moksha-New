@@ -473,14 +473,16 @@ What does grow is cost: the block phase goes 33 → 41 ms because attention span
 1025+ keys for every block row (49 → 86 ms before that phase was threaded),
 which is the real long-context cost here.
 
-**Cost** (same box, 32 threads): draft block 60 ms = block 30 + LM head 18 +
-Markov 12; 417 ms before the head/block batching, 104 ms before the rope
+**Cost** (same box, 32 threads): draft block 49.1 ms/block over 16 blocks =
+block 22.6 (projections 12.1, attention 0.3, norms/rope/activation 10.2) +
+LM head 14.8 + Markov 11.7; 417 ms before the head/block batching, 104 ms before the rope
 cos/sin table was hoisted and masked scores skipped, 94 ms before `markov_w2`
 was re-packed to Q8_0 in RAM and the monotone-logit softcap dropped from the
 argmax, 82 ms before the block's attention and the Markov GEMV were split
-across the target's pool. Plain decode 241–244 ms/token, so `--spec` is 0.94×
-(code) and 0.89× (prose): verification costs one target forward per committed
-token, and the batched alternative measured 0.61–0.66× (below), so it was removed.
+across the target's pool. At `--bake 4` plain decode is 134.7 ms/token and
+`--spec` 154.4, i.e. 0.87× (241–244 against 0.94×/0.89× before the bake and the
+block fix): verification costs one target forward per committed token, and the
+batched alternative measured 0.61–0.66× (below), so it was removed.
 
 **Batched target forward: tried, measured, removed.** A whole-block verification
 pass (`forward_inkling_batch` + `inkling_apply_batch`: batched dense projections,
@@ -547,9 +549,21 @@ precision-preserving subset (Q6_K → Q8_0 at `--bake 8`, 0.12 GiB) measured
 left is not bytes: it streams at ≈19 GB/s against the baked experts' 33.7 GB/s
 and the box's 40.2 GB/s ceiling.
 
-**Open work, in order of payoff:** the drafter's own projection pass —
-the three block layers' q/k/v/o/gate/up/down are ~248 MB of Q8_0 weights per
-block and are now the largest slice of the 60 ms draft (30 ms, ≈8 GB/s), so the
-question is why the multi-row GEMM path is not reaching the bandwidth the plain
-GEMV gets. Then the dense GEMV gap: 240 small GEMVs per token at 19 GB/s, to be
-split between per-call overhead and the Q6_K unpack before anything is built.
+**The drafter's projection pass: measured, fixed, 1.4×.** The "≈8 GB/s" that
+used to sit here was two artifacts. First-touch faults on the drafter's mappings
+make the first block of a process run its 21 projections at 6.0–6.4 GB/s
+against 20–31 for later blocks, and that one-off was averaged in. And
+`matmul_q8_0_batch_rows` tiled tokens four at a time, so `block_size` = 8 walked
+every weight row twice — 2× issued bytes for one useful pass, sitting on the
+40 GB/s DRAM ceiling at ~21 GB/s of useful read. The Q8_0 emitter now has an
+8-token form (one row per pass, eight accumulators + four weight + four x
+vectors) and the batch entry tiles 8 when the call is that narrow, 4 for wider
+prefill. 48 greedy tokens, 16 blocks: projections 14.2 → 12.1 ms/block (18.5 →
+21.8 GB/s), block 24.9 → 22.6, draft 51.6 → 49.1 ms, `--spec` 157.3 → 154.4
+ms/token, output byte-identical; dense prefill unchanged (113.0 vs 115.4 tok/s,
+Llama-3.2-1B Q8_0).
+
+**Open work, in order of payoff:** what the block still spends outside its
+projections — 10.2 ms/block of norms, rope and a scalar swiglu over 8 × 9216 × 3
+rows — then the dense GEMV gap: 240 small GEMVs per token at 19 GB/s, to be split
+between per-call overhead and the Q6_K unpack before anything is built.
