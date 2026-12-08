@@ -50,6 +50,11 @@ struct ModelConfig {
     f32 rope_yarn_corr1 = 0.0f;       // YaRN ramp end (correction dim)
     f32 rope_attn_mscale = 1.0f;      // YaRN cos/sin magnitude (gpt-oss: 1+0.1*ln(factor))
     f32 rope_yarn_ext_factor = 1.0f;  // YaRN extrapolation mix (default 1)
+    // RoPE pairing, from llama.cpp's per-arch table: true = rotate pairs of
+    // consecutive head values (LLAMA_ROPE_TYPE_NORM), false = NEOX half-split
+    // pairs (i, i + head_dim/2). The GGUF's q/k rows are permuted for the NORM
+    // archs at conversion, so the pairing must match the architecture.
+    bool rope_norm = false;
     u32 leading_dense = 0;    // first N layers are dense FFN (not MoE)
     bool is_mla = false;
     // MoE router gating, matching llama.cpp's llama_expert_gating_func_type:

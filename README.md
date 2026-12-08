@@ -109,20 +109,16 @@ environment, pass `--model`/`--drafter`/`--cli` when running it by hand, or pass
 `-DMOKSHA_TEST_MODEL=… -DMOKSHA_TEST_DRAFTER=…` once at configure time to get it
 into `ctest`, and `test_logits_ref` takes the same pair as
 `-DMOKSHA_LOGITS_MODEL=… -DMOKSHA_LOGITS_GOLDEN=…`. Neither gate can pass
-vacuously. Both are configured here, and one of them is **red**: the
-`--spec` gate passes, while the logits gate on Llama-3.2-1B Q8_0 measures a worst
-|dlogp| of **6.58 nats** against a tolerance of 0.75, with the argmax wrong at 5
-of 12 positions. The dump came from this box's own `llama-server`; §12 of
-`docs/AUDIT_AND_ROADMAP.md` records the shape of the divergence, including the
-measurement that ruled out RoPE scaling (applying the model's `rope_freqs.weight`
-moves the worst error by 0.006 nats, and by ±0.035 even at position 46 of a
-47-position dump) and the fact that the error tracks the number of cached keys.
+vacuously. Both are configured here and both pass: the logits gate on
+Llama-3.2-1B Q8_0 measures a worst |dlogp| of **0.09 nats** against a tolerance of
+0.75 (it measured 6.58 before the RoPE pairing was fixed — see below). The dump
+came from this box's own `llama-server`; §12 of `docs/AUDIT_AND_ROADMAP.md`
+records how the divergence was found.
 
 A second, fast case runs the same gate over a 3-token prompt
 (`tests/golden/llama32-1b-q8_0_short.logits`, `test_logits_ref_short`, about a
-second): three positions, so the key counts are 1, 2 and 3 and the multi-key
-fault is isolated without waiting for a long dump — 0.033 nats at one key, 0.453
-at two, 2.245 at three, i.e. the first two buckets already fail. Both runs print
+second): three positions, so the key counts are 1, 2 and 3 — 0.033 nats at one
+key, 0.069 at two, 0.092 at three. Both runs print
 the worst error **per key count** below the per-position table, so a fix can be
 shown to close a bucket rather than move an aggregate. The short golden's own
 configure switch is `-DMOKSHA_LOGITS_GOLDEN_SHORT=…` (the model is shared with

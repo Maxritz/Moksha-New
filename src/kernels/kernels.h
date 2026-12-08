@@ -133,8 +133,11 @@ void softmax_inplace(f32* x, u32 n);
 void swiglu(f32* out, const f32* gate, const f32* up, u32 n);
 void swiglu_oai(f32* out, const f32* gate, const f32* up, u32 n);
 void situ(f32* out, const f32* gate, const f32* up, u32 n, f32 scale, f32 gate_beta, f32 up_beta);
+// `adjacent` picks ggml's ROPE_TYPE_NORM pairing (pairs of consecutive head
+// values, the llama family) over the NEOX half-split pairing (i, i + head_dim/2).
+// See ModelConfig::rope_norm: the architecture decides, not the kernel.
 void rope_inplace(f32* q, f32* k, u32 n_head, u32 n_head_kv, u32 head_dim, u32 pos,
-                  f32 theta);
+                  f32 theta, bool adjacent = false);
 void rope_inplace_yarn(f32* q, f32* k, u32 n_head, u32 n_head_kv, u32 head_dim, u32 pos,
                        f32 theta, f32 freq_scale, f32 corr0, f32 corr1, f32 ext_factor,
                        f32 mscale);

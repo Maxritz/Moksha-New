@@ -1254,8 +1254,13 @@ void rope_inplace_yarn(f32* q, f32* k, u32 n_head, u32 n_head_kv, u32 head_dim, 
     for (u32 h = 0; h < n_head_kv; ++h) rot(k + static_cast<u64>(h) * head_dim);
 }
 
+// Two pairings, matching llama.cpp's per-arch choice: NEOX half-split pairs
+// (i, i + head_dim/2), which the Qwen/Gemma/Phi families use, and ggml's
+// ROPE_TYPE_NORM consecutive pairs (2i, 2i+1), which the llama family uses.
+// The GGUF's q/k rows are permuted at conversion for the NORM archs, so the
+// pairing has to follow the architecture; the wrong one rotates the wrong pairs.
 void rope_inplace(f32* q, f32* k, u32 n_head, u32 n_head_kv, u32 head_dim, u32 pos,
-                  f32 theta) {
+                  f32 theta, bool adjacent) {
     const u32 half = head_dim / 2;
     // The rotation angles depend only on (i, pos, head_dim) — identical for
     // every head. Compute cos/sin once per pair (was: pow+cos+sin per head
@@ -1271,24 +1276,18 @@ void rope_inplace(f32* q, f32* k, u32 n_head, u32 n_head_kv, u32 head_dim, u32 p
         cs[i] = std::cos(ang);
         sn[i] = std::sin(ang);
     }
-    for (u32 h = 0; h < n_head; ++h) {
-        f32* v = q + static_cast<u64>(h) * head_dim;
+    auto rot = [&](f32* v) {
         for (u32 i = 0; i < half; ++i) {
             const f32 c = cs[i], s = sn[i];
-            const f32 a = v[i], b = v[i + half];
-            v[i] = a * c - b * s;
-            v[i + half] = a * s + b * c;
+            const u32 ia = adjacent ? 2 * i : i;
+            const u32 ib = adjacent ? 2 * i + 1 : i + half;
+            const f32 a = v[ia], b = v[ib];
+            v[ia] = a * c - b * s;
+            v[ib] = a * s + b * c;
         }
-    }
-    for (u32 h = 0; h < n_head_kv; ++h) {
-        f32* v = k + static_cast<u64>(h) * head_dim;
-        for (u32 i = 0; i < half; ++i) {
-            const f32 c = cs[i], s = sn[i];
-            const f32 a = v[i], b = v[i + half];
-            v[i] = a * c - b * s;
-            v[i + half] = a * s + b * c;
-        }
-    }
+    };
+    for (u32 h = 0; h < n_head; ++h) rot(q + static_cast<u64>(h) * head_dim);
+    for (u32 h = 0; h < n_head_kv; ++h) rot(k + static_cast<u64>(h) * head_dim);
 }
 
 void vec_add(f32* dst, const f32* src, u32 n) {

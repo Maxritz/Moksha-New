@@ -3176,7 +3176,8 @@ bool Engine::forward_nemotron_h(u32 token, u32 pos) {
             gemv(L.wq.t, L.wq.p, xb_, q_, cfg_.n_head * hd, cfg_.n_embd);
             gemv(L.wk.t, L.wk.p, xb_, k_, cfg_.n_head_kv * hd, cfg_.n_embd);
             gemv(L.wv.t, L.wv.p, xb_, v_, cfg_.n_head_kv * hd, cfg_.n_embd);
-            kern::rope_inplace(q_, k_, cfg_.n_head, cfg_.n_head_kv, hd, pos, cfg_.rope_theta);
+            kern::rope_inplace(q_, k_, cfg_.n_head, cfg_.n_head_kv, hd, pos, cfg_.rope_theta,
+                               cfg_.rope_norm);
             kv_.store(l, pos, k_, v_);
             attention(l, pos, nullptr);
             gemv(L.wo.t, L.wo.p, attn_, proj_, cfg_.n_embd, cfg_.n_head * hd);
@@ -4480,7 +4481,8 @@ bool Engine::forward_batch(const u32* ids, u32 nt, u32 pos0) {
                                         cfg_.rope_yarn_corr0, cfg_.rope_yarn_corr1,
                                         cfg_.rope_yarn_ext_factor, cfg_.rope_attn_mscale);
             else
-                kern::rope_inplace(q, k, cfg_.n_head, cfg_.n_head_kv, hd, pos, cfg_.rope_theta);
+                kern::rope_inplace(q, k, cfg_.n_head, cfg_.n_head_kv, hd, pos, cfg_.rope_theta,
+                                   cfg_.rope_norm);
             kv_.store(kv_slot, pos, k, v);
         }, nt, pool_);
         if (prof_on()) g_prof.b_tok += now_s() - _tt0;
@@ -4575,10 +4577,9 @@ bool Engine::forward(u32 token, u32 pos) {
                                     cfg_.rope_yarn_ext_factor, cfg_.rope_attn_mscale);
         else
             kern::rope_inplace(q_, k_, cfg_.n_head, cfg_.n_head_kv, hd, pos,
-                               cfg_.rope_theta);
+                               cfg_.rope_theta, cfg_.rope_norm);
 
         kv_.store(kv_slot, pos, k_, v_);
-
         attention(kv_slot, pos, L.attn_sinks);
         if (L.attn_sub_norm)
             kern::rmsnorm(attn_, attn_, L.attn_sub_norm, q_dim_, cfg_.rms_eps);

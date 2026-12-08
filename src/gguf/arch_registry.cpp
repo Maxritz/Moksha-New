@@ -187,6 +187,19 @@ bool arch_resolve(const GgufFile& g, ModelConfig* cfg, char* err, u64 err_len) {
     arch_f32(g, a, "attention.layer_norm_rms_epsilon", &cfg->rms_eps);
     if (cfg->rms_eps <= 0) cfg->rms_eps = 1e-5f;
 
+    // RoPE pairing, copied from llama.cpp's arch table (llama-model.cpp,
+    // llm_arch_rope_type): NORM rotates consecutive pairs for the llama family;
+    // every other arch this build runs is NEOX (half-split). The pairing must
+    // follow the architecture because the converter permutes q/k rows for the
+    // NORM archs.
+    static const char* kRopeNorm[] = {"llama", "mistral", "mixtral", "mistral3", "deepseek2"};
+    for (const char* n : kRopeNorm) {
+        if (std::strcmp(a, n) == 0) {
+            cfg->rope_norm = true;
+            break;
+        }
+    }
+
     bool norm_topk = false;
     char key[160];
     std::snprintf(key, sizeof(key), "%s.expert_weights_norm", a);

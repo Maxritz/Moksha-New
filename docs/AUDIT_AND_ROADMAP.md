@@ -598,6 +598,31 @@ the box's 40 GB/s ceiling (the narrowest ones) are a two-matrix L3 replay, not a
 streaming rate, and are not used as evidence. The 1.4× per-projection figure
 (1.0–1.3 → 0.72–0.95 ms) is therefore the narrow-column ops.
 
+**Resolved: the RoPE pairing.** llama.cpp rotates pairs of *consecutive* head
+values for the llama family (ggml's `ROPE_TYPE_NORM`), and its converter permutes
+the q/k rows for those architectures to suit it; the Qwen, Gemma and Phi families
+use `ROPE_TYPE_NEOX`, i.e. half-split pairs `(i, i + head_dim/2)`, on unpermuted
+rows. Moksha used half-split for every architecture. Getting llama.cpp's own
+layer-0 tensors settled it: `llama-eval-callback` built from this box's source
+(MinGW needs a `THREAD_POWER_THROTTLING_STATE` shim and `-D_WIN32_WINNT=0x0A00`
+for cpp-httplib) dumps `attn_norm-0`, the raw `Qcur-0`/`Kcur-0`/`Vcur-0`
+projections and the post-`ROPE` tensors at 3 values per dimension. On
+`[128000, 87]` (llama.cpp adds the BOS itself, so `-p "x"` gives that prefix):
+`attn_norm-0` matches to 3.2e-5; undoing moksha's rope reproduces llama.cpp's raw
+q to 1.3e-3 and k to 6.8e-3; **re-applying rope to that raw q matches llama.cpp's
+consecutive-pair reconstruction to 6.4e-3 and the half-split one to 3.19**. So the
+projections, the KV rows and the scale were all right and only the pairing was
+wrong, which is why the error grew with the key count and why the hand
+recomputation agreed with the engine (both used the same wrong pairing).
+`ModelConfig::rope_norm` now selects the pairing per architecture, copied from
+llama.cpp's `llm_arch_rope_type` table (NORM for llama/mistral/mixtral/mistral3/
+deepseek2, NEOX for everything else this build runs), and
+`kern::rope_inplace` takes it as a parameter. Measured: the short gate goes 0.0333
+→ 0.0333 at one key, 0.4527 → 0.0690 at two, 2.2450 → 0.0924 at three; the long gate
+0.0333 at one key through 0.0924 at its worst bucket, tol 0.750; the Qwen3-4B
+oracle is unchanged (half-split, as before) and all 19 tests pass. The history
+below is kept as written: it is what the wrong pairing looked like.
+
 **Open work, in order of payoff:** the logits differential gate is now wired up
 (`-DMOKSHA_LOGITS_MODEL=… -DMOKSHA_LOGITS_GOLDEN=…`) and it **fails** on
 Llama-3.2-1B Q8_0 against a dump this box's `llama-server` 0.5.0-dev produced:
