@@ -246,6 +246,30 @@ slots, 476 evictions) and `--ram-gb 8` (2364 slots): `prefetched 0`. So the
 layer-start prefetch buys 0 tok/s here, and the switch stays as the way to show
 that rather than as a way to make a run faster.
 
+**Follow-up: the predictor was not the only limit.** Two better guesses were
+measured offline on a 87-token trace of the same model (selections dumped per
+layer, guesses scored against what the next layer really chose):
+
+| guess for layer L+1 | hit rate (8 guesses, 8 experts) |
+| --- | --- |
+| Fate co-selection, as shipped | 31.9% (engine counter; 32.1% replayed) |
+| most-selected experts of that layer | 45.4% |
+| cross-layer transition table, smoothed | 63.0% |
+| next layer's router on the current residual (willow-v2's method) | **82.5%** |
+
+The router guess ran inside the engine for the trace: 22 325 of 27 064 actual
+experts covered over 3 383 records, with no layer mismatches. It costs one extra
+router multiply per layer per token, and measured 7.86 / 7.87 tok/s against
+8.13 / 8.00 with it off (~2.5%).
+
+So accuracy is no longer the reason read-ahead loses, but it is also not enough
+to bring it back. The default prefetch reads only into *free* slots, and at
+`--ram-gb 6` the ring is full (399-946 evictions), so it issues no read at all
+whatever the guess: a 82.5% guess and a 31.9% guess both yield `prefetched 0`.
+The path stays removed. A retry would have to reserve a small window of slots
+for guesses to land in (or evict for them), and use the router guess; that is a
+different design, not a better table.
+
 `--loops N` (optionally bounded by `--loop-begin`/`--loop-end`) applies
 weight-tied looping: every layer in the span is executed N times over the same
 weights, which is how looped / Universal-Transformer-style checkpoints are
