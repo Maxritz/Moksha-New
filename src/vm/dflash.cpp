@@ -231,6 +231,9 @@ void Dflash::reset() {
     joint_in_.clear();
     joint_out_.clear();
     bias_v_.clear();
+    mw2_q8_.clear();
+    mw2_q8_ready_ = false;
+    pack_s_ = 0.0;
     inv_freq_.clear();
     rope_c_.clear();
     rope_s_.clear();
@@ -276,6 +279,7 @@ bool Dflash::reserve(u32 max_ctx, char* err, u64 err_len) {
     joint_out_.assign(static_cast<u64>(3) * rank, 0.0f);
     bias_v_.assign(p_.n_vocab, 0.0f);
     f_ctx_.assign(n, 0.0f);
+    pack_markov_w2();
     // One cos/sin table serves every head, and a query can see the whole cache
     // plus its own block.
     const u32 half = p_.head_dim / 2;
@@ -361,6 +365,38 @@ void Dflash::push(const f32* taps) {
     }
     kern::rmsnorm(f_ctx_.data(), f_ctx_.data(), static_cast<const f32*>(ctx_norm_all_.p), n, p_.eps);
     ++n_ctx_rows_;
+}
+
+// markov_w2 is the drafter's only large weight (256 x 200058) and the Markov
+// chain reads all of it once per slot, seven times per block, through
+// kern::matvec. Re-packing it into Q8_0 in RAM — dequantize a row, quantize it
+// back, exactly like `--bake` — halves the bytes and runs the same int-dot GEMV
+// the target's own Q8_0 tensors use. The GGUF is never touched and nothing runs
+// in f32; the stored weights stay quantized, just in a cheaper layout.
+void Dflash::pack_markov_w2() {
+    mw2_q8_.clear();
+    mw2_q8_ready_ = false;
+    pack_s_ = 0.0;
+    const u32 rank = markov_w2_.cols, nv = markov_w2_.rows;
+    if (!markov_w2_.p || nv == 0 || rank == 0 || rank % QK != 0) return;
+    if (markov_w2_.t == TensorType::Q8_0) return;  // already in the target layout
+    const auto t0 = std::chrono::steady_clock::now();
+    const u64 srb = type_row_bytes(markov_w2_.t, rank);
+    const u64 drb = type_row_bytes(TensorType::Q8_0, rank);
+    std::vector<f32> row(rank, 0.0f);
+    try {
+        mw2_q8_.assign(static_cast<size_t>(nv * drb), 0);
+    } catch (...) {
+        return;  // no room: keep streaming the source, the draft is unchanged
+    }
+    u8* dst = mw2_q8_.data();
+    for (u32 r = 0; r < nv; ++r) {
+        kern::dequant_row(markov_w2_.t, static_cast<const u8*>(markov_w2_.p) + r * srb, row.data(),
+                          rank);
+        kern::quantize_q8_0_row(row.data(), reinterpret_cast<block_q8_0*>(dst + r * drb), rank);
+    }
+    mw2_q8_ready_ = true;
+    pack_s_ = secs(t0, std::chrono::steady_clock::now());
 }
 
 // Block rows: the anchor embedding (optionally embedding-normed) then the
@@ -479,7 +515,11 @@ u32 Dflash::markov(u32 anchor, u32* out) {
     const u32 rank = markov_w1_.cols;
     const f32* jb = static_cast<const f32*>(joint_bias_.p);
     const f32* wb = static_cast<const f32*>(markov_w2_bias_.p);
-    const f32 cap = p_.softcap;
+    W w2 = markov_w2_;
+    if (mw2_q8_ready_) {
+        w2.p = mw2_q8_.data();
+        w2.t = TensorType::Q8_0;
+    }
     std::fill(markov_state_.begin(), markov_state_.end(), 0.0f);
     u32 prev = anchor, written = 0;
     for (u32 i = p_.from_anchor ? 0 : 1; i < rows; ++i) {
@@ -500,13 +540,16 @@ u32 Dflash::markov(u32 anchor, u32* out) {
             markov_state_[e] = c + g * (markov_state_[e] - c);
             markov_prev_[e] = std::tanh(joint_out_[2ull * rank + e]);
         }
-        mv(markov_w2_, markov_prev_.data(), bias_v_.data());
+        mv(w2, markov_prev_.data(), bias_v_.data());
+        // The checkpoint's softcap (30 * tanh(x/30)) is strictly monotone, and a
+        // proposal is only ever its argmax, so applying it per vocabulary entry
+        // (~200k tanh calls per slot) cannot change a single token. Upstream
+        // keeps it because it samples from these logits.
         const f32* b = base_.data() + static_cast<u64>(i) * nv;
         u32 best = 0;
         f32 best_v = -3.4e38f;
         for (u32 v = 0; v < nv; ++v) {
-            f32 s = b[v] + bias_v_[v] + wb[v];
-            if (cap > 0.0f) s = cap * std::tanh(s / cap);  // monotone: same argmax
+            const f32 s = b[v] + bias_v_[v] + wb[v];
             if (s > best_v) {
                 best_v = s;
                 best = v;

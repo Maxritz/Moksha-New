@@ -196,7 +196,10 @@ and runs the block through all three layers with the GEMM batched across rows.
 The target's LM head produces logits for all 8 slots in one pass, then the
 DSpark Markov head walks the block left to right: slot `i` adds a low-rank bias
 from `markov_w1[prev]` through `joint_proj` into a gated recurrent state, and
-the result is `softmax(30 · tanh((base_i + bias_i)/30))`. Slot 0 is a bonus
+the result is `softmax(30 · tanh((base_i + bias_i)/30))` — the drafter only ever
+needs the argmax of those logits, and the softcap is strictly monotone, so it
+skips the 200k `tanh` calls per slot rather than applying a transform that
+cannot change a proposal. Slot 0 is a bonus
 anchor (the model sets `sample_from_anchor = false`), so a block proposes 7
 tokens.
 
@@ -212,13 +215,13 @@ on 32 tokens for both `IQ3_S` and `Q2_K_XL`.
 | | tokens/s | ms/token |
 |---|---|---|
 | plain decode, Q2_K_XL | 4.10–4.15 | 241–244 |
-| `--spec`, code prompts | 3.79 | 264 |
-| `--spec`, prose prompt | 3.49 | 286 |
+| `--spec`, code prompts | 3.82 | 261 |
+| `--spec`, prose prompt | 3.59 | 278 |
 
 So it is **not yet a speedup**: verification is one target forward per
 committed token and the Inkling path in this engine has no batched forward, so
 speculative decode pays the full undecoded prompt cost plus the drafter. The
-draft block itself is 94 ms (block 30, LM head 18, Markov head 46).
+draft block itself is 82 ms (block 29, LM head 19, Markov head 33).
 
 Acceptance over those 7 greedy prompts: **36.0% of 455 proposals**, per slot
 (hits/tries) 1: 48/65 (74%), 2: 35/47 (74%), 3: 28/34 (82%), 4: 19/26 (73%),
@@ -235,7 +238,7 @@ along with `[spec blocks]` and `[draft split]`.
 | anchor `token_embd_norm` (default) | +3 points | what the reference `build_dspark_inp_block` does |
 | BF16 mask rows read through `dequant_row` | required | they are BF16, not F32 |
 | context row 0 = anchor **before** the block | required | not one of the block's own rows |
-| `markov_w2` kept in source precision | — | streamed 7x per block (46 ms); a RAM Q8_0 re-pack like `--bake` is the obvious next step |
+| `markov_w2` re-packed to Q8_0 in RAM (51.9 MiB, 0.2 s at load) | unchanged | Markov phase 46 → 33 ms/block; 546 proposals, per-slot counts identical |
 
 The rope order and the anchor norm are fixed at the measured-best setting, so
 there are no switches to turn. `Engine::reset()` (including the CLI's `/reset`)

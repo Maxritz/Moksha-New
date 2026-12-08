@@ -114,6 +114,9 @@ class Dflash {
     u32 propose(u32 anchor, u32* out);
 
     f64 last_seconds() const { return last_s_; }
+    // RAM re-pack of markov_w2 (0 when it stayed in its source format).
+    u64 packed_bytes() const { return mw2_q8_ready_ ? mw2_q8_.size() : 0; }
+    f64 pack_seconds() const { return pack_s_; }
 
   private:
     struct W {
@@ -136,6 +139,7 @@ class Dflash {
     void head_norm(f32* v, u32 heads, const f32* w) const;
 
     // propose() phases.
+    void pack_markov_w2();          // Q8_0 re-pack of the 256 x n_vocab bias
     void build_block(u32 anchor);   // x_: anchor embedding row + mask rows
     void run_layer(u32 l, u32 pos0);
     void head_logits();             // hn_ = normed block rows, base_ = logits
@@ -161,6 +165,11 @@ class Dflash {
     // Block scratch, sized in reserve().
     std::vector<f32> x_, mix_, hn_, hb_, q_, k_, v_, att_, o_, gate_, up_, base_;
     std::vector<f32> markov_state_, markov_prev_, joint_in_, joint_out_, bias_v_;
+    // markov_w2 re-packed to Q8_0 at load (see pack_markov_w2).
+    std::vector<u8> mw2_q8_;
+    bool mw2_q8_ready_ = false;
+    f64 pack_s_ = 0.0;
+
     // Rope frequencies and the per-position cos/sin table they feed.
     std::vector<f32> inv_freq_;
     mutable std::vector<f32> rope_c_, rope_s_;

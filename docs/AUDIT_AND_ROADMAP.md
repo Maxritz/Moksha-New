@@ -464,14 +464,17 @@ identified.
 Code prompts 51–57%, prose 14%. The upstream card reports 65%/36% on two
 prompts; this drafter reproduces that range on code but not on open prose.
 
-**Cost** (same box, 32 threads): draft block 94 ms = block 30 + LM head 18 +
-Markov 46; 417 ms before the head/block batching, 104 ms before the rope
-cos/sin table was hoisted and masked scores skipped. Plain decode 241–244
-ms/token, so `--spec` is 0.92× (code) and 0.85× (prose): verification costs one
-target forward per committed token and `inkling2_loop` has no batched forward
-path.
+**Cost** (same box, 32 threads): draft block 82 ms = block 29 + LM head 19 +
+Markov 33; 417 ms before the head/block batching, 104 ms before the rope
+cos/sin table was hoisted and masked scores skipped, 94 ms before `markov_w2`
+was re-packed to Q8_0 in RAM and the monotone-logit softcap dropped from the
+argmax. Plain decode 241–244 ms/token, so `--spec` is 0.93× (code) and 0.86×
+(prose): verification costs one target forward per committed token and
+`inkling2_loop` has no batched forward path.
 
 **Open work, in order of payoff:** a batched Inkling verify (the only route to
 a speedup; per-token expert streaming caps the gain at roughly 1.1–1.2×, an
-estimate from measured components), and a RAM Q8_0 re-pack of `markov_w2`
-(102 MB streamed 7× per block ≈ 46 ms, so ~20 ms/block to be had).
+estimate from measured components), then threading the Markov GEMV — it is one
+`kern::matvec` over 200058 rows on a single core seven times per block, now
+31 ms of the 82, and the split-across-rows shape the engine's pool already
+handles elsewhere.

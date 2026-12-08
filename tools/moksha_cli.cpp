@@ -499,7 +499,13 @@ int main(int argc, char** argv) {
         const moksha::Dflash::Params& dp = e.drafter().params();
         std::printf("drafter    %s | %uL | block %u | taps", a.drafter, dp.n_layer, dp.block_size);
         for (u32 t = 0; t < dp.n_taps; ++t) std::printf(" %u%s", dp.tap[t], dp.tap_final[t] ? "(final)" : "");
-        std::printf(" | vocab %u\n", dp.n_vocab);
+        std::printf(" | vocab %u", dp.n_vocab);
+        const u64 packed = e.drafter().packed_bytes();
+        if (packed)
+            std::printf(" | markov_w2 Q8_0 %.1f MiB (%.2f s)",
+                        static_cast<double>(packed) / (1024.0 * 1024.0),
+                        e.drafter().pack_seconds());
+        std::printf("\n");
     }
     print_info(e);
 
