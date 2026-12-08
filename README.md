@@ -225,6 +225,27 @@ bit-identical logits (115 identical lines on the exact-MoE reformat at
 `--ram-gb 2`), because residency never reaches routing or reduction order, so the
 loss was pure I/O and the code is gone rather than kept behind a switch.
 
+**Measured: the layer-start Fate prefetch reads nothing either.** The default
+path turns the Fate prediction into a synchronous read at the start of the layer
+that needs it. `--no-prefetch` on `moksha_bench` turns every speculative read off
+(both the Fate list and the sidecar's popularity list), so the two settings differ
+only in whether that read happens. A/B on the same 21.2 GB MiniCPM at
+`--ram-gb 6` (1532 slots, 399 evictions), 16 decode tokens, 16 threads, two runs
+each: default **6.83 / 6.86 tok/s** with expert wait **0.830 / 0.837 s**;
+`--no-prefetch` **6.82 / 6.83 tok/s** with **0.834 / 0.832 s**. Loads, misses,
+evictions and bytes read are identical to the byte (1931 / 1931 / 399 / 3524.9
+MiB), and the store's own counter says `prefetched 0` in both.
+
+The reason is visible when the guess is traced: over 89 prefetch calls holding
+911 predicted experts, **all 911 were already in the ring**, so the prefetch had
+nothing to read. The Fate table's top entries are a layer's most-selected experts,
+which are exactly the ones the ring holds from the previous token; in copy mode
+prefetch also only fills *free* slots, so it can never take the place of an
+expert the demand path was about to miss. The same holds at `--ram-gb 4` (700
+slots, 476 evictions) and `--ram-gb 8` (2364 slots): `prefetched 0`. So the
+layer-start prefetch buys 0 tok/s here, and the switch stays as the way to show
+that rather than as a way to make a run faster.
+
 `--loops N` (optionally bounded by `--loop-begin`/`--loop-end`) applies
 weight-tied looping: every layer in the span is executed N times over the same
 weights, which is how looped / Universal-Transformer-style checkpoints are

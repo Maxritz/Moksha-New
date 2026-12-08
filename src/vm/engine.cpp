@@ -2489,7 +2489,7 @@ bool Engine::moe(u32 layer, const f32* xin) {
     if (pred_n_) {
         if (!baked) {
             store_.hint(layer, pred_, std::min(pred_n_, k));
-            store_.prefetch(layer, pred_, pred_n_, &pool_);
+            if (opts_.prefetch) store_.prefetch(layer, pred_, pred_n_, &pool_);
         }
         pred_n_ = 0;
     }
@@ -2499,7 +2499,7 @@ bool Engine::moe(u32 layer, const f32* xin) {
     if (sidecar_n_ && !baked) {
         const u32* hot = sidecar_hot_ + static_cast<u64>(layer) * sidecar_n_;
         store_.hint(layer, hot, sidecar_n_);
-        if (layer + 1 < cfg_.n_layer)
+        if (opts_.prefetch && layer + 1 < cfg_.n_layer)
             store_.prefetch(layer + 1, sidecar_hot_ + static_cast<u64>(layer + 1) * sidecar_n_,
                             sidecar_n_, &pool_);
     }

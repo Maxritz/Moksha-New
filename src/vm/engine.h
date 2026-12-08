@@ -51,6 +51,14 @@ struct EngineOpts {
     // Compressed (Q4_0) KV ring: 7.1x smaller than FP32, dequantized on read.
     // Deterministic, so paged == resident still holds bit-for-bit.
     bool kv_compressed = false;
+    // Speculative expert reads ahead of the layer that needs them: the Fate
+    // prediction made at the end of layer L (and the Kraken sidecar's popularity
+    // list) is read at the start of layer L+1 through the store's prefetch, so
+    // the bytes are in the ring before the routing that needs them. false = only
+    // on-demand reads, which is what this switch exists to measure against.
+    // Cache-only either way: residency never reaches routing or reduction order,
+    // so both settings give bit-identical logits.
+    bool prefetch = true;
     // Post-prefill expert warm-up: after the prompt is read, settle the experts
     // it actually used into the slot ring once (may take seconds). Decode then
     // runs on the resident hot set; only the cold tail touches disk. Cache-only:

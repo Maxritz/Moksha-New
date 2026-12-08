@@ -103,6 +103,7 @@ int main(int argc, char** argv) {
     int ctx_tokens = 0;
     int ctx = 0;   // fitted context override; 0 = fit from the model and RAM
     int ram_gb = 0;  // 0 = fit to this machine's free RAM
+    bool prefetch = true;  // speculative expert reads ahead of the layer that needs them
     const char* dense_probe_path = nullptr;
     int dense_probe_every = 1;
     // Evict the whole working set every N decoded tokens (0 = never). A token
@@ -150,6 +151,8 @@ int main(int argc, char** argv) {
         } else if (std::strcmp(k, "--ram-gb") == 0) {
             const char* v = val();
             if (v) ram_gb = std::atoi(v);
+        } else if (std::strcmp(k, "--no-prefetch") == 0) {
+            prefetch = false;
         } else if (std::strcmp(k, "--ctx") == 0) {
             const char* v = val();
             if (v) ctx = std::atoi(v);
@@ -199,7 +202,7 @@ int main(int argc, char** argv) {
                      "usage: moksha_bench --model M.gguf [--prompt TEXT] [--threads N] [--paged] [--copy] [--slots N]\n"
                      "                    [--evict lfu|next-use] [--loops N] [--loop-begin N] [--loop-end N]\n"
                      "                    [--steps N] [--trim-every N] [--trim-slice N]\n"
-                     "                    [--ram-gb N] [--dense-probe CSV]\n"
+                     "                    [--ram-gb N] [--no-prefetch] [--dense-probe CSV]\n"
                      "                    [--dense-probe-every N] [--bake 0|4|8]\n");
         return 2;
     }
@@ -226,6 +229,7 @@ int main(int argc, char** argv) {
     o.bake_bits = static_cast<moksha::u32>(bake_bits > 0 ? bake_bits : 0);
     o.n_ctx = static_cast<moksha::u32>(ctx > 0 ? ctx : 0);
     o.ram_gb = static_cast<moksha::u32>(ram_gb > 0 ? ram_gb : 0);
+    o.prefetch = prefetch;
     o.dense_probe_path = dense_probe_path;
     o.dense_probe_every = static_cast<u32>(dense_probe_every > 0 ? dense_probe_every : 1);
 
@@ -241,8 +245,9 @@ int main(int argc, char** argv) {
         return 1;
     }
     const moksha::ModelConfig& c = e.config();
-    std::printf("model      %s | %uL | embd %u | %u experts top-%u | %s\n", c.arch, c.n_layer,
-                c.n_embd, c.n_expert, c.n_expert_used, e.store().paged() ? "paged" : "resident");
+    std::printf("model      %s | %uL | embd %u | %u experts top-%u | %s | prefetch %s\n", c.arch,
+                c.n_layer, c.n_embd, c.n_expert, c.n_expert_used,
+                e.store().paged() ? "paged" : "resident", prefetch ? "on" : "off");
     {
         const moksha::EngineStats& s = e.stats();
         const double g = 1024.0 * 1024.0 * 1024.0;
@@ -349,10 +354,11 @@ int main(int argc, char** argv) {
         std::printf("evict      trims=%d every=%d slice=%d prefill=%d decode=%d tokens\n",
                     trims + trims_prefill, trim_every, trim_slice, trims_prefill, trims);
     }
-    std::printf("experts    loads %llu | %.1f MiB | hits %llu | misses %llu | evictions %llu | "
-                "protected %llu\n",
+    std::printf("experts    loads %llu | %.1f MiB | prefetched %llu | hits %llu | misses %llu | "
+                "evictions %llu | protected %llu\n",
                 (unsigned long long)st.loads.load(),
                 static_cast<double>(st.bytes_read.load()) / (1024.0 * 1024.0),
+                (unsigned long long)st.prefetched.load(),
                 (unsigned long long)st.hits.load(), (unsigned long long)st.misses.load(),
                 (unsigned long long)st.evictions.load(),
                 (unsigned long long)st.protected_evictions.load());
