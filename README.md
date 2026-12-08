@@ -261,11 +261,17 @@ accumulators) and the batch entry tiles 8 tokens when the call is that narrow an
 saves. Measured on 48 greedy tokens (16 blocks): projections 14.2 → 12.1 ms/block
 (18.5 → 21.8 GB/s), which is **1.17× on the block's projection pass**, and block
 24.9 → 22.6 ms, draft 51.6 → 49.1 ms/block, `--spec` 157.3 → 154.4 ms/token. That
-is short of the 2× the replay removal should have been worth: the single-row form
-reads each row once but streams at 27–31 GB/s where the two-row form had reached
-the 40 GB/s ceiling. So the 1.4× is a **per-projection steady-state figure only**
-— 1.0–1.3 → 0.72–0.95 ms — while the block average is 1.17×, diluted by the first
-block and the narrower `k`/`v` GEMMs. Dense prefill keeps the 4-token tile above
+is short of the 2× the replay removal should have been worth, and the reason is
+not DRAM. The one-row form re-reads the whole activation once per weight row, so
+its rate tracks the x footprint of a row rather than the weight stream: 20.9 GB/s
+on the 9216-wide gate/up rows (295 KiB of x per row), 27.8 at 4608 wide, 29.5 on
+the 2304-wide `down` rows (74 KiB), 17.5 at `nt` = 16 (590 KiB) and 75 at `nt` = 4,
+where the two-row form halves the x loads. Reading one 21.5 MiB matrix repeatedly
+out of L3 gives the same 20.5 GB/s as four read from DRAM (20.2), so the wide-row
+case is load-throughput-bound with DRAM idle, not bandwidth-bound. The 1.4× is
+therefore a **per-projection figure for the narrow-column ops only** — 0.72–0.95 ms
+— while the block average is 1.17×, and the gate/up pair runs at ~21 GB/s at 32
+threads (24 at 16: on the wide rows SMT costs more than the extra threads buy). Dense prefill keeps the 4-token tile above
 `nt` = 8, so a wider prompt takes exactly the path the old build took — 4
 alternating runs on a 67-token Llama-3.2-1B Q8_0 prompt put it at 157.4 vs 153.5
 tok/s, inside the ~5% run spread. Tiling 8 at every width is what the rule avoids:
