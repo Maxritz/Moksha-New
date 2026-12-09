@@ -252,9 +252,15 @@ order for its own slice, so the numbers do not move: the same `fingerprint`,
 `fp_pre`, `fpnum`, `fpnum_pre` and `fpout` as the serial build at 512 tokens /
 `--ram-gb 6` and at 2048 tokens / `--ram-gb 8`. The delta-rule pass also runs one
 read plus one write per state row instead of three sweeps over the same row.
-Traced at `--ctx-tokens 2048`, `--ram-gb 8`, 16 threads, the block the trace files
-as `linear-state` (conv + state) went from 571 to 107 µs per layer-token, 32.0%
-to 9.2% of prefill wall, and prefill from 109.6 to 71.6 s (18.69 to 28.61 tok/s).
+The trace lists the depthwise conv and the delta rule as two rows, `linear-conv`
+and `linear-state`, because the conv is the larger of the two and summed into one
+row it hid the state. Traced at `--ctx-tokens 2048`, `--ram-gb 8`, 16 threads, the
+two rows now read `linear-conv` 3,965 ms (5.4% of prefill wall, 64.5 µs per
+layer-token) and `linear-state` 2,624 ms (3.5%, 42.7 µs). Together they went from
+571 to 107 µs per layer-token, 32.0% to 8.9% of prefill wall, and prefill from
+109.6 to 71.6 s (18.69 to 28.61 tok/s). The run that produced the split rows
+measured 74.0 s of prefill at the same fingerprint as before
+(`dff317992500734e`, `fp_pre aaedd96da0c0be6b`).
 At 512 tokens / `--ram-gb 6` the same change takes prefill from 31.3 to 19.1 s.
 
 Measured here (Ryzen 9 5900XT, 96 GiB installed), 21.2 GB

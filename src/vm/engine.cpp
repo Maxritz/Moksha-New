@@ -94,15 +94,16 @@ struct DeepTrace {
                      static_cast<unsigned long long>(stage.output_calls));
 
         struct Component { const char* name; u64 instances; f64 sec; };
-        std::array<Component, 13> components{};
-        f64 linear_proj_s = 0, linear_state_s = 0, linear_out_s = 0;
+        std::array<Component, 14> components{};
+        f64 linear_proj_s = 0, linear_conv_s = 0, linear_state_s = 0, linear_out_s = 0;
         f64 full_proj_s = 0, full_body_s = 0;
         f64 ffn_gateup_s = 0, ffn_down_s = 0, ffn_act_s = 0, housekeeping_s = 0;
         u64 linear_calls = 0, full_calls = 0, ffn_calls = 0, layer_tokens = 0;
         for (u32 l = 0; l < kLayers; ++l) {
             const TraceLayer& t = stage.layer[l];
             linear_proj_s += t.linear_aux + t.linear_proj;
-            linear_state_s += t.linear_conv + t.linear_state;
+            linear_conv_s += t.linear_conv;
+            linear_state_s += t.linear_state;
             linear_out_s += t.linear_out;
             full_proj_s += t.full_qg + t.full_kv + t.full_wo;
             full_body_s += t.full_rope_store + t.full_attn + t.full_gate;
@@ -116,12 +117,14 @@ struct DeepTrace {
             layer_tokens += t.linear_calls + t.full_calls + t.ffn_calls;
         }
         const f64 accounted = stage.embedding + stage.final_norm + stage.output_head +
-                              linear_proj_s + linear_state_s + linear_out_s + full_proj_s +
+                              linear_proj_s + linear_conv_s + linear_state_s + linear_out_s +
+                              full_proj_s +
                               full_body_s + ffn_gateup_s + ffn_down_s + ffn_act_s + housekeeping_s;
         components = {{{"ffn-gate-up", ffn_calls, ffn_gateup_s},
                        {"ffn-down", ffn_calls, ffn_down_s},
                        {"ffn-activation", ffn_calls, ffn_act_s},
                        {"linear-projections", linear_calls, linear_proj_s},
+                       {"linear-conv", linear_calls, linear_conv_s},
                        {"linear-state", linear_calls, linear_state_s},
                        {"linear-output", linear_calls, linear_out_s},
                        {"full-attn-projections", full_calls, full_proj_s},
