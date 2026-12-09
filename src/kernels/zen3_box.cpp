@@ -886,6 +886,90 @@ MOKSHA_BOX void gemv_q6_K_q(const void* w, const block_q8_0* xq, const i32* sums
     }
 }
 
+// nt tokens share one read of a Q6_K row. Same accumulators and same order per
+// token as gemv_q6_K_q, so each token's value is unchanged; the weight decode
+// (q6k_w16, the scale gather) happens once per 32 elements instead of nt times.
+template <int NT>
+MOKSHA_BOX void gemv_q6_K_q_nt_t(const void* w, const block_q8_0* const* xq,
+                                 const i32* const* sums16, f32* const* y, u32 rows, u32 cols) {
+    const block_q6_K* W = static_cast<const block_q6_K*>(w);
+    const u32 nb = cols / QK_K;
+    const u32 nbx = cols / QK;
+    static thread_local std::vector<f32> dxs[NT];
+    for (int t = 0; t < NT; ++t) {
+        dxs[t].resize(nbx);
+        for (u32 i = 0; i < nbx; ++i) dxs[t][i] = half_to_float(xq[t][i].d);
+    }
+    for (u32 r = 0; r < rows; ++r) {
+        const block_q6_K* row = W + static_cast<u64>(r) * nb;
+        __m256 a0[NT], a1[NT], a2[NT], a3[NT];
+        f32 c0[NT], c1[NT], c2[NT], c3[NT];
+        for (int t = 0; t < NT; ++t) {
+            a0[t] = a1[t] = a2[t] = a3[t] = _mm256_setzero_ps();
+            c0[t] = c1[t] = c2[t] = c3[t] = 0.0f;
+        }
+        for (u32 b = 0; b < nb; ++b) {
+            const f32 d = half_fast(row[b].d);
+            const u8* ql = row[b].ql;
+            const u8* qh = row[b].qh;
+            const i8* sc = row[b].scales;
+            for (u32 pr = 0; pr < 8; ++pr) {
+                const u32 g = pr * 2;
+                const u32 half = g >> 3;
+                const u32 w0 = g & 7, w1 = w0 + 1;
+                const u8* qp0 = ql + half * 64 +
+                                (((w0 & 2) == 0) ? (w0 & 1) * 16 : 32 + (w0 & 1) * 16);
+                const u8* qp1 = ql + half * 64 +
+                                (((w1 & 2) == 0) ? (w1 & 1) * 16 : 32 + (w1 & 1) * 16);
+                const u8* hp0 = qh + half * 32 + (w0 & 1) * 16;
+                const u8* hp1 = qh + half * 32 + (w1 & 1) * 16;
+                const __m128i wv0 = q6k_w16(qp0, hp0, int((w0 >> 1) * 2), w0 >= 4);
+                const __m128i wv1 = q6k_w16(qp1, hp1, int((w1 >> 1) * 2), w1 >= 4);
+                const __m256i wv = _mm256_set_m128i(wv1, wv0);
+                const u32 xb = b * 8 + pr;
+                const f32 sd0 = d * f32(sc[half * 8 + w0]);
+                const f32 sd1 = d * f32(sc[half * 8 + w1]);
+#define Q6K_ACC(I)                                                                          \
+    for (int t = 0; t < NT; ++t) {                                                          \
+        const f32* dx = dxs[t].data();                                                       \
+        const __m256i vx =                                                                   \
+            _mm256_loadu_si256(reinterpret_cast<const __m256i*>(xq[t][xb].qs));              \
+        const f32 s0 = sd0 * dx[xb];                                                         \
+        const f32 s1 = sd1 * dx[xb];                                                         \
+        a##I[t] = dot32_2s(a##I[t], wv, vx, s0, s1);                                         \
+        c##I[t] += 32.0f * (s0 * f32(sums16[t][b * 16 + g]) + s1 * f32(sums16[t][b * 16 + g + 1])); \
+    }
+                switch (pr) {
+                    case 0: Q6K_ACC(0); break;
+                    case 1: Q6K_ACC(1); break;
+                    case 2: Q6K_ACC(2); break;
+                    case 3: Q6K_ACC(3); break;
+                    case 4: Q6K_ACC(0); break;
+                    case 5: Q6K_ACC(1); break;
+                    case 6: Q6K_ACC(2); break;
+                    default: Q6K_ACC(3); break;
+                }
+#undef Q6K_ACC
+            }
+        }
+        for (int t = 0; t < NT; ++t)
+            y[t][r] = hsum256(_mm256_add_ps(_mm256_add_ps(a0[t], a1[t]),
+                                            _mm256_add_ps(a2[t], a3[t]))) -
+                      (c0[t] + c1[t] + c2[t] + c3[t]);
+    }
+}
+
+MOKSHA_BOX void gemv_q6_K_q_nt_impl(const void* w, const block_q8_0* const* xq,
+                                    const i32* const* sums16, f32* const* y, u32 rows, u32 cols,
+                                    u32 nt) {
+    switch (nt) {
+        case 1: gemv_q6_K_q(w, xq[0], sums16[0], y[0], rows, cols); break;
+        case 2: gemv_q6_K_q_nt_t<2>(w, xq, sums16, y, rows, cols); break;
+        case 3: gemv_q6_K_q_nt_t<3>(w, xq, sums16, y, rows, cols); break;
+        default: gemv_q6_K_q_nt_t<4>(w, xq, sums16, y, rows, cols); break;
+    }
+}
+
 // Q2_K: 2-bit codes (0..3), per-16 scale/min. The 32 bytes of each 128-half
 // are reused across 4 shifts (0,2,4,6), exactly like the scalar oracle.
 MOKSHA_BOX void gemv_q2_K_q(const void* w, const block_q8_0* xq, const i32* sums16,
@@ -1632,6 +1716,11 @@ MOKSHA_BOX void gemv_q2_0_q(const void* w, const block_q8_0* xq, const i32* sums
 MOKSHA_BOX void gemv_q4_K_q_nt(const void* w, const block_q8_0* const* xq, const i32* const* sums16,
                                f32* const* y, u32 rows, u32 cols, u32 nt) {
     gemv_q4_K_q_nt_impl(w, xq, sums16, y, rows, cols, nt);
+}
+
+MOKSHA_BOX void gemv_q6_K_q_nt(const void* w, const block_q8_0* const* xq, const i32* const* sums16,
+                               f32* const* y, u32 rows, u32 cols, u32 nt) {
+    gemv_q6_K_q_nt_impl(w, xq, sums16, y, rows, cols, nt);
 }
 
 MOKSHA_BOX bool supports_q(TensorType t) {

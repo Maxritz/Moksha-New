@@ -319,6 +319,10 @@ class Engine {
     void gemv_gate_up_nt(TensorType tg, TensorType tu, const u8* wg, const u8* wu,
                          const f32* const* xs, f32* const* gu, f32* const* uu, u32 rows,
                          u32 cols, u32 nt);
+    // The same for the down projection: one read of an expert's down weights for
+    // up to `nt` tokens, each token with its own activation vector.
+    void gemv_down_nt(TensorType td, const u8* wd, const f32* const* xs, f32* const* ys,
+                      u32 rows, u32 cols, u32 nt);
     void gemv_down(TensorType td, const u8* const* wd, const f32* const* x, f32* const* y, u32 k,
                    u32 rows, u32 cols);
     void attention(u32 kv_slot, u32 pos, const f32* sinks);
@@ -402,7 +406,7 @@ class Engine {
     // hold one group of `expert_group_` tokens.
     u32 expert_group_ = 4;      // tokens per expert weight read (1 = off)
     std::vector<u32> bxsel_, bxord_, bxcnt_;
-    std::vector<f32> bxw_, bxcontrib_, bxact_, bxgu_, bxuu_;
+    std::vector<f32> bxw_, bxcontrib_, bxact_, bxgu_, bxuu_, bxdown_;
     std::vector<block_q8_0> bxq_;
     std::vector<i32> bxsums_;
     // Post-prefill warm-up: experts the prompt selected, per layer. warm_map_ is

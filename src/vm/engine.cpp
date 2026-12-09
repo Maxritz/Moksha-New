@@ -454,6 +454,32 @@ void gate_up_nt_task(void* raw, u32 idx, u32) {
                               j->cols, j->nt);
 }
 
+// One expert's down matrix for a group of chunk tokens: each token brings its own
+// activation, so the read of W is what gets shared.
+struct DownNtJob {
+    TensorType td = TensorType::Unknown;
+    const u8* wd = nullptr;
+    const block_q8_0* xq[4] = {nullptr, nullptr, nullptr, nullptr};
+    const i32* sums[4] = {nullptr, nullptr, nullptr, nullptr};
+    f32* y[4] = {nullptr, nullptr, nullptr, nullptr};
+    u32 rows = 0, cols = 0, nt = 0, chunk = 1;
+    u64 rb = 0;
+};
+
+void down_nt_task(void* raw, u32 idx, u32) {
+    DownNtJob* j = static_cast<DownNtJob*>(raw);
+    const u32 r0 = idx * j->chunk;
+    if (r0 >= j->rows) return;
+    const u32 nr = std::min(j->chunk, j->rows - r0);
+    f32* y[4];
+    for (u32 t = 0; t < j->nt; ++t) y[t] = j->y[t] + r0;
+    const void* w = j->wd + static_cast<u64>(r0) * j->rb;
+    if (j->td == TensorType::Q6_K)
+        kern::box::gemv_q6_K_q_nt(w, j->xq, j->sums, y, nr, j->cols, j->nt);
+    else
+        kern::box::gemv_q4_K_q_nt(w, j->xq, j->sums, y, nr, j->cols, j->nt);
+}
+
 struct DownJob {
     TensorType td = TensorType::Unknown;
     const u8* const* wd = nullptr;
@@ -2356,6 +2382,42 @@ void Engine::gemv_gate_up_nt(TensorType tg, TensorType tu, const u8* wg, const u
         for (u32 i = 0; i < tasks; ++i) gate_up_nt_task(&job, i, 0);
 }
 
+void Engine::gemv_down_nt(TensorType td, const u8* wd, const f32* const* xs, f32* const* ys,
+                          u32 rows, u32 cols, u32 nt) {
+    if (rows == 0 || cols == 0 || nt == 0 || !wd) return;
+    const bool q = (td == TensorType::Q6_K || td == TensorType::Q4_K) && cols % QK_K == 0;
+    if (nt == 1 || !q) {
+        for (u32 t = 0; t < nt; ++t) gemv(td, wd, xs[t], ys[t], rows, cols);
+        return;
+    }
+    const u32 nb = cols / QK;
+    const u32 ns = cols / 16;
+    bxq_.resize(static_cast<u64>(nt) * nb);
+    bxsums_.resize(static_cast<u64>(nt) * ns);
+    for (u32 t = 0; t < nt; ++t)
+        kern::box::quantize_q8_0_sums(xs[t], bxq_.data() + static_cast<u64>(t) * nb,
+                                      bxsums_.data() + static_cast<u64>(t) * ns, cols);
+    DownNtJob job;
+    job.td = td;
+    job.wd = wd;
+    job.rows = rows;
+    job.cols = cols;
+    job.nt = nt;
+    job.rb = type_row_bytes(td, cols);
+    const u32 want = std::max<u32>(1, pool_.size());
+    job.chunk = std::max<u32>(1, (rows + want - 1) / want);
+    for (u32 t = 0; t < nt; ++t) {
+        job.xq[t] = bxq_.data() + static_cast<u64>(t) * nb;
+        job.sums[t] = bxsums_.data() + static_cast<u64>(t) * ns;
+        job.y[t] = ys[t];
+    }
+    const u32 tasks = (rows + job.chunk - 1) / job.chunk;
+    if (pool_.size() > 1)
+        pool_.run(down_nt_task, &job, tasks);
+    else
+        for (u32 i = 0; i < tasks; ++i) down_nt_task(&job, i, 0);
+}
+
 void Engine::gemv_down(TensorType td, const u8* const* wd, const f32* const* x, f32* const* y,
                        u32 k, u32 rows, u32 cols) {
     if (k == 0 || rows == 0 || cols == 0) return;
@@ -2580,6 +2642,7 @@ bool Engine::moe_batch(u32 layer, u32 nt) {
     const TensorType tu = tu_->type;
     const TensorType td = td_->type;
     if (tg != TensorType::Q4_K || tu != TensorType::Q4_K) return false;
+    if (td != TensorType::Q6_K && td != TensorType::Q4_K) return false;
     const u32 eN = cfg_.n_embd;
     const u32 ff = experts_.n_ff_layer(layer);
     if (ff == 0 || eN % QK_K != 0) return false;
@@ -2590,6 +2653,7 @@ bool Engine::moe_batch(u32 layer, u32 nt) {
     bxact_.resize(static_cast<u64>(G) * ff);
     bxgu_.resize(static_cast<u64>(G) * ff);
     bxuu_.resize(static_cast<u64>(G) * ff);
+    bxdown_.resize(static_cast<u64>(G) * eN);
     bxcnt_.assign(ne + 1, 0);
     bxord_.resize(static_cast<u64>(nt) * k);
 
@@ -2668,6 +2732,7 @@ bool Engine::moe_batch(u32 layer, u32 nt) {
     f32* gu[4];
     f32* uu[4];
     f32* act[4];
+    f32* downs[4];
     const f32* xs[4];
     for (u32 e = 0; e < ne; ++e) {
         for (u32 s = bxcnt_[e]; s < bxcnt_[e + 1]; s += G) {
@@ -2688,11 +2753,16 @@ bool Engine::moe_batch(u32 layer, u32 nt) {
             for (u32 j = 0; j < g; ++j) {
                 kern::swiglu(act[j], gu[j], uu[j], ff);
                 if (has_hadamard_) fwht_transform(act[j], ff);
-                gemv(td, wd, act[j], down_, eN, ff);
+                downs[j] = bxdown_.data() + static_cast<u64>(j) * eN;
+            }
+            // One read of the down matrix for the whole group as well.
+            gemv_down_nt(td, wd, act, downs, eN, ff, g);
+            for (u32 j = 0; j < g; ++j) {
                 const u32 slot = bxord_[s + j];
                 const f32 weight = bxw_[slot];
                 f32* c = bxcontrib_.data() + static_cast<u64>(slot / k) * eN;
-                for (u32 d = 0; d < eN; ++d) c[d] += weight * down_[d];
+                const f32* dv = downs[j];
+                for (u32 d = 0; d < eN; ++d) c[d] += weight * dv[d];
             }
             store_.unpin(layer, e);
         }

@@ -559,34 +559,36 @@ fingerprints are identical in all eight runs.
 group of chunk tokens.** Thread count settles what the step waits on: `ffn-gate-up`
 takes 46.0 s at 4 threads, 27.2 s at 8 and 18.7 s at 16, so 4x the threads buys
 2.5x the work — a bandwidth ceiling, not a kernel that needs tuning. The bytes are
-re-read because the step runs per token: the same expert's gate/up pair streams
-again for every token of the chunk that picked it, and a 64-token chunk picks only
-14-35 distinct experts, so each one is asked for by about 25 tokens. `moe_batch()`
-moves the expert loop outside the token loop: route the chunk, then read each
-expert's gate/up once for up to four of those tokens. 2048 tokens, `--ram-gb 6`,
-16 threads, two runs each side:
+re-read because the step runs per token: the same expert's weights stream again for
+every token of the chunk that picked it, and a 64-token chunk picks only 14-35
+distinct experts, so each one is asked for by about 25 tokens. `moe_batch()` moves
+the expert loop outside the token loop: route the chunk, then read each expert's
+gate/up pair and its down matrix once for up to four of those tokens. 2048 tokens,
+`--ram-gb 6`, 16 threads, two runs each side:
 
 | | expert misses | expert bytes | prefill |
 | --- | --- | --- | --- |
-| per token (`MOKSHA_PREFILL_EXPERT_GROUP=1`) | 14 548 | 25 814.6 MiB | 87.0 / 86.2 s |
-| grouped, 4 tokens per read (default) | 10 003 | 17 815.1 MiB | 82.6 / 84.6 s |
+| per token (`MOKSHA_PREFILL_EXPERT_GROUP=1`) | 14 548 | 25 814.6 MiB | 88.1 / 86.7 s |
+| grouped, 4 tokens per read (default) | 10 003 | 17 815.1 MiB | 82.2 / 77.0 s |
 
-31% fewer expert bytes for 3.5% less prefill time (86.6 s to 83.6 s, and the two
-ranges do not overlap). The gap between the two numbers is the point: most of what
-is left is arithmetic over rows already in cache, so cutting the traffic further
-has little to give. The down projection still runs per token, which is where the
-remaining bytes are. The five fingerprints are identical in every run, and so are
-all four from the 512-token check.
+7.8 s off the prefill: 87.4 s to 79.6 s, 8.9%, and the two ranges do not overlap.
+The byte counter falls 31% and then stops moving, which is not a bug: it counts
+loads through the store, the down matrix was already acquired once per expert per
+group, and its saving is in reads the counter never saw. The time shows it. Grouping
+gate/up alone measured 3.5%; adding the down matrix took the same change to 8.9%.
+A 512-token check reads 21.4 s to 19.2 s (10.3%).
 
-Nothing in the numbers can move: routing is `moe()`'s own code on the same router
-output, `moe()` already sorts the selection by expert id before it accumulates, so
-visiting experts in ascending order keeps each token's adds in the order it had,
-and each token's routed sum builds in its own buffer. The grouped kernel keeps
-`gemv_q4_K_q`'s accumulator set and order per token, so this is the same arithmetic
-with fewer reads, not a batched approximation. Anything `moe()` does that the batch
-path cannot reproduce exactly (dense FFN, per-expert bias, SOFTMAX_WEIGHT gating,
-bake, weight loops, a dump path) makes it decline, and the per-token loop runs
-instead. `MOKSHA_PREFILL_EXPERT_GROUP` takes 1 to 4.
+The five fingerprints are identical in every run, at 512 and at 2048 tokens. Nothing
+in the numbers can move: routing is `moe()`'s own code on the same router output,
+`moe()` already sorts the selection by expert id before it accumulates, so visiting
+experts in ascending order keeps each token's adds in the order it had, and each
+token's routed sum builds in its own buffer. The grouped kernels (`gemv_q4_K_q_nt`
+for gate/up, `gemv_q6_K_q_nt` for down) keep `gemv_q4_K_q`'s and `gemv_q6_K_q`'s
+accumulator sets and order per token, so this is the same arithmetic with fewer
+reads, not a batched approximation. Anything `moe()` does that the batch path cannot
+reproduce exactly (dense FFN, per-expert bias, SOFTMAX_WEIGHT gating, bake, weight
+loops, a dump path) makes it decline, and the per-token loop runs instead.
+`MOKSHA_PREFILL_EXPERT_GROUP` takes 1 to 4.
 
 `--loops N` (optionally bounded by `--loop-begin`/`--loop-end`) applies
 weight-tied looping: every layer in the span is executed N times over the same

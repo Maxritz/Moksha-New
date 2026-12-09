@@ -87,6 +87,9 @@ void gemv_q4_K(const void* w, const f32* x, f32* y, u32 rows, u32 cols);
 // quantize_q8_0_sums, one set per token.
 void gemv_q4_K_q_nt(const void* w, const block_q8_0* const* xq, const i32* const* sums16,
                     f32* const* y, u32 rows, u32 cols, u32 nt);
+// The same for Q6_K (the routed down projection on a Q4_K_M file).
+void gemv_q6_K_q_nt(const void* w, const block_q8_0* const* xq, const i32* const* sums16,
+                    f32* const* y, u32 rows, u32 cols, u32 nt);
 void gemv_q4_1(const void* w, const f32* x, f32* y, u32 rows, u32 cols);
 void gemv_q5_0(const void* w, const f32* x, f32* y, u32 rows, u32 cols);
 void gemv_q5_1(const void* w, const f32* x, f32* y, u32 rows, u32 cols);
