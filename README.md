@@ -305,10 +305,30 @@ different design, not a better table.
 **Measured: residency pinning works where prefetch did not, and it has a floor.**
 Prediction is dead because a full ring cannot take speculative reads, but a
 pinned expert is never evicted, so it does not need a free slot. The experiment
-dumps the per-layer selection counts of a run (`MOKSHA_EXPERT_COUNT=<path>`) and
-then keeps the N most-selected experts of every layer resident
-(`MOKSHA_EXPERT_PIN=<path>:<N>`; the store skips a kept expert when it picks a
+dumps the per-layer selection counts of a run and then keeps the N most-selected
+experts of every layer resident (the store skips a kept expert when it picks a
 victim, and residency never reaches routing or reduction order).
+
+Both tools take this as flags, and the environment form still works:
+
+```shell
+# 1. count what a first run selects
+./moksha_bench --model M.gguf --ram-gb 8 --steps 64 --expert-count counts.txt
+# 2. re-run with the 50 most-selected experts of every layer kept resident
+./moksha_bench --model M.gguf --ram-gb 8 --steps 64 --expert-pin counts.txt:50
+```
+
+| flag | env | meaning |
+| --- | --- | --- |
+| `--expert-count PATH` | `MOKSHA_EXPERT_COUNT` | write `layer expert selections` lines, one per selected `(layer, expert)` |
+| `--expert-pin PATH[:N]` | `MOKSHA_EXPERT_PIN` | keep the `N` most-selected experts of every layer (default 8) pinned, reading the counts file |
+
+A flag wins over its environment variable, and both are load-time and cache-only:
+they decide which experts sit in the ring, never what a forward pass computes, so
+the logits fingerprint cannot move. Pinning needs a slot ring, so it needs
+`--paged` or `--ram-gb N`; on a resident load the tool says so and pins nothing.
+The pin never takes more than 85% of the ring, and on a looped model it pins only
+the loop span, because that is the part that runs again.
 21.2 GB MiniCPM-V-4.7-35B-A3B, `--ram-gb 8` (2 364 slots), 71-token prose
 prompt, 64 decoded tokens, 16 threads:
 

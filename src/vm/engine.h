@@ -134,6 +134,14 @@ class Engine {
     u32 position() const { return pos_; }
     void reset();
 
+    // CLI form of the two expert-residence diagnostics. Call them before load().
+    // A value set here wins over the environment, and the environment still
+    // works when nothing is set here, so existing scripts do not change.
+    //   count path: "layer expert selections" lines, one per (layer, expert)
+    //   pin spec:   <path>[:<N>], N = experts to keep per layer (default 8)
+    void set_expert_count_path(const char* path) { expert_count_path_ = path ? path : ""; }
+    void set_expert_pin(const char* spec) { expert_pin_spec_ = spec ? spec : ""; }
+
     const ModelConfig& config() const { return cfg_; }
     const Tokenizer& tokenizer() const { return tok_; }
     const GgufFile& file() const { return gguf_; }
@@ -288,6 +296,8 @@ class Engine {
     // pins the N most-selected experts of every layer so the ring never evicts them.
     // Residency never reaches routing or reduction order, so logits cannot change.
     std::vector<u32> expert_hits_;  // n_layer * n_expert
+    std::string expert_count_path_;  // --expert-count; empty = MOKSHA_EXPERT_COUNT
+    std::string expert_pin_spec_;    // --expert-pin; empty = MOKSHA_EXPERT_PIN
     void apply_expert_pins();
     void dump_expert_counts() const;
     void fwht_transform(f32* x, u32 n);  // prism.hadamard activation rotation for input width n

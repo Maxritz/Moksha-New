@@ -111,6 +111,8 @@ int main(int argc, char** argv) {
     bool kv_compressed = false;
     int bake_bits = 0;  // 0 = source formats, 4 = Q4_0 bake, 8 = Q8_0 bake
     int ctx_tokens = 0;
+    const char* expert_count = nullptr;  // write "/layer expert count" lines here
+    const char* expert_pin = nullptr;    // <path>[:<N>] best-N-per-layer to keep resident
     int ctx = 0;   // fitted context override; 0 = fit from the model and RAM
     int ram_gb = 0;  // 0 = fit to this machine's free RAM
     bool prefetch = true;  // speculative expert reads ahead of the layer that needs them
@@ -169,6 +171,10 @@ int main(int argc, char** argv) {
         } else if (std::strcmp(k, "--ctx-tokens") == 0) {
             const char* v = val();
             if (v) ctx_tokens = std::atoi(v);
+        } else if (std::strcmp(k, "--expert-count") == 0) {
+            expert_count = val();
+        } else if (std::strcmp(k, "--expert-pin") == 0) {
+            expert_pin = val();
         } else if (std::strcmp(k, "--dense-probe") == 0) {
             dense_probe_path = val();
         } else if (std::strcmp(k, "--dense-probe-every") == 0) {
@@ -217,7 +223,13 @@ int main(int argc, char** argv) {
                      "  --ctx N           positions to reserve (0 = fit to the model and --ram-gb)\n"
                      "  --ctx-tokens N    repeat the prompt up to N tokens (this is prompt LENGTH,\n"
                      "                    not the context reservation; a 4096-token prompt is\n"
-                     "                    ~310 s of prefill at 8 threads on a 21 GB MoE)\n");
+                     "                    ~310 s of prefill at 8 threads on a 21 GB MoE)\n"
+                     "  --expert-count P  write per-(layer,expert) selection counts to P\n"
+                     "  --expert-pin P    keep the N most-selected experts of every layer\n"
+                     "                    resident, from the counts file P[:N] (default 8).\n"
+                     "                    Needs a slot ring (--paged or --ram-gb); cache-only,\n"
+                     "                    so logits cannot change. MOKSHA_EXPERT_COUNT and\n"
+                     "                    MOKSHA_EXPERT_PIN do the same thing from the env.\n");
         return 2;
     }
 
@@ -253,6 +265,10 @@ int main(int argc, char** argv) {
                      dense_probe_path);
     }
     moksha::Engine e;
+    // Both are load-time and cache-only: they decide which experts sit in the
+    // ring, never what a forward pass computes, so the logits cannot move.
+    if (expert_count) e.set_expert_count_path(expert_count);
+    if (expert_pin) e.set_expert_pin(expert_pin);
     char err[512];
     if (!e.load(model, o, err, sizeof(err))) {
         std::fprintf(stderr, "load failed: %s\n", err);

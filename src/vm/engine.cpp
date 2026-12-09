@@ -1087,9 +1087,10 @@ bool Engine::load(const char* path, const EngineOpts& opts, char* err, u64 err_l
 
     // Expert-residence experiment (env-gated, cache-only). Counting is free when
     // the table is empty; pinning keeps the most-selected experts resident.
-    if (std::getenv("MOKSHA_EXPERT_COUNT") || std::getenv("MOKSHA_EXPERT_PIN"))
+    if (!expert_count_path_.empty() || !expert_pin_spec_.empty() ||
+        std::getenv("MOKSHA_EXPERT_COUNT") || std::getenv("MOKSHA_EXPERT_PIN"))
         expert_hits_.assign(static_cast<u64>(cfg_.n_layer) * std::max<u32>(1, cfg_.n_expert), 0);
-    if (std::getenv("MOKSHA_EXPERT_PIN")) apply_expert_pins();
+    if (!expert_pin_spec_.empty() || std::getenv("MOKSHA_EXPERT_PIN")) apply_expert_pins();
 
     // Activations. x_ holds the whole prefill batch: forward_batch() writes
     // x_ + t*n_embd for every token in the chunk, so sizing it for one token
@@ -4712,10 +4713,17 @@ bool Engine::prefill(const u32* ids, u32 n, char* err, u64 err_len) {
 // Expert-residence diagnostics (see engine.h). Both are cache-only: they change
 // which slots hold what, never what a forward pass computes.
 void Engine::apply_expert_pins() {
-    const char* spec = std::getenv("MOKSHA_EXPERT_PIN");
-    if (!spec || cfg_.n_expert == 0) return;
+    // A CLI spec wins; the environment is the fallback so MOKSHA_EXPERT_PIN
+    // keeps working for scripts that already use it.
+    const std::string spec =
+        !expert_pin_spec_.empty()
+            ? expert_pin_spec_
+            : std::string(std::getenv("MOKSHA_EXPERT_PIN") ? std::getenv("MOKSHA_EXPERT_PIN") : "");
+    if (spec.empty() || cfg_.n_expert == 0) return;
     if (!store_.paged() || store_.zero_copy() || store_.slot_count() == 0) {
-        std::fprintf(stderr, "pins: no slot ring in this mode (resident load), nothing pinned\n");
+        std::fprintf(stderr,
+                     "pins: no slot ring in this mode (resident load), nothing pinned -- add "
+                     "--paged or --ram-gb N\n");
         return;
     }
     std::string path(spec);
@@ -4781,8 +4789,13 @@ void Engine::apply_expert_pins() {
 }
 
 void Engine::dump_expert_counts() const {
-    const char* path = std::getenv("MOKSHA_EXPERT_COUNT");
-    if (!path || expert_hits_.empty() || cfg_.n_expert == 0) return;
+    const std::string path_s =
+        !expert_count_path_.empty()
+            ? expert_count_path_
+            : std::string(std::getenv("MOKSHA_EXPERT_COUNT") ? std::getenv("MOKSHA_EXPERT_COUNT")
+                                                              : "");
+    const char* path = path_s.c_str();
+    if (path_s.empty() || expert_hits_.empty() || cfg_.n_expert == 0) return;
     std::FILE* f = std::fopen(path, "w");
     if (!f) {
         std::fprintf(stderr, "counts: cannot write %s\n", path);

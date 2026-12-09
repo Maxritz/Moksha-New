@@ -48,6 +48,8 @@ struct Args {
     bool warm = false;
     int warm_gb = 12;
     int ram_gb = 0;  // 0 = fit to this machine's free RAM
+    const char* expert_count = nullptr;  // write "layer expert count" lines here
+    const char* expert_pin = nullptr;    // <path>[:<N>] best-N-per-layer to keep
 };
 
 void usage() {
@@ -74,6 +76,10 @@ void usage() {
         "  --evict RULE       slot victim rule: lfu (default) or next-use\n"
         "  --kvq4             store KV in the Q4_0-compressed ring (7.1x smaller)\n"
         "  --bake 4|8         re-pack all routed experts into Q4_0/Q8_0 in RAM\n"
+        "  --expert-count P   write per-(layer,expert) selection counts to P\n"
+        "  --expert-pin P     keep the N most-selected experts of every layer\n"
+        "                     resident, from the counts file P[:N] (default 8);\n"
+        "                     needs a slot ring (--paged or --ram-gb), cache-only\n"
         "  --drafter PATH     attach a dflash (DSpark) block drafter to this model\n"
         "  --spec             decode by drafting blocks and verifying them greedily\n"
         "  --inspect          print GGUF tensor table and exit\n"
@@ -162,6 +168,10 @@ bool parse(int argc, char** argv, Args& a) {
             a.inspect = true;
         } else if (k == "--kvq4") {
             a.kv_compressed = true;
+        } else if (k == "--expert-count") {
+            a.expert_count = next("--expert-count");
+        } else if (k == "--expert-pin") {
+            a.expert_pin = next("--expert-pin");
         } else if (k == "--drafter") {
             a.drafter = next("--drafter");
         } else if (k == "--spec") {
@@ -524,6 +534,10 @@ int main(int argc, char** argv) {
     if (a.inspect) return inspect_file(a.model);
 
     moksha::Engine e;
+    // Load-time and cache-only: residency decides which experts sit in the ring,
+    // never what a forward pass computes, so the logits cannot move.
+    if (a.expert_count) e.set_expert_count_path(a.expert_count);
+    if (a.expert_pin) e.set_expert_pin(a.expert_pin);
     char err[512];
     if (!e.load(a.model, o, err, sizeof(err))) {
         std::fprintf(stderr, "load failed: %s\n", err);
