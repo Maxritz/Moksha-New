@@ -324,6 +324,13 @@ class Engine {
     void attention_gemma4(u32 kv_slot, u32 pos, u32 hd, u32 nkv, u32 swa);
     void rope_gemma4(f32* v, u32 n_head, u32 hd, u32 pos, u32 l);
     bool moe(u32 layer, const f32* x);
+    // Prefill expert grouping. Before a chunk's per-token expert step, route the
+    // chunk and load every expert it selects once, pinning each for the length of
+    // the layer, so the token step hits resident slots instead of reading the
+    // same expert once per token. Residency only: the arithmetic of moe() is not
+    // touched, so the logits cannot move. MOKSHA_PREFILL_GROUP=0 disables it.
+    void stage_chunk_experts(u32 layer, const f32* xb, u32 nt);
+    void release_chunk_experts(u32 layer);
     void vector_from_tensor(const GgufTensor* t, f32*& dst, u32 expect);
 
     GgufFile gguf_;
@@ -386,6 +393,12 @@ class Engine {
     u8* warm_map_ = nullptr;
     u32 warm_count_ = 0;
     bool prefilling_ = false;
+    // Expert staging for one layer of a prefill chunk (see stage_chunk_experts).
+    static constexpr u32 kStageMax = 512;
+    bool group_prefill_ = true;
+    u8* stage_seen_ = nullptr;   // [n_expert] union bitmap for this chunk
+    u32* stage_list_ = nullptr;  // [kStageMax] experts staged for this layer
+    u32 stage_n_ = 0;
     f64 warm_s_ = 0;
     // Decode-phase distinct-expert census (diagnostic): proves whether the router
     // is coherent across generated tokens (small set) or drifts (large set).

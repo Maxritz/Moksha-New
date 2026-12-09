@@ -534,6 +534,26 @@ logits are **bit-identical** to the per-token path: 40 positions x top-8, max
 to the widest row any stage writes, because a hybrid model's conv projection is
 wider than one expert: sized on the expert width alone, the 512-token prefill
 segfaulted inside `moe()`.
+**Measured: grouping a chunk's experts by expert removes a third of the reads and
+no time.** `MOKSHA_PREFILL_GROUP=1` routes a prefill chunk first, takes the union
+of its selections, loads each of those experts once and pins them for the length
+of the layer, so the per-token expert step hits a resident slot instead of
+re-reading an expert that another token of the same chunk already read. 2048
+tokens, `--ram-gb 6`, 16 threads, three runs each side:
+
+| | expert loads | expert bytes | evictions | prefill |
+| --- | --- | --- | --- | --- |
+| per token (today) | 14 548 | 25 814.6 MiB | 13 016 | 87.0 / 85.9 / 85.9 s |
+| grouped by expert | 9 603 | 17 136.5 MiB | 8 071 | 86.6 / 85.0 / 86.9 s |
+
+33.6% fewer bytes and 38% fewer evictions buy no measurable time: 85.8 s against
+86.3 s is inside this box's run-to-run spread. The trace says why. `ffn-gate-up`
+is 34.4 s of that run and fell only 1.6% (34.4 to 33.8 s), while the staging pass
+itself costs about 3.8 s of router GEMVs and its own reads (it shows up as
+`unclassified`, 0.7% to 4.9%), which is where the saving goes. The expert step is
+bound by arithmetic over weights that are already resident, not by the re-reads.
+So it is a switch, not a default: `MOKSHA_PREFILL_GROUP=1` turns it on. The five
+fingerprints are identical in all eight runs.
 
 `--loops N` (optionally bounded by `--loop-begin`/`--loop-end`) applies
 weight-tied looping: every layer in the span is executed N times over the same

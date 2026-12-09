@@ -1198,6 +1198,20 @@ bool Engine::load(const char* path, const EngineOpts& opts, char* err, u64 err_l
         route_lists_[l] = arena_.alloc_array<u32>(kMaxRoute);
         if (!route_lists_[l]) return fail("out of arena for route tables");
     }
+    // Prefill expert grouping (off unless asked for; the README records why: it
+    // removes a third of the expert bytes and no measurable time on this box).
+    // The union bitmap and the staged list are sized once here, so the prefill
+    // path allocates nothing.
+    group_prefill_ = [] {
+        const char* e = std::getenv("MOKSHA_PREFILL_GROUP");
+        return e && *e && *e != '0';
+    }();
+    if (!dense) {
+        stage_seen_ = static_cast<u8*>(arena_.alloc0(std::max<u32>(1, cfg_.n_expert), 64));
+        stage_list_ = arena_.alloc_array<u32>(kStageMax);
+        if (!stage_seen_ || !stage_list_) return fail("out of arena for expert staging");
+    }
+
     // Post-prefill warm-up bitmap (one byte per (layer,expert)).
     if (opts_.warm && !dense) {
         warm_map_ = static_cast<u8*>(arena_.alloc0(
@@ -2347,6 +2361,73 @@ void Engine::attention(u32 kv_slot, u32 pos, const f32* sinks) {
     c.sinks = sinks;
     c.scale = 1.0f / std::sqrt(static_cast<f32>(cfg_.n_head_dim));
     pool_.run(attn_task, &c, cfg_.n_head);
+}
+
+// Stage one layer's experts for a prefill chunk: route every token, take the
+// union of its selections, and load each of those experts once before the token
+// step runs. moe() then hits those slots instead of re-reading an expert that
+// another token of the same chunk already read.
+//
+// Two properties matter. First, routing here only has to *agree* with moe()
+// about which experts are used: a different pick costs one extra miss, never a
+// different number, because nothing in moe() reads these arrays. Second, the
+// staged experts are pinned, so the token step's own acquires cannot evict them;
+// if the union does not fit the ring with room to spare, the layer is left to the
+// old path instead of filling the ring with pins.
+void Engine::stage_chunk_experts(u32 layer, const f32* xb, u32 nt) {
+    stage_n_ = 0;
+    if (!group_prefill_ || !stage_seen_ || !stage_list_) return;
+    if (!store_.paged() || store_.zero_copy() || bake_.active()) return;
+    const Layer& L = layers_[layer];
+    const u32 ne = cfg_.n_expert;
+    u32 k = cfg_.n_expert_used ? cfg_.n_expert_used : 1;
+    if (!ne || !L.gate_inp.p || k > kMaxRoute || nt == 0) return;
+    if (k > ne) k = ne;
+    // Room for the union plus the token step's k acquires and a margin, or skip.
+    if (store_.slot_count() <= k + 64) return;
+    const u32 limit = std::min<u32>(kStageMax, store_.slot_count() - k - 64);
+    std::memset(stage_seen_, 0, ne);
+    u32 picked[kMaxRoute];
+    for (u32 t = 0; t < nt; ++t) {
+        gemv(L.gate_inp.t, L.gate_inp.p, xb + static_cast<u64>(t) * cfg_.n_embd, router_, ne,
+             cfg_.n_embd);
+        if (L.gate_inp_bias) kern::vec_add(router_, L.gate_inp_bias, ne);
+        for (u32 i = 0; i < k; ++i) {
+            f32 best = -3.402823466e+38f;
+            u32 id = ne;
+            for (u32 e = 0; e < ne; ++e) {
+                bool taken = false;
+                for (u32 j = 0; j < i; ++j) {
+                    if (picked[j] == e) {
+                        taken = true;
+                        break;
+                    }
+                }
+                if (taken) continue;
+                if (router_[e] > best) {
+                    best = router_[e];
+                    id = e;
+                }
+            }
+            if (id >= ne) id = 0;  // same fallback as moe(): never an invalid id
+            picked[i] = id;
+            if (!stage_seen_[id]) {
+                if (stage_n_ >= limit) return;  // union too wide: leave this layer alone
+                stage_seen_[id] = 1;
+                stage_list_[stage_n_++] = id;
+            }
+        }
+    }
+    for (u32 i = 0; i < stage_n_; ++i) {
+        const u32 e = stage_list_[i];
+        if (!store_.has_expert(layer, e)) (void)store_.acquire(layer, e, 0);
+        store_.pin(layer, e);
+    }
+}
+
+void Engine::release_chunk_experts(u32 layer) {
+    for (u32 i = 0; i < stage_n_; ++i) store_.unpin(layer, stage_list_[i]);
+    stage_n_ = 0;
 }
 
 bool Engine::moe(u32 layer, const f32* xin) {
@@ -4520,11 +4601,13 @@ bool Engine::forward_qwen35_batch(const u32* ids, u32 nt, u32 pos0) {
         }
 
         if (cfg_.n_expert != 0) {
-            // Routed experts are per token by construction: every token picks its
-            // own set, so there is nothing to share. The projections above are
-            // batched; the expert step runs one token at a time. moe() adds into
-            // x_, so each token's residual is restored before its call and read
-            // back after it.
+            // Routed experts are per token by construction, so the expert step
+            // stays one token at a time. What the chunk does share is the bytes:
+            // stage_chunk_experts() routes the chunk first and loads each expert
+            // it selects once, so the per-token acquires below hit. moe() adds
+            // into x_, so each token's residual is restored before its call and
+            // read back after it.
+            stage_chunk_experts(l, bxb_, nt);
             for (u32 t = 0; t < nt; ++t) {
                 f32* xt = bx_ + static_cast<u64>(t) * cfg_.n_embd;
                 std::memcpy(x_, xt, static_cast<size_t>(cfg_.n_embd) * sizeof(f32));
@@ -4534,6 +4617,7 @@ bool Engine::forward_qwen35_batch(const u32* ids, u32 nt, u32 pos0) {
                 dump_node(pos0 + t, l, "l_out", x_, cfg_.n_embd);
                 std::memcpy(xt, x_, static_cast<size_t>(cfg_.n_embd) * sizeof(f32));
             }
+            release_chunk_experts(l);
             continue;
         }
 
