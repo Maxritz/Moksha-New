@@ -1135,11 +1135,6 @@ bool Engine::load(const char* path, const EngineOpts& opts, char* err, u64 err_l
     // cap; forward_batch() chunks larger prompts to this width.
     {
         const u32 B = prefill_batch_max_;
-        // Widest row any batched stage writes: the dense FFN, the routed expert
-        // width, or a hybrid model's conv/gate projection (which is wider than
-        // an expert). Sizing on the expert width alone overruns on qwen35moe.
-        const u32 conv_dim = 2u * cfg_.ssm_n_group * cfg_.ssm_d_state + cfg_.ssm_d_inner;
-        const u32 panel = std::max(std::max(n_max_ff_, cfg_.n_ff), std::max(conv_dim, cfg_.ssm_d_inner));
         bx_ = arena_.alloc_array<f32>(static_cast<u64>(B) * cfg_.n_embd);
         bxb_ = arena_.alloc_array<f32>(static_cast<u64>(B) * cfg_.n_embd);
         bq_ = arena_.alloc_array<f32>(static_cast<u64>(B) * q_dim_);
@@ -1147,9 +1142,9 @@ bool Engine::load(const char* path, const EngineOpts& opts, char* err, u64 err_l
         bv_ = arena_.alloc_array<f32>(static_cast<u64>(B) * kv_dim_);
         battn_ = arena_.alloc_array<f32>(static_cast<u64>(B) * q_dim_);
         bproj_ = arena_.alloc_array<f32>(static_cast<u64>(B) * cfg_.n_embd);
-        bgu_ = arena_.alloc_array<f32>(static_cast<u64>(B) * panel);
-        buu_ = arena_.alloc_array<f32>(static_cast<u64>(B) * panel);
-        bact_ = arena_.alloc_array<f32>(static_cast<u64>(B) * panel);
+        bgu_ = arena_.alloc_array<f32>(static_cast<u64>(B) * n_max_ff_);
+        buu_ = arena_.alloc_array<f32>(static_cast<u64>(B) * n_max_ff_);
+        bact_ = arena_.alloc_array<f32>(static_cast<u64>(B) * n_max_ff_);
         bdown_ = arena_.alloc_array<f32>(static_cast<u64>(B) * cfg_.n_embd);
         if (!bx_ || !bxb_ || !bq_ || !bk_ || !bv_ || !battn_ || !bproj_ || !bgu_ || !buu_ ||
             !bact_ || !bdown_)
@@ -4277,7 +4272,7 @@ void Engine::attention_batch(u32 kv_slot, u32 pos0, u32 nt, const f32* sinks) {
 // reuses each PTQ1 weight block across two prompt tokens and cuts prefill weight
 // traffic substantially without changing recurrent-state semantics.
 bool Engine::forward_qwen35_batch(const u32* ids, u32 nt, u32 pos0) {
-    if (nt == 0 || nt > prefill_batch_max_ ||
+    if (cfg_.n_expert != 0 || nt == 0 || nt > prefill_batch_max_ ||
         pos0 + nt > n_ctx_ || !bx_ || !bxb_ || !bgu_ || !buu_ || !bact_ || !bdown_ ||
         cfg_.ssm_dt_rank > q_dim_ || cfg_.ssm_dt_rank > kv_dim_)
         return false;
@@ -4375,23 +4370,6 @@ bool Engine::forward_qwen35_batch(const u32* ids, u32 nt, u32 pos0) {
                 if (has_hadamard_) fwht_transform(ffn_in, cfg_.n_embd);
                 if (trace) trace->rotation += now_s() - phase_t;
             }
-        }
-
-        if (cfg_.n_expert != 0) {
-            // Routed experts are per token by construction: every token picks its
-            // own set, so there is nothing to share. The projections above are
-            // batched; the expert step runs one token at a time. moe() adds into
-            // x_, so each token's residual is restored before its call and read
-            // back after it.
-            for (u32 t = 0; t < nt; ++t) {
-                f32* xt = bx_ + static_cast<u64>(t) * cfg_.n_embd;
-                std::memcpy(x_, xt, static_cast<size_t>(cfg_.n_embd) * sizeof(f32));
-                const f64 moe_t = trace ? now_s() : 0.0;
-                if (!moe(l, bxb_ + static_cast<u64>(t) * cfg_.n_embd)) return false;
-                if (trace) trace->ffn_gateup += now_s() - moe_t;
-                std::memcpy(xt, x_, static_cast<size_t>(cfg_.n_embd) * sizeof(f32));
-            }
-            continue;
         }
 
         const u32 ff = L.ffn_up.rows;

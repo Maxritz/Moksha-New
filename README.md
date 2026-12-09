@@ -325,24 +325,6 @@ decode and 16.1 GiB peak RSS: the misses are cold loads, not re-loads. The pin
 lever only exists on a budget where the ring turns over, which is `--ram-gb 6`
 to `--ram-gb 8` for this file.
 
-**Batched prefill keeps the expert step per token.** On qwen35moe every dense
-projection of a layer now runs through the batch GEMMs — the hybrid recurrent
-layers' conv and gate matrices, and the full-attention q/k/v/wo matrices — while
-the routed expert step stays one token at a time, because each token picks its
-own eight experts. MiniCPM-V-4.7-35B-A3B Q4_K_M, `--ram-gb 8`, 16 threads:
-
-| prompt | per token | batched | change |
-| --- | --- | --- | --- |
-| 512 | 10.58 tok/s | **15.91** (15.71 on a repeat) | +50% |
-| 2 048 | 10.39 | **16.25** | +56% |
-
-Decode is untouched by the prefill path (8.28 and 7.45 tok/s at 512 and 2 048). The
-logits are **bit-identical** to the per-token path: 40 positions x top-8, max
-|dlogit| = 0, same top-1 at all 40 positions. The batch panels had to be widened
-to the widest row any stage writes, because a hybrid model's conv projection is
-wider than one expert: sized on the expert width alone, the 512-token prefill
-segfaulted inside `moe()`.
-
 `--loops N` (optionally bounded by `--loop-begin`/`--loop-end`) applies
 weight-tied looping: every layer in the span is executed N times over the same
 weights, which is how looped / Universal-Transformer-style checkpoints are
