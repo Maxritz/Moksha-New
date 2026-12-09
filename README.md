@@ -43,7 +43,8 @@ at 1.42 tok/s, which is the cost of a model that cannot stay resident.
 - **[`docs/ARCHITECTURE_PLAN.md`](docs/ARCHITECTURE_PLAN.md)** — Complete clean-sheet architecture, `arxiv-ML-Techs` paper-by-paper synthesis (adoptions, adaptations, and explicit rejections), 135H/235U & ARM64 microarchitecture design, subsystem specs, and Gates `F0 / 0 / M0 / A / B / C / S`.
 - **[`docs/MERITS_APPROACH_AND_LIMITATIONS.md`](docs/MERITS_APPROACH_AND_LIMITATIONS.md)** — Orthodox C++20 vs. Rust rationale, exact memory/roofline throughput math across 8 GB phone, 12 GB phone, and 16 GB 135H/235U laptop tiers, and 12 candid physical/algorithmic limitations.
 - **[`docs/ARD_V0_2_SPEC.md`](docs/ARD_V0_2_SPEC.md)** — Merged **Activation Relevance Directory (ARD v0.2)** research specification: staged `Track A (Exact-Zero) -> Track B (Stateless Screens & Certificates) -> Track C (Persistent Directory)` ladder, coupled $B=256$ panel proposal, explicit mathematical/sampling caveats, and byte-matched / wall-clock-matched falsification gates (`ARD-0..ARD-6`).
-- **[`docs/BUILD_ROADMAP.md`](docs/BUILD_ROADMAP.md)** — Clean-room source tree layout, cross-platform zero-dependency build structure, and Phase 1–5 implementation sequence.
+- **[`docs/BUILD_ROADMAP.md`](docs/BUILD_ROADMAP.md)** — Clean-room source tree layout, cross-platform zero-dependency build structure, and Phase 1–5 implementation sequence.
+- **[`docs/SPEC_DECODE_PLAN.md`](docs/SPEC_DECODE_PLAN.md)** — Why `--spec` is 0.82x greedy and what would have to change: the break-even arithmetic for a batched verification pass, the four designs it rules out, and four gates with numbers. A design note with no code behind it.
 
 ---
 
@@ -730,7 +731,11 @@ position and are paid for rejected candidates too. It also broke the
 token-identity guarantee — batched projections round differently from the
 per-token GEMV, so it matched plain decode on the code prompts and diverged on
 the prose prompts — so the machinery was reverted instead of being kept behind a
-flag. Batching cannot pay while two thirds of decode is per-position expert work.
+flag. Batching cannot pay while two thirds of decode is per-position expert work.
+[`docs/SPEC_DECODE_PLAN.md`](docs/SPEC_DECODE_PLAN.md) puts that in numbers: a
+batched verification pass pays only if a block accepts about 70% of what it
+proposes *and* the pass costs about 0.6x a plain forward per position, against
+36% and 0.85x measured today. It is a design note with gates, not a result.
 
 Acceptance over those 7 greedy prompts: **36.0% of 455 proposals**, per slot
 (hits/tries) 1: 48/65 (74%), 2: 35/47 (74%), 3: 28/34 (82%), 4: 19/26 (73%),
