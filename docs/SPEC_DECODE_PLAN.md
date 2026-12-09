@@ -64,27 +64,31 @@ and row `i`'s argmax verifies candidate `i+1`. Rows are causal and known in
 advance, so the pass is a normal batched forward. The bonus token comes from the
 last accepted row, so a round is one draft plus one batched pass.
 
-With `rows = 1 + B` and `tokens = 1 + a`, and `T_batch = q * T_target`:
+With `rows = B` and `tokens = 1 + a`, and `T_batch = q * T_target`:
 
 ```
-    ms/token = q * T_target * (1 + B) / (1 + a) + draft / (1 + a) + overhead
+    ms/token = q * T_target * B / (1 + a) + draft / (1 + a) + overhead
 ```
 
-Break-even against `T_target + overhead` therefore needs
+Rows are the proposals, not the proposals plus an anchor: row 0 is candidate 1,
+whose verifier (the previous round's last row) already produced the logits it is
+compared against, and the bonus token comes from the last accepted row's argmax.
+So a block of B candidates costs B rows and yields 1 + a tokens. Break-even
+against `T_target + overhead` therefore needs
 
 ```
-    q <= [ T_target*(1+a) - draft ] / [ T_target*(1+B) ]
-       = (1+a)/(1+B) - draft/(T_target * (1+B))
+    q <= [ T_target*(1+a) - draft ] / [ T_target * B ]
+       = (1+a)/B - draft/(T_target * B)
 ```
 
 ### What that requires, for the acceptance this drafter actually has
 
-| proposals `B` | accepted `a` | rows/token | required `q` = T_batch/T_target |
+| proposals `B` | accepted `a` | rows/token = B/(1+a) | required `q` = T_batch/T_target |
 | --- | --- | --- | --- |
-| 7 | 2.52 (36%, measured) | 2.27 | **0.41** |
-| 7 | 5.0 (71%) | 1.60 | 0.72 |
-| 4 | 2.9 (72%) | 1.28 | 0.73 |
-| 4 | 3.4 (85%) | 1.18 | 0.83 |
+| 7 | 2.52 (36%, measured) | 1.99 | **0.47** |
+| 7 | 5.0 (71%) | 1.17 | 0.82 |
+| 4 | 2.9 (72%) | 1.03 | 0.91 |
+| 4 | 3.4 (85%) | 0.91 | 1.04 |
 
 And what `q` is available, from measurements already in the tree:
 
@@ -94,10 +98,10 @@ And what `q` is available, from measurements already in the tree:
 | batched rows, 4-token tile (measured: 1436 ms for 7 positions vs 7 x 242) | 205 ms on that model | 0.85 |
 | batched rows + in-block expert grouping (2.23x stream ratio at 7 positions on 58% expert share: 0.58/2.23 + 0.42) | estimate | 0.58 |
 
-So the two sides miss each other at today's acceptance (needs `q` <= 0.41,
-best available 0.58) and only meet near 70% block acceptance, where 0.72 is
-required and grouped verification at 0.58 clears it. **Block acceptance, not
-kernel speed, is the binding constraint.**
+So the two sides miss each other at today's acceptance (needs `q` <= 0.47,
+best available 0.58) and meet near 70% block acceptance, where plain batched rows
+at 0.85 are a near miss and grouped verification at 0.58 clears it. **Block
+acceptance, not kernel speed, is the binding constraint.**
 
 This also explains the attempt that was built and removed: it ran a 7-row pass
 for 3.52 tokens, i.e. 2.27 rows per token, and measured 0.61-0.66x. The arithmetic
@@ -155,8 +159,26 @@ Before any engine change:
 
 1. **Rows per token.** Run 3 prompts (2 code, 1 prose) x 64 greedy tokens with
    `--spec` and read `[spec blocks]`, `[spec slots]`. Compute
-   `rows/token = (blocks + accepted) / tokens`. Today this is 2.27. **Kill
-   criterion: above 1.6, the design cannot pay at any realistic `q`.**
+   `rows/token = proposed / (blocks + accepted)` — one row per proposal, one
+   token per accepted proposal plus the bonus. **Kill criterion: above 1.6, the
+   design cannot pay at any realistic `q`.**
+
+   **Run** (`Inkling-2-Mini-GSQ-RCO-IQ3_S` + `dspark-Inkling-2-Mini-Q8_0`, greedy,
+   16 threads, 64 tokens each):
+
+   | prompt | blocks | proposed | accepted | rows/token | `--spec` |
+   | --- | --- | --- | --- | --- | --- |
+   | `def quicksort(a):` | 12 | 84 | 53 (63%) | **1.31** | 484.6 ms/token |
+   | `int fib(int n) {` | 17 | 119 | 47 (39%) | **1.86** | 470.3 ms/token |
+   | `Why does a compiler inline small functions?` | 28 | 196 | 37 (19%) | **3.06** | 483.9 ms/token |
+
+   Mean 2.08 rows per token. **G1 fails**: the gate clears only on the strongest
+   code prompt (63% acceptance, 1.31) and misses on the second code prompt (1.86)
+   and the prose prompt (3.06). The per-slot counts say the same thing from the
+   other side: prompt 1 accepted 11/12 at slot 1, prompt 3 accepted 21/28 and
+   then collapsed (12/20, 4/12, 0/4). Note also that this run's block costs
+   77-79 ms against the 49.1 ms recorded at 32 threads, so `draft/T` here is
+   0.18, not the 0.26 the section 2 table assumes.
 2. **`q` for grouped verification.** A bench-only pass over the 8 rows of one
    block, with the expert work grouped by expert id (the routing log already
    shows 25.1 distinct experts over 7 positions, 2.23x fewer bytes). Measure the
@@ -182,8 +204,10 @@ must be named, documented and gated as one.
 
 ## 7. Verdict
 
-Do not build the batched verification pass yet. At the measured 36% block
-acceptance it needs `q` <= 0.41, and the best estimate available is 0.58. The
-honest next step is experiment 1 above (rows per token on the intended workload),
-because it decides the whole question in minutes and costs no code. If the
-workload is code and block acceptance reaches ~70%, revisit with experiment 2.
+Do not build the batched verification pass. Experiment 1 ran on 2026-12-09 and
+G1 failed: 2.08 rows per token on the three-prompt set, against a 1.6 gate, with
+only the strongest code prompt clearing it. At that ratio the pass needs
+`q` <= 0.47 and the best estimate available is 0.58. The question is now a
+drafter question, not a verification question: at ~70% block acceptance the same
+design lands at `q` <= 0.82, which grouped verification clears. Nothing else in
+this note needs to be re-measured until a drafter accepts at that rate.

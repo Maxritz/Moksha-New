@@ -753,9 +753,12 @@ per-token GEMV, so it matched plain decode on the code prompts and diverged on
 the prose prompts — so the machinery was reverted instead of being kept behind a
 flag. Batching cannot pay while two thirds of decode is per-position expert work.
 [`docs/SPEC_DECODE_PLAN.md`](docs/SPEC_DECODE_PLAN.md) puts that in numbers: a
-batched verification pass pays only if a block accepts about 70% of what it
-proposes *and* the pass costs about 0.6x a plain forward per position, against
-36% and 0.85x measured today. It is a design note with gates, not a result.
+batched verification pass needs about 70% block acceptance to pay (it needs
+`q` <= 0.82 of a plain forward per position there, against 0.85 for plain batching
+and 0.58 with grouped experts). Its cheapest gate ran and failed: `--spec` on the
+Inkling drafter needs **2.08 rows per token** over three prompts (1.31 / 1.86 /
+3.06) against a 1.6 limit, so only a stronger drafter reopens the idea. It is a
+design note with gates and one measured gate, not a result.
 
 Acceptance over those 7 greedy prompts: **36.0% of 455 proposals**, per slot
 (hits/tries) 1: 48/65 (74%), 2: 35/47 (74%), 3: 28/34 (82%), 4: 19/26 (73%),
