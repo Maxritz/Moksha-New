@@ -52,8 +52,66 @@ at 1.42 tok/s, which is the cost of a model that cannot stay resident.
 - [x] **Stage 1: Research Digestion & Master Architecture Plan**
 - [x] **Stage 2: Core Arena, x86-64 PAL (Linux + Windows), & GGUF Parser** — *Phase 1 shipped; async rings not yet*
 - [x] **Stage 3: Deterministic `L` + `P` MoE Engine & Gate B Bit-Exact Proof** — *Gate B passes at 25% / 50% residency*
-- [~] **Stage 4: AVX2/FMA Kernels + Gate A** — *AVX2 for F32/F16/BF16/Q8_0/Q4_0; K-quants still scalar; ARM out of scope*
-- [~] **Stage 5: CLI, engine, KV cache** — *bytecode VM, MRR KV compression and Vulkan are not implemented*
+- [~] **Stage 4: AVX2/FMA Kernels + Gate A** — *every format the loader admits has an AVX2 kernel except `IQ3_XXS`/`IQ3_S`/`IQ1_M`/`TQ1_0`/`TQ2_0`/`ROCMFP6`/`ROCMFP2`, which stay scalar; ARM out of scope*
+- [~] **Stage 5: CLI, engine, KV cache** — *FP32 or Q4_0-compressed (`--kvq4`) KV; the bytecode VM, turbo3/roto4 rotation and Vulkan are not implemented*
+
+---
+
+## Where this stands, and what is left
+
+This section is a full read of the tree at `810352a` against every claim in this
+file, plus one build and one `ctest` run (**20 / 20 pass, 53.8 s**). The engine
+half of the plan is real and gated; the platform half is not written. Each row
+names the code that answers it, so a row can be checked instead of believed.
+
+| Subsystem | State today | Where |
+| --- | --- | --- |
+| Decoder forward | llama-style blocks, Gemma 4, `qwen35`/`qwen35moe` (Gated DeltaNet + full attention), `gpt-oss` (YaRN, attention sinks), `deepseek2` (MLA), `inkling2_loop`, `nemotron_h`, `bitnet` | `src/vm/engine.cpp`, `src/gguf/arch_registry.cpp` |
+| Expert store | slot ring, LFU and next-use victims, pinning, `--bake 4/8`, chunked copy on an overlapped handle | `src/moe/physical_store.cpp` |
+| Quantised GEMV | AVX2 integer-dot for the K-quant set and IQ2/IQ1 part, PTQ1_0 with an AVX-512F row-2 form | `src/kernels/dispatch.cpp` |
+| KV cache | FP32, or Q4_0 blocks at 7.1x less (`--kvq4`), per-slot geometry and window rings | `src/kv/kv_cache.cpp`, `tests/test_kvcompress.cpp` |
+| Prefill | batched dense projections, per-token routed experts | the batched-prefill table below |
+| Speculative decode | DSpark drafter, token-identical output, 0.82x wall | `src/vm/dflash.cpp` |
+| I/O | `pread` batches, plus one `FILE_FLAG_OVERLAPPED` handle for expert chunks | `src/pal/pal_windows.cpp` |
+| Gates | 20 ctest cases, 6 of them model-gated; Gate B on two real checkpoints and a looped run | `CMakeLists.txt`, `tests/` |
+
+### What the trace says is left
+
+The 2048-token prefill at `--ram-gb 6` on the 21.2 GB MiniCPM is the hardest
+case measured here, and its own trace ranks the work that remains (16 threads,
+after the chunked copy, 85.1 s of prefill):
+
+| component | share of prefill wall | time |
+| --- | --- | --- |
+| `ffn-gate-up` — routed expert gate/up GEMV | 42.1% | 35.8 s |
+| `linear-projections` — dense q/k/v and SSM matrices | 20.4% | 17.3 s |
+| `full-attn-body` | 15.0% | 12.7 s |
+| `linear-output` + `full-attn-projections` | 14.6% | 12.4 s |
+| `linear-conv` + `linear-state` — the recurrent tail | 7.0% | 6.0 s |
+| expert acquire — the chunked copy | 3.3% | 2.8 s |
+
+In the order that limits the goal:
+
+1. **Bytes of expert weight per token.** `ffn-gate-up` streams 27.2 GB of expert
+   payload across the prompt. A larger ring, a smaller slot or more reuse across
+   neighbouring positions are the only things that remove bytes; the copy that
+   moves them is already 190 µs per 2 MB expert and 3.3% of the run.
+2. **The dense weights, read once per token.** They are 27.8% of prefill here,
+   and baking them is measured: 1.16x, but it changes the greedy text, and the
+   precision-preserving subset is worth 0% inside run-to-run noise.
+3. **Attention at long context.** 15.0% at 2048 positions and growing with the
+   context; the full-attention layers are O(n) and FP32, with no retrieval or
+   sparse index, and only the model's own sliding window is implemented.
+4. **KV compression past Q4_0.** The ring is 7.1x smaller than FP32 and is what
+   lets 32K context fit 1.34 GB of commit instead of 8.4 GB; turbo3/roto4 would
+   be the next step and has no code.
+
+Still absent, and each one either refuses at load or has no code at all:
+`io_uring`/`IoRing` with `O_DIRECT` and queue depth 24–48 (`src/pal/` has
+`pread`, `mmap` and advice only), ARM NEON/`i8mm` (no second kernel family),
+Vulkan (no GPU path), turbo3/roto4 KV rotation and its codebooks, split (2D)
+expert tensors, chat templates, SentencePiece unigram encoding, and a
+speculative decoder that is faster than plain greedy.
 
 ---
 
@@ -233,7 +291,18 @@ never grows past the model. If the experts do not fit the reserve, the engine
 streams them in copy mode by default, because resident mode on an over-budget
 model only thrashes the page cache. A *dense* model bigger than the budget is
 refused by name rather than run at a crawl, since streaming cannot shrink it.
-Both tools print the breakdown (`budget = dense + kv + ring + scratch`).
+Both tools print the breakdown (`budget = dense + kv + ring + scratch`).
+
+`--kvq4` stores the KV ring as Q4_0 blocks (7.1x smaller than FP32) and
+dequantizes one block inside the attention loop. Measured on GIGABATEMAN-7B Q8_0
+at 16 threads, commit demand is 329 MB at `--ctx 4096` against 1211 MB in FP32,
+and 1341 MB at `--ctx 32768` against 8394 MB, at the same decode rate inside
+noise (4.65 vs 4.54 tok/s at 4K, 4.58 vs 4.59 at 32K). The logits are not
+bit-identical to FP32, because Q4_0 rounds a 32-element block, so
+`tests/test_kvcompress.cpp` bounds the drift instead of asserting equality:
+compressed paged == compressed resident to 0 bytes, and FP32-vs-kvq4 relative
+drift under the 10% gate (0.091 recorded). See
+[docs/MEMORY_PRESSURE.md](docs/MEMORY_PRESSURE.md).
 
 Two bench flags are easy to confuse. `--ctx N` is the number of positions
 **reserved**; `--ctx-tokens N` repeats the prompt until it is N tokens, so it is
@@ -840,12 +909,13 @@ with depth on the 48-layer Q4_K file.
 
 ## Quantisation support
 
-| Format | Elements/block | Path |
-|---|---|---|
-| F32, F16, BF16 | 1 | scalar oracle, AVX2 GEMV |
-| Q8_0, Q4_0 | 32 | scalar oracle, AVX2 GEMV |
-| Q5_0, Q5_1, IQ4_NL | 32 | scalar oracle |
-| Q2_K, Q3_K, Q4_K, Q5_K, Q6_K | 256 | scalar oracle |
+| Format | Path |
+|---|---|
+| F32, F16, BF16 | AVX2 float path, scalar oracle |
+| Q8_0 | AVX2 cvt + FMA (needs no activation quantize) |
+| Q4_0, Q4_1, Q5_0, Q5_1, Q2_0, Q2_K, Q3_K, Q4_K, Q5_K, Q6_K, IQ2_S | AVX2 integer dot (`vpmaddubsw` + `vpmaddwd`, no VNNI required), scalar oracle |
+| IQ2_XS, IQ2_XXS, IQ1_S, IQ4_NL, IQ4_XS, MXFP4, NVFP4, ROCMFP4, ROCMFP4_FAST, Q1_0, PTQ1_0 | AVX2 kernels in `src/kernels/x86_avx2.cpp`, scalar oracle; PTQ1_0 also has an AVX-512F row-2 form, selected only when CPUID allows it |
+| IQ3_XXS, IQ3_S, IQ1_M, TQ1_0, TQ2_0, ROCMFP6, ROCMFP2 | scalar oracle only |
 
 Every one of those kernels was checked **byte-exactly** (max `|diff| == 0`) against
 `gguf.quants.dequantize` — llama.cpp's own Python port, used only as an external
@@ -854,8 +924,8 @@ combinations, plus 4 tensor shapes per Q5_K model. `tests/test_dequant.cpp` keep
 real super-block per K-format as a permanent regression fixture, generated by
 `tests/gen_dequant_fixture.py`.
 
-Anything else (`IQ4_XS`, `IQ2_*`/`IQ3_*`, `PTQ1_0` (ggml type 143), `PQ2_0` (142),
-`TQ1_0`/`TQ2_0`, `MXFP4`, `Q4_1`, `Q8_K`) is
+Anything else — `PQ2_0` (ggml type 142), `Q8_K`, and any type not listed in
+`type_supported` (`src/core/types.h`) — is
 parsed and then **refused at load** with the offending tensor and format named, for
 example `tensor 'token_embd.weight' uses UNKNOWN quantisation which this build cannot
 execute (151 such tensor(s))`. `--inspect` still prints the whole table, marking those
@@ -874,8 +944,16 @@ refused loudly instead of producing numbers.
 | `smollm-135m-instruct-add-basics-q8_0` (138 MB) | dense llama, Q8_0 | runs, 75 tok/s |
 | `tinyllama-15M-stories-Q3_K_M` | dense, 6L, 288d, GQA | runs, 134 tok/s |
 | `Tiny-LLM` Q2_K, Q3_K_S, Q3_K_M, Q3_K_L, Q4_K_S, Q4_K_M, Q5_K_S, Q5_K_M, Q6_K | dense, 1L, 192d | all nine run, 597–1183 tok/s (Q6_K fastest) |
-| `Tiny-LLM.IQ4_XS` | dense | refused at load: IQ4_XS not implemented |
-| `Ternary-Bonsai-2-2B-PTQ1_0` (409 MB) | `qwen35` hybrid (SSM + full attention), `PTQ1_0` (type 143) | refused at load: the `qwen35` Gated-DeltaNet layer stack is not implemented; 151 of 320 tensors are also `PTQ1_0` |
+| `Tiny-LLM.IQ4_XS` | dense | refused at load: IQ4_XS not implemented *at the time of that run* |
+| `Ternary-Bonsai-2-2B-PTQ1_0` (409 MB) | `qwen35` hybrid (SSM + full attention), `PTQ1_0` (type 143) | refused at load *at the time of that run*: the `qwen35` Gated-DeltaNet layer stack was not implemented; 151 of 320 tensors were also `PTQ1_0` |
+
+Both refusals are now stale, and that is checked rather than assumed: `qwen35`
+Gated-DeltaNet layers and the `PTQ1_0`/`Q1_0` kernels both exist. Re-run on
+`Bonsai-27B-Q1_0.gguf` (27B `qwen35` hybrid, 3.6 GiB of data, every tensor
+`Q1_0`): loads as supported, `experts resident/mmio`, and decodes
+"Hello, I'm a new user of the" at 0.60 tok/s (8 threads, this box). `IQ4_XS` has
+an AVX2 GEMV now; an `IQ4_XS` file is refused only for its architecture, which
+is what `Laguna-XS.2-IQ4_XS.gguf` reports.
 
 ## Measured on real checkpoints: next-use vs LFU
 
@@ -993,12 +1071,16 @@ x86-64, 2 cores, AVX2/FMA/F16C/BMI2 (no AVX-VNNI silicon), g++ 13.3:
 
 - **Gate 0** — GGUF v3 parse, metadata, tensor bounds, tokenizer round-trip, BPE merge: pass.
   `test_dequant` adds bit-exact fixtures for Q6_K, Q5_K and Q3_K: pass.
-- **Gate A** — scalar vs dispatched AVX2 GEMV parity over F32/F16/BF16/Q8_0/Q4_0;
-  max |diff| between `4e-8` and `1e-6`, Q8_0 quantize round-trip error `0.0039`.
+- **Gate A** — scalar vs dispatched AVX2 GEMV parity over 19 formats
+  (F32/F16/BF16/Q8_0, the IQ2/IQ3/IQ4/TQ families, MXFP4/NVFP4/ROCmFP4/6/2,
+  Q1_0); max |diff| between `4e-8` and `1e-6` on the float rows, Q8_0 quantize
+  round-trip error `0.0039`. `test_kquant` adds Q2_K/Q4_K/Q5_K/Q6_K and the
+  4-bit float set, and `test_dequant` gates the PTQ1_0 dispatch against its
+  scalar oracle (and the AVX-512F forms where the CPU has them).
   This gate caught a real BF16 byte-shuffle bug in the first AVX2 draft.
   Note the limit honestly: for formats with no AVX2 kernel the dispatcher *is* the
-  scalar kernel, so parity there is vacuous. K-quant correctness rests on the
-  `test_dequant` fixtures and the whole-tensor oracle runs, not on Gate A.
+  scalar kernel, so parity there is vacuous, and K-quant correctness also rests on
+  the `test_dequant` fixtures and the whole-tensor oracle runs.
 - **Gate B** — resident vs paged at 25% (1 slot) and 50% (2 slots) residency, plus
   zero-copy paged and an independent repeat run: **0-byte logit diff** and
   **identical route tables** in every case (synthetic 3-layer, 4-expert MoE).
@@ -1013,18 +1095,18 @@ instead of guessing. Nothing in this table is a small edit.
 
 | Item | What it needs | State of the blocker |
 |---|---|---|
-| Qwen3.8-Flash-Next / Qwen4 (`qwen3next`, `qwen35`, `qwen3_5`, `qwen4_exp`) | Gated DeltaNet recurrence, Qwen Sparse Attention micro-block indexer, gated residual, n-gram embedding table | refused at load with the missing subsystem named; `--inspect` maps the tensors first |
+| Qwen3.8-Flash-Next / Qwen4 (`qwen3next`, `qwen4_exp`) | Qwen Sparse Attention micro-block indexer, gated residual, n-gram embedding table, hyper-connections | refused at load with the missing subsystem named; the Gated DeltaNet half now runs (`qwen35`, `qwen35moe`) |
 | DeepSeek V2/V3/V4, Flint MoE | MLA absorbed attention (`q_lora`/`kv_lora`), V4 sparse-attention block, Flint block layout | refused at load |
 | split (2D) expert tensors | second expert-layout path in `expert_index` | packed-3D only; refused at load |
 | `io_uring` / `IoRing`, QD 24–48 | raw syscall ring, batched submission, `O_DIRECT` alignment | today `pread` + worker-parallel batches, which is why Regime B is copy-based |
-| AVX-VNNI `vpdpbusd` kernels | `gemv_vnni.cpp` for Q2_K/Q3_K/IQ plus K-quant SIMD generally | optional accelerator only: the AVX2 integer-dot kernels in `src/kernels/zen3_box.cpp` already cover Q4_0/Q4_1/Q5_0/Q5_1/Q4_K/Q5_K/Q6_K/Q2_K/Q3_K, so Zen3 (no VNNI) runs the full K-quant set at 4.5–12.4 GMAC/s; VNNI would be a bonus on newer silicon, never a requirement |
+| AVX-VNNI `vpdpbusd` dispatch | a VNNI kernel family behind the same table | optional accelerator only: the AVX2 integer-dot kernels in `src/kernels/zen3_box.cpp` already run the whole K-quant set without VNNI, so Zen3 covers it; `t.avx_vnni` is detected and never dispatched to |
 | ARM NEON `sdot`/`i8mm` kernels | a second kernel family behind the same dispatch table | no ARM machine here to gate it; x86-64 only for now |
-| Turbo3/Roto4 KV compression, suffix lookup, Layer-Major prefill, static bytecode VM, ARD directory, `.moksha.bp` packer, Vulkan | one subsystem each | KV is FP32; none of these have code. (A neural MTP-style drafter now exists — see [Speculative decoding](#speculative-decoding-dspark-drafter) — but nothing here is related to it.) |
+| Turbo3/Roto4 KV rotation, suffix lookup, static bytecode VM, ARD directory, `.moksha.bp` packer, Vulkan | one subsystem each | KV is FP32 or Q4_0 (`--kvq4`); none of these have code. Batched dense prefill does exist (the routed expert step stays per token), and a neural DSpark drafter runs at 0.82x greedy. |
 | chat templates, SentencePiece unigram encoder | template table + SPM encoder | SPM models fall back to greedy longest-match; the byte-level BPE path is fixture-tested but never diffed token-for-token against a reference encoder |
 - Windows: cross-compiled for x86-64 Windows (clang/MinGW-UCRT) with both the
-  direct `make` and CMake builds; all seven test binaries pass and inference
-  matches the Linux build byte-for-byte under Wine. **Not yet** compiled with
-  MSVC (`cl.exe`) or run on a real Windows machine.
+  direct `make` and CMake builds; the test binaries pass and inference matches
+  the Linux build byte-for-byte under Wine. **Not yet** compiled with MSVC
+  (`cl.exe`) or run on a real Windows machine.
 
 ## Design notes worth knowing
 

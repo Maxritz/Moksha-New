@@ -7,6 +7,14 @@ model corpus at `H:\OLLAMA-Models\GGUF` + `G:\More-models`.
 **Goal this audit serves:** make Moksha run **really large MoE models on low-RAM / low-VRAM**
 machines. Every recommendation below is tied to that goal and to a measured code gap.
 
+> **Status note (2026-12-09, revision `810352a`):** several rows below are out of
+> date and are kept as the record at `eb7126e`. Since then: the K-quant set,
+> IQ2/IQ1 and PTQ1_0 got AVX2 kernels, the KV ring can be Q4_0-compressed
+> (`--kvq4`), the slot index is the flat `uint16_t` table described above,
+> `qwen35`/`qwen35moe` (Gated DeltaNet) execute, and a chunked expert copy on an
+> overlapped handle cut acquire from 4.00 to 2.78 s at the 6 GiB budget. The
+> README section "Where this stands, and what is left" is the current record.
+
 > Method note: this is an **audit**, not a fix. No code was changed and no task/issue was created.
 > A prioritised task list is at the end, gated on your acknowledgement.
 
