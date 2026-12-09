@@ -116,7 +116,11 @@ class PhysicalStore {
     u32 alloc_slot(u32 layer, u32 expert);
     u32 pick_victim();
     void release_slot(u32 slot);
-    u64 load_into(u8* dst, u32 layer, u32 expert, int fd);
+    // `async` selects the read entry point for the handle: the overlapped twin
+    // goes through pread_exact_async (one event per read), the CRT handle keeps
+    // pread_exact, where an event would buy nothing. Both write the same bytes to
+    // the same place.
+    u64 load_into(u8* dst, u32 layer, u32 expert, int fd, bool async = false);
     // Same bytes, read as 128 KiB chunks across the pool on the overlapped
     // handle. False means "not loaded": the caller falls back to load_into().
     bool load_chunked(u8* dst, u32 layer, u32 expert);

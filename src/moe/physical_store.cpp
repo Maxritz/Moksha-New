@@ -30,6 +30,7 @@ struct LoadCtx {
     } items[512];
     u32 n = 0;
     int fd = -1;
+    bool async = false;
     std::atomic<u64> total{0};
 };
 
@@ -318,12 +319,14 @@ bool PhysicalStore::load_chunked(u8* dst, u32 layer, u32 expert) {
     return c.failed.load(std::memory_order_relaxed) == 0;
 }
 
-u64 PhysicalStore::load_into(u8* dst, u32 layer, u32 expert, int fd) {
+u64 PhysicalStore::load_into(u8* dst, u32 layer, u32 expert, int fd, bool async) {
     if (!dst) return 0;
     u64 got_total = 0;
     for (u32 p = 0; p < kExpertParts; ++p) {
         const ExpertExtent& e = idx_->extent(layer, expert, p);
-        const i64 got = pal::pread_exact(fd, dst + part_off_[p], e.bytes, e.file_off);
+        const i64 got = async
+                            ? pal::pread_exact_async(fd, dst + part_off_[p], e.bytes, e.file_off)
+                            : pal::pread_exact(fd, dst + part_off_[p], e.bytes, e.file_off);
         if (got < 0 || static_cast<u64>(got) != e.bytes) return got_total;
         got_total += e.bytes;
     }
@@ -398,7 +401,11 @@ void PhysicalStore::prefetch(u32 layer, const u32* experts, u32 n, ThreadPool* p
 
     LoadCtx ctx;
     ctx.store = this;
-    ctx.fd = fd_;
+    // One task per expert across the pool. On Windows the CRT handle serialises
+    // those reads, so use the overlapped twin when init() managed to open it;
+    // without it the reads still happen, just one at a time.
+    ctx.fd = fd_async_ >= 0 ? fd_async_ : fd_;
+    ctx.async = fd_async_ >= 0;
     const u32 limit = std::min<u32>(n, std::min<u32>(free_slots, 512));
     for (u32 i = 0; i < limit; ++i) {
         const u32 expert = experts[i];
@@ -420,7 +427,7 @@ void PhysicalStore::prefetch(u32 layer, const u32* experts, u32 n, ThreadPool* p
         LoadCtx* c = static_cast<LoadCtx*>(raw);
         const LoadCtx::Item& it = c->items[index];
         u8* dst = c->store->slot_part(it.slot, 0);
-        const u64 got = c->store->load_into(dst, it.layer, it.expert, c->fd);
+        const u64 got = c->store->load_into(dst, it.layer, it.expert, c->fd, c->async);
         if (got != c->store->idx_->expert_bytes(it.layer, it.expert)) {
             c->store->release_slot(it.slot);
             return;
