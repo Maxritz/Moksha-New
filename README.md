@@ -60,7 +60,7 @@ at 1.42 tok/s, which is the cost of a model that cannot stay resident.
 ## Where this stands, and what is left
 
 This section is a full read of the tree at `810352a` against every claim in this
-file, plus one build and one `ctest` run (**20 / 20 pass, 53.8 s**). The engine
+file, plus one build and one `ctest` run (**21 / 21 pass, 56.8 s**). The engine
 half of the plan is real and gated; the platform half is not written. Each row
 names the code that answers it, so a row can be checked instead of believed.
 
@@ -73,7 +73,7 @@ names the code that answers it, so a row can be checked instead of believed.
 | Prefill | batched dense projections, per-token routed experts | the batched-prefill table below |
 | Speculative decode | DSpark drafter, token-identical output, 0.82x wall | `src/vm/dflash.cpp` |
 | I/O | `pread` batches, plus one `FILE_FLAG_OVERLAPPED` handle for expert chunks | `src/pal/pal_windows.cpp` |
-| Gates | 20 ctest cases, 6 of them model-gated; Gate B on two real checkpoints and a looped run | `CMakeLists.txt`, `tests/` |
+| Gates | 21 ctest cases, 6 of them model-gated; Gate B on two real checkpoints and a looped run | `CMakeLists.txt`, `tests/` |
 
 ### What the trace says is left
 
@@ -301,8 +301,11 @@ noise (4.65 vs 4.54 tok/s at 4K, 4.58 vs 4.59 at 32K). The logits are not
 bit-identical to FP32, because Q4_0 rounds a 32-element block, so
 `tests/test_kvcompress.cpp` bounds the drift instead of asserting equality:
 compressed paged == compressed resident to 0 bytes, and FP32-vs-kvq4 relative
-drift under the 10% gate (0.091 recorded). See
-[docs/MEMORY_PRESSURE.md](docs/MEMORY_PRESSURE.md).
+drift under the 10% gate (0.091 recorded). A model whose `head_dim` is not a
+multiple of 32 cannot use 32-wide Q4_0 blocks, and the engine now says so instead
+of quietly spending 7.1x the KV memory the flag asked about: `--kvq4 needs a
+head_dim that is a multiple of 32; this model's head_dim is 24, so the KV ring
+stays FP32`. See [docs/MEMORY_PRESSURE.md](docs/MEMORY_PRESSURE.md).
 
 Two bench flags are easy to confuse. `--ctx N` is the number of positions
 **reserved**; `--ctx-tokens N` repeats the prompt until it is N tokens, so it is
@@ -343,6 +346,13 @@ runs each) and prefill from 87.2 to 85.4 s. The prefill difference is close to
 the acquire saving and inside this machine's run-to-run spread (the same baseline
 read 75.0 s in an earlier session), so the acquire line is the result. The five
 fingerprints do not move: the chunks write the same bytes to the same places.
+`prefetch()` takes the same handle now: its one task per predicted expert used to
+read on the synchronous handle, where Windows runs the reads one after another.
+Measured on Qwen1.5-MoE-A2.7B Q4_K_M, `--paged --copy --slots 200` with eight
+pinned experts per layer, two runs each side: `prefetched 168`, `loads 960`,
+`6201.9 MiB` read, and all five fingerprints identical before and after, so the
+change moves no number. That run is not disk-bound, so no timing is claimed for
+it; the handle only matters while several prefetches are in flight at once.
 
 Measured here (Ryzen 9 5900XT, 96 GiB installed), 21.2 GB
 MiniCPM-V-4.7-35B-A3B Q4_K_M — 40 layers, 256 experts top-8 — 16 threads:
