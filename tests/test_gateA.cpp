@@ -210,6 +210,7 @@ int main() {
             for (u32 j = 0; j < QK2_0 / 4; ++j) w[r].qs[j] = static_cast<u8>(rng.next() & 0xFF);
         }
         parity_q("q2_0", TensorType::Q2_0, w.data(), x, rows, cols);
+        layout("q2_0", TensorType::Q2_0, w.data(), cols);
     }
     {
         // K-quants: one super-block per row, so cols = 256.
@@ -404,6 +405,20 @@ int main() {
             for (auto& s : wss[r].scales) s = static_cast<u8>(rng.next() & 0xFF);
         }
         parity_q("iq2_s", TensorType::IQ2_S, wss.data(), kx, krows, kcols);
+        layout("iq2_s", TensorType::IQ2_S, wss.data(), kcols);
+
+        // IQ1_S has an AVX2 kernel (`avx2::gemv_iq1_s`) and, until this case, no
+        // parity anywhere in the tree: only the type-coverage gate named it. IQ1_M
+        // is deliberately absent: the dispatcher installs no kernel for it, so
+        // scalar-vs-dispatched parity would compare the oracle with itself.
+        std::vector<block_iq1_s> w1s(krows);
+        for (u32 r = 0; r < krows; ++r) {
+            w1s[r].d = float_to_half(0.01f);
+            for (auto& q : w1s[r].qs) q = static_cast<u8>(rng.next() & 0xFF);
+            for (auto& q : w1s[r].qh) q = static_cast<u16>(rng.next() & 0xFFFF);
+        }
+        parity_q("iq1_s", TensorType::IQ1_S, w1s.data(), kx, krows, kcols);
+        layout("iq1_s", TensorType::IQ1_S, w1s.data(), kcols);
 
         std::vector<block_iq3_xxs> w3x(krows);
         for (u32 r = 0; r < krows; ++r) {

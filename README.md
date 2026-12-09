@@ -1086,10 +1086,14 @@ x86-64, 2 cores, AVX2/FMA/F16C/BMI2 (no AVX-VNNI silicon), g++ 13.3:
 
 - **Gate 0** — GGUF v3 parse, metadata, tensor bounds, tokenizer round-trip, BPE merge: pass.
   `test_dequant` adds bit-exact fixtures for Q6_K, Q5_K and Q3_K: pass.
-- **Gate A** — scalar vs dispatched AVX2 GEMV parity over 19 formats
-  (F32/F16/BF16/Q8_0, the IQ2/IQ3/IQ4/TQ families, MXFP4/NVFP4/ROCmFP4/6/2,
-  Q1_0); max |diff| between `4e-8` and `1e-6` on the float rows, Q8_0 quantize
-  round-trip error `0.0039`. `test_kquant` adds Q2_K/Q4_K/Q5_K/Q6_K and the
+- **Gate A** — scalar vs dispatched AVX2 GEMV parity over 31 formats: every type
+  the loader admits except `IQ1_M`, which has no AVX2 kernel, so a comparison
+  there would be the oracle against itself, and `PTQ1_0`, which `test_dequant`
+  gates separately. The float rows compare directly (`4e-8` to `1e-6`); the
+  integer-dot rows use the bound the activation quantization allows
+  (`0.5 * d_x * sum|w|` per row), which a layout bug overshoots by an order of
+  magnitude. One-hot layout checks (a row must equal `dequant_row` bit for bit)
+  cover every integer-dot format. Q8_0 quantize round-trip error `0.0039`. `test_kquant` adds Q2_K/Q4_K/Q5_K/Q6_K and the
   4-bit float set, and `test_dequant` gates the PTQ1_0 dispatch against its
   scalar oracle (and the AVX-512F forms where the CPU has them).
   This gate caught a real BF16 byte-shuffle bug in the first AVX2 draft.
