@@ -144,6 +144,13 @@ weights were missing their normalization: embedding, attn_norm, qkv, conv
 (+SiLU), the delta-rule output, its gated norm, and the shared expert all agreed,
 and only the routed part was 4.4x low.
 
+`tools/layer_diff.py lec.txt dump.txt` joins the two logs on `l_out-<layer>` and
+prints, per layer, the relative difference of the sum and the first/last three
+element deltas. With the normalization fixed, no layer diverges: the worst edge
+delta over the whole stack is 0.059 at layer 6, against `l_out` magnitudes of 6
+to 35, and the end-to-end norm is 4% to 18% off on individual elements. That is
+accumulated quantisation noise amplified by routing, not a layer that starts it.
+
 A third gate checks the **expert path against ground truth** rather than against
 itself. `tests/golden/qwen3-4b-instruct-2507-q4km-dense.logits` is the logits
 of the upstream dense Qwen3-4B-Instruct-2507 Q4_K_M; the model under test is
