@@ -623,6 +623,134 @@ MOKSHA_BOX void gemv_q4_K_q(const void* w, const block_q8_0* xq, const i32* sums
     }
 }
 
+// nt tokens share one weight read: a row's blocks are decoded and loaded once,
+// then dotted against each token's activation. Per token the accumulator set and
+// the order of every add are exactly gemv_q4_K_q's (chunk 0/2 into a0/a1, chunk
+// 1/3 into a2/a3, one c per sub-block), so each token's result is bit-identical
+// and only the byte traffic changes.
+template <int NT>
+MOKSHA_BOX void gemv_q4_K_q_nt_t(const void* w, const block_q8_0* const* xq,
+                                 const i32* const* sums16, f32* const* y, u32 rows, u32 cols) {
+    const block_q4_K* W = static_cast<const block_q4_K*>(w);
+    const u32 nb = cols / QK_K;
+    const u32 nbx = cols / QK;
+    static thread_local std::vector<f32> dxs[NT];
+    static thread_local std::vector<i32> s32s[NT];
+    for (int t = 0; t < NT; ++t) {
+        dxs[t].resize(nbx);
+        s32s[t].resize(nbx);
+        for (u32 i = 0; i < nbx; ++i) {
+            dxs[t][i] = half_to_float(xq[t][i].d);
+            s32s[t][i] = sums16[t][2 * i] + sums16[t][2 * i + 1];
+        }
+    }
+    for (u32 r = 0; r < rows; ++r) {
+        const block_q4_K* row = W + static_cast<u64>(r) * nb;
+        __m256 a0[NT], a1[NT], a2[NT], a3[NT];
+        f32 c0[NT], c1[NT], c2[NT], c3[NT];
+        for (int t = 0; t < NT; ++t) {
+            a0[t] = a1[t] = a2[t] = a3[t] = _mm256_setzero_ps();
+            c0[t] = c1[t] = c2[t] = c3[t] = 0.0f;
+        }
+        for (u32 b = 0; b < nb; ++b) {
+            f32 dd[8], mm[8];
+            q4k_scales(row[b].scales, half_fast(row[b].d), half_fast(row[b].dmin), dd, mm);
+            const u8* q0 = row[b].qs;
+            const u32 xb = b * 8;
+            {
+                const __m256i raw = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(q0));
+                const __m256i lo = _mm256_and_si256(raw, _mm256_set1_epi8(0x0F));
+                const __m256i hi =
+                    _mm256_and_si256(_mm256_srli_epi16(raw, 4), _mm256_set1_epi8(0x0F));
+                for (int t = 0; t < NT; ++t) {
+                    const f32* dx = dxs[t].data();
+                    const i32* s32 = s32s[t].data();
+                    const __m256i vx0 =
+                        _mm256_loadu_si256(reinterpret_cast<const __m256i*>(xq[t][xb].qs));
+                    const __m256i vx1 =
+                        _mm256_loadu_si256(reinterpret_cast<const __m256i*>(xq[t][xb + 1].qs));
+                    a0[t] = dot32(a0[t], lo, vx0, dd[0] * dx[xb]);
+                    a1[t] = dot32(a1[t], hi, vx1, dd[1] * dx[xb + 1]);
+                    c0[t] += mm[0] * dx[xb] * f32(s32[xb]);
+                    c1[t] += mm[1] * dx[xb + 1] * f32(s32[xb + 1]);
+                }
+            }
+            {
+                const __m256i raw =
+                    _mm256_loadu_si256(reinterpret_cast<const __m256i*>(q0 + 32));
+                const __m256i lo = _mm256_and_si256(raw, _mm256_set1_epi8(0x0F));
+                const __m256i hi =
+                    _mm256_and_si256(_mm256_srli_epi16(raw, 4), _mm256_set1_epi8(0x0F));
+                for (int t = 0; t < NT; ++t) {
+                    const f32* dx = dxs[t].data();
+                    const i32* s32 = s32s[t].data();
+                    const __m256i vx0 =
+                        _mm256_loadu_si256(reinterpret_cast<const __m256i*>(xq[t][xb + 2].qs));
+                    const __m256i vx1 =
+                        _mm256_loadu_si256(reinterpret_cast<const __m256i*>(xq[t][xb + 3].qs));
+                    a2[t] = dot32(a2[t], lo, vx0, dd[2] * dx[xb + 2]);
+                    a3[t] = dot32(a3[t], hi, vx1, dd[3] * dx[xb + 3]);
+                    c2[t] += mm[2] * dx[xb + 2] * f32(s32[xb + 2]);
+                    c3[t] += mm[3] * dx[xb + 3] * f32(s32[xb + 3]);
+                }
+            }
+            {
+                const __m256i raw =
+                    _mm256_loadu_si256(reinterpret_cast<const __m256i*>(q0 + 64));
+                const __m256i lo = _mm256_and_si256(raw, _mm256_set1_epi8(0x0F));
+                const __m256i hi =
+                    _mm256_and_si256(_mm256_srli_epi16(raw, 4), _mm256_set1_epi8(0x0F));
+                for (int t = 0; t < NT; ++t) {
+                    const f32* dx = dxs[t].data();
+                    const i32* s32 = s32s[t].data();
+                    const __m256i vx0 =
+                        _mm256_loadu_si256(reinterpret_cast<const __m256i*>(xq[t][xb + 4].qs));
+                    const __m256i vx1 =
+                        _mm256_loadu_si256(reinterpret_cast<const __m256i*>(xq[t][xb + 5].qs));
+                    a0[t] = dot32(a0[t], lo, vx0, dd[4] * dx[xb + 4]);
+                    a1[t] = dot32(a1[t], hi, vx1, dd[5] * dx[xb + 5]);
+                    c0[t] += mm[4] * dx[xb + 4] * f32(s32[xb + 4]);
+                    c1[t] += mm[5] * dx[xb + 5] * f32(s32[xb + 5]);
+                }
+            }
+            {
+                const __m256i raw =
+                    _mm256_loadu_si256(reinterpret_cast<const __m256i*>(q0 + 96));
+                const __m256i lo = _mm256_and_si256(raw, _mm256_set1_epi8(0x0F));
+                const __m256i hi =
+                    _mm256_and_si256(_mm256_srli_epi16(raw, 4), _mm256_set1_epi8(0x0F));
+                for (int t = 0; t < NT; ++t) {
+                    const f32* dx = dxs[t].data();
+                    const i32* s32 = s32s[t].data();
+                    const __m256i vx0 =
+                        _mm256_loadu_si256(reinterpret_cast<const __m256i*>(xq[t][xb + 6].qs));
+                    const __m256i vx1 =
+                        _mm256_loadu_si256(reinterpret_cast<const __m256i*>(xq[t][xb + 7].qs));
+                    a2[t] = dot32(a2[t], lo, vx0, dd[6] * dx[xb + 6]);
+                    a3[t] = dot32(a3[t], hi, vx1, dd[7] * dx[xb + 7]);
+                    c2[t] += mm[6] * dx[xb + 6] * f32(s32[xb + 6]);
+                    c3[t] += mm[7] * dx[xb + 7] * f32(s32[xb + 7]);
+                }
+            }
+        }
+        for (int t = 0; t < NT; ++t)
+            y[t][r] = hsum256(_mm256_add_ps(_mm256_add_ps(a0[t], a1[t]),
+                                            _mm256_add_ps(a2[t], a3[t]))) -
+                      (c0[t] + c1[t] + c2[t] + c3[t]);
+    }
+}
+
+MOKSHA_BOX void gemv_q4_K_q_nt_impl(const void* w, const block_q8_0* const* xq,
+                                    const i32* const* sums16, f32* const* y, u32 rows, u32 cols,
+                                    u32 nt) {
+    switch (nt) {
+        case 1: gemv_q4_K_q(w, xq[0], sums16[0], y[0], rows, cols); break;
+        case 2: gemv_q4_K_q_nt_t<2>(w, xq, sums16, y, rows, cols); break;
+        case 3: gemv_q4_K_q_nt_t<3>(w, xq, sums16, y, rows, cols); break;
+        default: gemv_q4_K_q_nt_t<4>(w, xq, sums16, y, rows, cols); break;
+    }
+}
+
 // Q5_K: Q4_K plus the qh high bit (values 0..31). qh byte l carries the high
 // bit of chunk k element l at bit 2k (lo half) / 2k+1 (hi half); the epi16
 // shift+and extracts one bit per byte (valid for shifts < 8).
@@ -1499,6 +1627,11 @@ MOKSHA_BOX void gemv_q2_0_q(const void* w, const block_q8_0* xq, const i32* sums
         const __m128 s = _mm_add_ps(acc, _mm_movehl_ps(acc, acc));
         y[r] = _mm_cvtss_f32(_mm_add_ss(s, _mm_shuffle_ps(s, s, 1))) - corr;
     }
+}
+
+MOKSHA_BOX void gemv_q4_K_q_nt(const void* w, const block_q8_0* const* xq, const i32* const* sums16,
+                               f32* const* y, u32 rows, u32 cols, u32 nt) {
+    gemv_q4_K_q_nt_impl(w, xq, sums16, y, rows, cols, nt);
 }
 
 MOKSHA_BOX bool supports_q(TensorType t) {

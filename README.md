@@ -552,8 +552,41 @@ is 34.4 s of that run and fell only 1.6% (34.4 to 33.8 s), while the staging pas
 itself costs about 3.8 s of router GEMVs and its own reads (it shows up as
 `unclassified`, 0.7% to 4.9%), which is where the saving goes. The expert step is
 bound by arithmetic over weights that are already resident, not by the re-reads.
-So it is a switch, not a default: `MOKSHA_PREFILL_GROUP=1` turns it on. The five
+So it is a switch, not a default: `MOKSHA_PREFILL_GROUP=1` turns it on. The five
 fingerprints are identical in all eight runs.
+
+**Measured: the expert step is bound by its weight stream, so one read now serves a
+group of chunk tokens.** Thread count settles what the step waits on: `ffn-gate-up`
+takes 46.0 s at 4 threads, 27.2 s at 8 and 18.7 s at 16, so 4x the threads buys
+2.5x the work — a bandwidth ceiling, not a kernel that needs tuning. The bytes are
+re-read because the step runs per token: the same expert's gate/up pair streams
+again for every token of the chunk that picked it, and a 64-token chunk picks only
+14-35 distinct experts, so each one is asked for by about 25 tokens. `moe_batch()`
+moves the expert loop outside the token loop: route the chunk, then read each
+expert's gate/up once for up to four of those tokens. 2048 tokens, `--ram-gb 6`,
+16 threads, two runs each side:
+
+| | expert misses | expert bytes | prefill |
+| --- | --- | --- | --- |
+| per token (`MOKSHA_PREFILL_EXPERT_GROUP=1`) | 14 548 | 25 814.6 MiB | 87.0 / 86.2 s |
+| grouped, 4 tokens per read (default) | 10 003 | 17 815.1 MiB | 82.6 / 84.6 s |
+
+31% fewer expert bytes for 3.5% less prefill time (86.6 s to 83.6 s, and the two
+ranges do not overlap). The gap between the two numbers is the point: most of what
+is left is arithmetic over rows already in cache, so cutting the traffic further
+has little to give. The down projection still runs per token, which is where the
+remaining bytes are. The five fingerprints are identical in every run, and so are
+all four from the 512-token check.
+
+Nothing in the numbers can move: routing is `moe()`'s own code on the same router
+output, `moe()` already sorts the selection by expert id before it accumulates, so
+visiting experts in ascending order keeps each token's adds in the order it had,
+and each token's routed sum builds in its own buffer. The grouped kernel keeps
+`gemv_q4_K_q`'s accumulator set and order per token, so this is the same arithmetic
+with fewer reads, not a batched approximation. Anything `moe()` does that the batch
+path cannot reproduce exactly (dense FFN, per-expert bias, SOFTMAX_WEIGHT gating,
+bake, weight loops, a dump path) makes it decline, and the per-token loop runs
+instead. `MOKSHA_PREFILL_EXPERT_GROUP` takes 1 to 4.
 
 `--loops N` (optionally bounded by `--loop-begin`/`--loop-end`) applies
 weight-tied looping: every layer in the span is executed N times over the same

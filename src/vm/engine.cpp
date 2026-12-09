@@ -423,6 +423,37 @@ void gate_up_task(void* raw, u32 idx, u32) {
     kern::matvec(j->tu, j->wu[e] + static_cast<u64>(r0) * j->rb, j->x, j->uu[e] + r0, nr, j->cols);
 }
 
+// One expert's gate/up for a group of chunk tokens: a single read of the two
+// matrices serves every token in the group. Numerically each token is the old
+// per-token call, so this only changes how many times the bytes are read.
+struct GateUpNtJob {
+    const u8* wg = nullptr;
+    const u8* wu = nullptr;
+    const block_q8_0* xq[4] = {nullptr, nullptr, nullptr, nullptr};
+    const i32* sums[4] = {nullptr, nullptr, nullptr, nullptr};
+    f32* gu[4] = {nullptr, nullptr, nullptr, nullptr};
+    f32* uu[4] = {nullptr, nullptr, nullptr, nullptr};
+    u32 rows = 0, cols = 0, nt = 0, chunk = 1;
+    u64 rb = 0;
+};
+
+void gate_up_nt_task(void* raw, u32 idx, u32) {
+    GateUpNtJob* j = static_cast<GateUpNtJob*>(raw);
+    const u32 r0 = idx * j->chunk;
+    if (r0 >= j->rows) return;
+    const u32 nr = std::min(j->chunk, j->rows - r0);
+    f32* gu[4];
+    f32* uu[4];
+    for (u32 t = 0; t < j->nt; ++t) {
+        gu[t] = j->gu[t] + r0;
+        uu[t] = j->uu[t] + r0;
+    }
+    kern::box::gemv_q4_K_q_nt(j->wg + static_cast<u64>(r0) * j->rb, j->xq, j->sums, gu, nr,
+                              j->cols, j->nt);
+    kern::box::gemv_q4_K_q_nt(j->wu + static_cast<u64>(r0) * j->rb, j->xq, j->sums, uu, nr,
+                              j->cols, j->nt);
+}
+
 struct DownJob {
     TensorType td = TensorType::Unknown;
     const u8* const* wd = nullptr;
@@ -1206,6 +1237,13 @@ bool Engine::load(const char* path, const EngineOpts& opts, char* err, u64 err_l
         const char* e = std::getenv("MOKSHA_PREFILL_GROUP");
         return e && *e && *e != '0';
     }();
+    // Tokens per expert weight read in the prefill expert step (1 = off, up to
+    // the 4 the grouped kernel has). MOKSHA_PREFILL_EXPERT_GROUP overrides it.
+    expert_group_ = 4;
+    if (const char* e = std::getenv("MOKSHA_PREFILL_EXPERT_GROUP")) {
+        const int v = std::atoi(e);
+        if (v >= 1 && v <= 4) expert_group_ = static_cast<u32>(v);
+    }
     if (!dense) {
         stage_seen_ = static_cast<u8*>(arena_.alloc0(std::max<u32>(1, cfg_.n_expert), 64));
         stage_list_ = arena_.alloc_array<u32>(kStageMax);
@@ -2276,6 +2314,48 @@ void Engine::gemv_gate_up(TensorType tg, TensorType tu, const u8* const* wg,
     }
 }
 
+void Engine::gemv_gate_up_nt(TensorType tg, TensorType tu, const u8* wg, const u8* wu,
+                             const f32* const* xs, f32* const* gu, f32* const* uu, u32 rows,
+                             u32 cols, u32 nt) {
+    if (rows == 0 || cols == 0 || nt == 0 || !wg || !wu) return;
+    // Only Q4_K has the grouped kernel; anything else runs one token at a time.
+    if (nt == 1 || tg != TensorType::Q4_K || tu != TensorType::Q4_K || cols % QK_K != 0) {
+        for (u32 t = 0; t < nt; ++t) {
+            gemv(tg, wg, xs[t], gu[t], rows, cols);
+            gemv(tu, wu, xs[t], uu[t], rows, cols);
+        }
+        return;
+    }
+    const u32 nb = cols / QK;
+    const u32 ns = cols / 16;
+    bxq_.resize(static_cast<u64>(nt) * nb);
+    bxsums_.resize(static_cast<u64>(nt) * ns);
+    // One quantize per token, shared by both matrices and all tasks.
+    for (u32 t = 0; t < nt; ++t)
+        kern::box::quantize_q8_0_sums(xs[t], bxq_.data() + static_cast<u64>(t) * nb,
+                                      bxsums_.data() + static_cast<u64>(t) * ns, cols);
+    GateUpNtJob job;
+    job.wg = wg;
+    job.wu = wu;
+    job.rows = rows;
+    job.cols = cols;
+    job.nt = nt;
+    job.rb = type_row_bytes(tg, cols);
+    const u32 want = std::max<u32>(1, pool_.size());
+    job.chunk = std::max<u32>(1, (rows + want - 1) / want);
+    for (u32 t = 0; t < nt; ++t) {
+        job.xq[t] = bxq_.data() + static_cast<u64>(t) * nb;
+        job.sums[t] = bxsums_.data() + static_cast<u64>(t) * ns;
+        job.gu[t] = gu[t];
+        job.uu[t] = uu[t];
+    }
+    const u32 tasks = (rows + job.chunk - 1) / job.chunk;
+    if (pool_.size() > 1)
+        pool_.run(gate_up_nt_task, &job, tasks);
+    else
+        for (u32 i = 0; i < tasks; ++i) gate_up_nt_task(&job, i, 0);
+}
+
 void Engine::gemv_down(TensorType td, const u8* const* wd, const f32* const* x, f32* const* y,
                        u32 k, u32 rows, u32 cols) {
     if (k == 0 || rows == 0 || cols == 0) return;
@@ -2428,6 +2508,258 @@ void Engine::stage_chunk_experts(u32 layer, const f32* xb, u32 nt) {
 void Engine::release_chunk_experts(u32 layer) {
     for (u32 i = 0; i < stage_n_; ++i) store_.unpin(layer, stage_list_[i]);
     stage_n_ = 0;
+}
+
+// Prefill expert batch: the expert loop outside the token loop.
+//
+// The expert step is bound by the weight stream, not by the arithmetic: at 6 GiB
+// the trace puts 42% of the prefill in it, and 4 and 16 threads differ far less
+// than the core count (46.0 -> 18.7 s for 4x the threads), which is what a
+// bandwidth ceiling looks like. The bytes are re-read because moe() runs per
+// token: the same expert's gate/up pair is streamed once for every token that
+// picked it. Routing the chunk first makes one read serve the whole group.
+//
+// The numbers cannot move. Routing here is moe()'s code on the same router
+// output; moe() sorts sel/w by expert id (LogicalCache::order_ascending) before
+// it accumulates, so visiting experts in ascending order keeps every token's
+// addition in the same order as before; and the per-token sum is built in its
+// own buffer, so the adds it sees are the same adds in the same sequence.
+// Anything moe() does that this does not reproduce (dense FFN, shared expert,
+// per-expert bias, SOFTMAX_WEIGHT gating, bake, weight loops, a dump path) makes
+// it decline, and the caller falls back to the per-token loop.
+bool Engine::moe_batch(u32 layer, u32 nt) {
+    Layer& L = layers_[layer];
+    const u32 G = expert_group_;
+    {
+        static const bool v = std::getenv("MOKSHA_MOE_BATCH_DEBUG") != nullptr;
+        static bool once = false;
+        if (v && !once) {
+            once = true;
+            std::fprintf(stderr,
+                         "moe_batch L%u G=%u nt=%u ne=%u dense=%d shexp=%d bake=%d dump=%d "
+                         "loops=%u gate=%d bias=%d/%d/%d\n",
+                         layer, G, nt, cfg_.n_expert, static_cast<int>(L.has_dense_ffn),
+                         static_cast<int>(L.has_shexp), static_cast<int>(bake_.active()),
+                         static_cast<int>(!dump_path_.empty()), loops_,
+                         static_cast<int>(cfg_.expert_gating),
+                         static_cast<int>(L.gate_exps_bias.p != nullptr),
+                         static_cast<int>(L.up_exps_bias.p != nullptr),
+                         static_cast<int>(L.down_exps_bias.p != nullptr));
+        }
+    }
+    if (G < 2 || nt < 2 || !cfg_.n_expert || L.has_dense_ffn) return false;
+    if (bake_.active() || !dump_path_.empty() || loops_ != 1) return false;
+    if (cfg_.expert_gating == 3 || L.gate_exps_bias.p || L.up_exps_bias.p || L.down_exps_bias.p)
+        return false;
+    const u32 ne = cfg_.n_expert;
+    u32 k = cfg_.n_expert_used ? cfg_.n_expert_used : 1;
+    if (k > ne) k = ne;
+    if (k > kMaxRoute) return false;
+    const bool dbg = [] {
+        static const bool v = std::getenv("MOKSHA_MOE_BATCH_DEBUG") != nullptr;
+        return v;
+    }();
+    if (dbg) {
+        static bool once = false;
+        if (!once) {
+            once = true;
+            const GgufTensor* a = experts_.tensor(layer, 0);
+            const GgufTensor* b = experts_.tensor(layer, 1);
+            std::fprintf(stderr,
+                         "moe_batch L%u nt=%u ne=%u k=%u tg=%d tu=%d ff=%u eN=%u gate=%d\n", layer,
+                         nt, ne, k, a ? static_cast<int>(a->type) : -1,
+                         b ? static_cast<int>(b->type) : -1, experts_.n_ff_layer(layer),
+                         cfg_.n_embd, static_cast<int>(cfg_.expert_gating));
+        }
+    }
+    const GgufTensor* tg_ = experts_.tensor(layer, 0);
+    const GgufTensor* tu_ = experts_.tensor(layer, 1);
+    const GgufTensor* td_ = experts_.tensor(layer, 2);
+    if (!tg_ || !tu_ || !td_) return false;
+    const TensorType tg = tg_->type;
+    const TensorType tu = tu_->type;
+    const TensorType td = td_->type;
+    if (tg != TensorType::Q4_K || tu != TensorType::Q4_K) return false;
+    const u32 eN = cfg_.n_embd;
+    const u32 ff = experts_.n_ff_layer(layer);
+    if (ff == 0 || eN % QK_K != 0) return false;
+
+    bxsel_.assign(static_cast<u64>(nt) * k, 0);
+    bxw_.assign(static_cast<u64>(nt) * k, 0.0f);
+    bxcontrib_.assign(static_cast<u64>(nt) * eN, 0.0f);
+    bxact_.resize(static_cast<u64>(G) * ff);
+    bxgu_.resize(static_cast<u64>(G) * ff);
+    bxuu_.resize(static_cast<u64>(G) * ff);
+    bxcnt_.assign(ne + 1, 0);
+    bxord_.resize(static_cast<u64>(nt) * k);
+
+    // Route every token: moe()'s routing, unchanged.
+    const u32 gating = cfg_.expert_gating;
+    for (u32 t = 0; t < nt; ++t) {
+        const f32* xin = bxb_ + static_cast<u64>(t) * eN;
+        gemv(L.gate_inp.t, L.gate_inp.p, xin, router_, ne, eN);
+        if (L.gate_inp_bias) kern::vec_add(router_, L.gate_inp_bias, ne);
+        for (u32 d = 0; d < ne; ++d) {
+            if (!std::isfinite(router_[d])) router_[d] = 0.0f;
+        }
+        switch (gating) {
+            case 2:
+                for (u32 d = 0; d < ne; ++d)
+                    router_[d] = 1.0f / (1.0f + std::exp(-router_[d]));
+                break;
+            case 4:
+                for (u32 d = 0; d < ne; ++d) {
+                    const f32 v = router_[d];
+                    router_[d] = std::sqrt(v > 20.0f ? v : std::log1p(std::exp(v)));
+                }
+                break;
+            default:
+                kern::softmax_inplace(router_, ne);
+                break;
+        }
+        std::memset(used_, 0, ne);
+        u32 sel[kMaxRoute];
+        f32 w[kMaxRoute];
+        for (u32 i = 0; i < k; ++i) {
+            f32 best = -1.0f;
+            u32 best_id = ne;
+            for (u32 e = 0; e < ne; ++e) {
+                if (used_[e]) continue;
+                if (router_[e] > best) {
+                    best = router_[e];
+                    best_id = e;
+                }
+            }
+            if (best_id >= ne) best_id = 0;
+            used_[best_id] = 1;
+            sel[i] = best_id;
+            w[i] = best;
+        }
+        if (cfg_.norm_topk_prob) {
+            f32 sum = 0.0f;
+            for (u32 i = 0; i < k; ++i) sum += w[i];
+            if (sum > 0.0f) {
+                for (u32 i = 0; i < k; ++i) w[i] /= sum;
+            }
+        }
+        if (cfg_.expert_weights_scale != 0.0f && cfg_.expert_weights_scale != 1.0f) {
+            for (u32 i = 0; i < k; ++i) w[i] *= cfg_.expert_weights_scale;
+        }
+        if (!expert_hits_.empty()) {
+            for (u32 i = 0; i < k; ++i)
+                ++expert_hits_[static_cast<u64>(layer) * ne + sel[i]];
+        }
+        LogicalCache::order_ascending(sel, w, k);
+        for (u32 i = 0; i < k; ++i) {
+            bxsel_[static_cast<u64>(t) * k + i] = sel[i];
+            bxw_[static_cast<u64>(t) * k + i] = w[i];
+        }
+    }
+
+    // Counting sort: expert -> the (token, rank) slots that picked it.
+    const u32 ns = nt * k;
+    for (u32 j = 0; j < ns; ++j) ++bxcnt_[bxsel_[j] + 1];
+    for (u32 e = 0; e < ne; ++e) bxcnt_[e + 1] += bxcnt_[e];
+    {
+        std::vector<u32> cur(bxcnt_.begin(), bxcnt_.end() - 1);
+        for (u32 j = 0; j < ns; ++j) bxord_[cur[bxsel_[j]]++] = j;
+    }
+
+    f32* gu[4];
+    f32* uu[4];
+    f32* act[4];
+    const f32* xs[4];
+    for (u32 e = 0; e < ne; ++e) {
+        for (u32 s = bxcnt_[e]; s < bxcnt_[e + 1]; s += G) {
+            const u32 g = std::min<u32>(G, bxcnt_[e + 1] - s);
+            const u8* wg = store_.acquire(layer, e, 0);
+            const u8* wu = store_.acquire(layer, e, 1);
+            const u8* wd = store_.acquire(layer, e, 2);
+            if (!wg || !wu || !wd) return false;
+            store_.pin(layer, e);
+            for (u32 j = 0; j < g; ++j) {
+                const u32 slot = bxord_[s + j];
+                xs[j] = bxb_ + static_cast<u64>(slot / k) * eN;
+                gu[j] = bxgu_.data() + static_cast<u64>(j) * ff;
+                uu[j] = bxuu_.data() + static_cast<u64>(j) * ff;
+                act[j] = bxact_.data() + static_cast<u64>(j) * ff;
+            }
+            gemv_gate_up_nt(tg, tu, wg, wu, xs, gu, uu, ff, eN, g);
+            for (u32 j = 0; j < g; ++j) {
+                kern::swiglu(act[j], gu[j], uu[j], ff);
+                if (has_hadamard_) fwht_transform(act[j], ff);
+                gemv(td, wd, act[j], down_, eN, ff);
+                const u32 slot = bxord_[s + j];
+                const f32 weight = bxw_[slot];
+                f32* c = bxcontrib_.data() + static_cast<u64>(slot / k) * eN;
+                for (u32 d = 0; d < eN; ++d) c[d] += weight * down_[d];
+            }
+            store_.unpin(layer, e);
+        }
+    }
+
+    // Shared expert, if the model has one: per token, after the routed sum, in
+    // the same order moe() adds it.
+    if (L.has_shexp) {
+        for (u32 t = 0; t < nt; ++t) {
+            const f32* xin = bxb_ + static_cast<u64>(t) * eN;
+            f32 sw = 1.0f;
+            if (L.shexp_router.ok()) {
+                f32 r = 0.0f;
+                gemv(L.shexp_router.t, L.shexp_router.p, xin, &r, 1, eN);
+                sw = 1.0f / (1.0f + std::exp(-r));
+            }
+            const u32 sff = L.shexp_up.rows;
+            gemv(L.shexp_up.t, L.shexp_up.p, xin, uu_, sff, eN);
+            if (L.shexp_gate.p) {
+                gemv(L.shexp_gate.t, L.shexp_gate.p, xin, gu_, sff, eN);
+                kern::swiglu(act_, gu_, uu_, sff);
+            } else {
+                for (u32 i = 0; i < sff; ++i) {
+                    const f32 v = uu_[i];
+                    act_[i] = v / (1.0f + std::exp(-v));
+                }
+            }
+            gemv(L.shexp_down.t, L.shexp_down.p, act_, down_, eN, sff);
+            f32* c = bxcontrib_.data() + static_cast<u64>(t) * eN;
+            for (u32 d = 0; d < eN; ++d) c[d] += sw * down_[d];
+        }
+    }
+
+    for (u32 t = 0; t < nt; ++t) {
+        kern::vec_add(bx_ + static_cast<u64>(t) * eN,
+                      bxcontrib_.data() + static_cast<u64>(t) * eN, eN);
+        const u32* sel = bxsel_.data() + static_cast<u64>(t) * k;
+        logical_.record(layer, sel, k);
+        route_counts_[layer] = k;
+        if (route_lists_[layer]) std::memcpy(route_lists_[layer], sel, k * sizeof(u32));
+        if (prefilling_ && warm_map_) {
+            u8* wm = warm_map_ + static_cast<u64>(layer) * ne;
+            for (u32 i = 0; i < k; ++i) {
+                if (!wm[sel[i]]) {
+                    wm[sel[i]] = 1;
+                    ++warm_count_;
+                }
+            }
+        }
+        if (decoding_ && dec_map_) {
+            u8* dm = dec_map_ + static_cast<u64>(layer) * ne;
+            for (u32 i = 0; i < k; ++i) {
+                if (!dm[sel[i]]) {
+                    dm[sel[i]] = 1;
+                    ++dec_count_;
+                }
+            }
+        }
+    }
+    if (std::getenv("MOKSHA_MOE_BATCH_DEBUG"))
+        std::fprintf(stderr, "moe_batch ran L%u nt=%u sel=%u distinct=%u\n", layer, nt, ns,
+                     [&] {
+                         u32 d = 0;
+                         for (u32 e = 0; e < ne; ++e) if (bxcnt_[e + 1] > bxcnt_[e]) ++d;
+                         return d;
+                     }());
+    return true;
 }
 
 bool Engine::moe(u32 layer, const f32* xin) {
@@ -4601,23 +4933,26 @@ bool Engine::forward_qwen35_batch(const u32* ids, u32 nt, u32 pos0) {
         }
 
         if (cfg_.n_expert != 0) {
-            // Routed experts are per token by construction, so the expert step
-            // stays one token at a time. What the chunk does share is the bytes:
-            // stage_chunk_experts() routes the chunk first and loads each expert
-            // it selects once, so the per-token acquires below hit. moe() adds
-            // into x_, so each token's residual is restored before its call and
-            // read back after it.
+            // The expert step is bound by the weight stream, so the chunk runs it
+            // expert-major: moe_batch() reads each expert's gate/up once for the
+            // tokens that picked it. It declines anything it cannot reproduce
+            // exactly, and then the per-token loop below runs instead. That loop
+            // can still stage the chunk's experts (residency only) when asked.
+            const f64 moe_t = trace ? now_s() : 0.0;
+            if (moe_batch(l, nt)) {
+                if (trace) trace->ffn_gateup += now_s() - moe_t;
+                continue;
+            }
             stage_chunk_experts(l, bxb_, nt);
             for (u32 t = 0; t < nt; ++t) {
                 f32* xt = bx_ + static_cast<u64>(t) * cfg_.n_embd;
                 std::memcpy(x_, xt, static_cast<size_t>(cfg_.n_embd) * sizeof(f32));
-                const f64 moe_t = trace ? now_s() : 0.0;
                 if (!moe(l, bxb_ + static_cast<u64>(t) * cfg_.n_embd)) return false;
-                if (trace) trace->ffn_gateup += now_s() - moe_t;
                 dump_node(pos0 + t, l, "l_out", x_, cfg_.n_embd);
                 std::memcpy(xt, x_, static_cast<size_t>(cfg_.n_embd) * sizeof(f32));
             }
             release_chunk_experts(l);
+            if (trace) trace->ffn_gateup += now_s() - moe_t;
             continue;
         }
 

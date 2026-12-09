@@ -314,6 +314,11 @@ class Engine {
     // own (down). One parallel job over all experts, expert-interleaved tasks.
     void gemv_gate_up(TensorType tg, TensorType tu, const u8* const* wg, const u8* const* wu,
                       const f32* x, f32* const* gu, f32* const* uu, u32 k, u32 rows, u32 cols);
+    // One expert's gate/up pair, read once for up to `nt` tokens of a prefill
+    // chunk. Each token's result is bit-identical to gemv_gate_up on its own.
+    void gemv_gate_up_nt(TensorType tg, TensorType tu, const u8* wg, const u8* wu,
+                         const f32* const* xs, f32* const* gu, f32* const* uu, u32 rows,
+                         u32 cols, u32 nt);
     void gemv_down(TensorType td, const u8* const* wd, const f32* const* x, f32* const* y, u32 k,
                    u32 rows, u32 cols);
     void attention(u32 kv_slot, u32 pos, const f32* sinks);
@@ -324,6 +329,12 @@ class Engine {
     void attention_gemma4(u32 kv_slot, u32 pos, u32 hd, u32 nkv, u32 swa);
     void rope_gemma4(f32* v, u32 n_head, u32 hd, u32 pos, u32 l);
     bool moe(u32 layer, const f32* x);
+    // Prefill-only: run one layer's routed experts over the whole chunk with the
+    // expert loop outside the token loop, so each expert's gate/up weights are
+    // read once per group of `expert_group_` tokens instead of once per token.
+    // Routing, accumulation order and the per-token arithmetic are moe()'s, so
+    // the result is bit-identical; only the weight traffic changes.
+    bool moe_batch(u32 layer, u32 nt);
     // Prefill expert grouping. Before a chunk's per-token expert step, route the
     // chunk and load every expert it selects once, pinning each for the length of
     // the layer, so the token step hits resident slots instead of reading the
@@ -386,6 +397,14 @@ class Engine {
     u32* sidecar_hot_ = nullptr; // [n_layer * sidecar_n_] hot expert ids
     u32 sidecar_n_ = 0;
     bool want_logits_ = true;    // false while prefilling non-final tokens
+    // moe_batch scratch. Sel/w are [nt][k]; contrib is the per-token routed sum
+    // (its own buffer, so each token's adds happen in moe()'s order); act/gu/uu
+    // hold one group of `expert_group_` tokens.
+    u32 expert_group_ = 4;      // tokens per expert weight read (1 = off)
+    std::vector<u32> bxsel_, bxord_, bxcnt_;
+    std::vector<f32> bxw_, bxcontrib_, bxact_, bxgu_, bxuu_;
+    std::vector<block_q8_0> bxq_;
+    std::vector<i32> bxsums_;
     // Post-prefill warm-up: experts the prompt selected, per layer. warm_map_ is
     // a [n_layer * n_expert] bitmap marked during prefill; warm_experts() settles
     // them into the ring once. The router is coherent across tokens, so decode

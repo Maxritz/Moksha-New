@@ -82,6 +82,11 @@ namespace box {
 void gemv_q8_0(const void* w, const f32* x, f32* y, u32 rows, u32 cols);
 void gemv_q4_0(const void* w, const f32* x, f32* y, u32 rows, u32 cols);
 void gemv_q4_K(const void* w, const f32* x, f32* y, u32 rows, u32 cols);
+// nt tokens (nt <= 4) share one read of a Q4_K matrix; each token's result is
+// bit-identical to gemv_q4_K_q for that token. xq/sums come from
+// quantize_q8_0_sums, one set per token.
+void gemv_q4_K_q_nt(const void* w, const block_q8_0* const* xq, const i32* const* sums16,
+                    f32* const* y, u32 rows, u32 cols, u32 nt);
 void gemv_q4_1(const void* w, const f32* x, f32* y, u32 rows, u32 cols);
 void gemv_q5_0(const void* w, const f32* x, f32* y, u32 rows, u32 cols);
 void gemv_q5_1(const void* w, const f32* x, f32* y, u32 rows, u32 cols);
