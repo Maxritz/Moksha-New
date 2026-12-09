@@ -124,6 +124,26 @@ shown to close a bucket rather than move an aggregate. The short golden's own
 configure switch is `-DMOKSHA_LOGITS_GOLDEN_SHORT=…` (the model is shared with
 the long case).
 
+A fourth gate is the MiniCPM hybrid MoE (`test_logits_minicpm`,
+`-DMOKSHA_MINICPM_MODEL=…`, tol 0.750 nats). It failed at 4.32 nats at position
+0 even where rope is the identity, and the layer probe below found why: the
+qwen35moe graph in llama.cpp passes `norm_w = true` hard-coded to `build_moe_ffn`,
+while the converters write no `qwen35moe.expert_weights_norm` key, so trusting
+the metadata left the top-8 weights unnormalised — every routed expert scaled by
+0.247. The arch registry now forces it on, and the gate reports 0.248 nats worst
+(33% of tolerance).
+
+`MOKSHA_LAYER_DUMP=<path>` (with `MOKSHA_LAYER_DUMP_POS` and
+`MOKSHA_LAYER_DUMP_N`) is how that was found: it appends one line per activation
+node — position, layer, node, element count, mean, std, min, max, and the first
+and last three values — which compares directly with the `sum =` and printed
+values of `llama-eval-callback` on the same prompt. The last three values are
+there because a sum cannot see a wrong element order: a permuted vector sums the
+same. Layer 0 of MiniCPM-V-4.7 matched llama.cpp up to the point where the
+weights were missing their normalization: embedding, attn_norm, qkv, conv
+(+SiLU), the delta-rule output, its gated norm, and the shared expert all agreed,
+and only the routed part was 4.4x low.
+
 A third gate checks the **expert path against ground truth** rather than against
 itself. `tests/golden/qwen3-4b-instruct-2507-q4km-dense.logits` is the logits
 of the upstream dense Qwen3-4B-Instruct-2507 Q4_K_M; the model under test is

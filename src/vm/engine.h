@@ -448,6 +448,17 @@ class Engine {
     f32* bact_ = nullptr;    // [nt * n_max_ff]
     f32* bdown_ = nullptr;   // [nt * n_embd]
     u32 prefill_batch_max_ = 64;
+
+    // Layer-dump probe (diagnostic only): MOKSHA_LAYER_DUMP=<path> appends one
+    // line per node -- pos, layer, node name, element count, mean, std, min, max
+    // -- so a layer can be diffed against llama.cpp's llama-eval-callback on the
+    // same prompt. MOKSHA_LAYER_DUMP_POS limits positions (default 1) and
+    // MOKSHA_LAYER_DUMP_N limits layers (default 2). Off unless set; it only
+    // reads activations, so it cannot change a result.
+    void dump_node(u32 pos, u32 layer, const char* node, const f32* v, u32 n) const;
+    std::string dump_path_;
+    u32 dump_pos_ = 0;
+    u32 dump_layers_ = 0;
     f32* router_ = nullptr;
     f32* kbuf_ = nullptr;   // per-worker attention K dequant scratch
     f32* vbuf_ = nullptr;   // per-worker attention V dequant scratch

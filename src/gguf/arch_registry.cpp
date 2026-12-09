@@ -211,6 +211,13 @@ bool arch_resolve(const GgufFile& g, ModelConfig* cfg, char* err, u64 err_len) {
     // llama.cpp's Qwen2-MoE graph passes norm_w = false whatever the metadata
     // says; forcing it here keeps the two engines on the same arithmetic.
     if (std::strcmp(a, "qwen2moe") == 0) cfg->norm_topk_prob = false;
+    // qwen35moe is the mirror case: its graph passes norm_w = true hard-coded
+    // (build_moe_ffn(..., LLM_FFN_SILU, true, ...)), and the converters do not
+    // write qwen35moe.expert_weights_norm at all, so trusting the metadata left
+    // the top-8 weights unnormalised -- a factor of 0.247 on every routed
+    // expert, which the layer probe found by comparing layer 0 with
+    // llama-eval-callback.
+    if (std::strcmp(a, "qwen35moe") == 0) cfg->norm_topk_prob = true;
 
     const GgufString* tokens = nullptr;
     u64 n_tokens = 0;

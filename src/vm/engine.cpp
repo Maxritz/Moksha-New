@@ -1106,6 +1106,13 @@ bool Engine::load(const char* path, const EngineOpts& opts, char* err, u64 err_l
         const int v = std::atoi(pb);
         if (v > 0) prefill_batch_max_ = static_cast<u32>(std::min(v, 64));
     }
+    if (const char* dp = std::getenv("MOKSHA_LAYER_DUMP")) {
+        dump_path_ = dp;
+        dump_pos_ = 1;
+        dump_layers_ = 2;
+        if (const char* v = std::getenv("MOKSHA_LAYER_DUMP_POS")) dump_pos_ = static_cast<u32>(std::atoi(v));
+        if (const char* v = std::getenv("MOKSHA_LAYER_DUMP_N")) dump_layers_ = static_cast<u32>(std::atoi(v));
+    }
     x_ = arena_.alloc_array<f32>(static_cast<u64>(prefill_batch_max_) * cfg_.n_embd);
     xb_ = arena_.alloc_array<f32>(cfg_.n_embd);
     proj_ = arena_.alloc_array<f32>(cfg_.n_embd);
@@ -2637,6 +2644,12 @@ bool Engine::moe(u32 layer, const f32* xin) {
     for (u32 i = 0; i < k; ++i) store_.unpin(layer, sel[i]);
     }
 
+    if (!dump_path_.empty() && pos_ < dump_pos_ && layer < dump_layers_) {
+        std::fprintf(stderr, "probe: sel L%u", layer);
+        for (u32 i = 0; i < k; ++i) std::fprintf(stderr, " %u:%.6f", sel[i], static_cast<double>(w[i]));
+        std::fprintf(stderr, "\n");
+    }
+    dump_node(pos_, layer, "moe_routed", moe_out_, cfg_.n_embd);
     if (L.has_shexp) {
         f32 sw = 1.0f;
         if (L.shexp_router.ok()) {
@@ -2656,8 +2669,12 @@ bool Engine::moe(u32 layer, const f32* xin) {
             }
         }
         gemv(L.shexp_down.t, L.shexp_down.p, act_, down_, cfg_.n_embd, ff);
+        dump_node(pos_, layer, "shexp", down_, cfg_.n_embd);
         for (u32 d = 0; d < cfg_.n_embd; ++d) moe_out_[d] += sw * down_[d];
+        if (!dump_path_.empty())
+            std::fprintf(stderr, "probe: shexp gate L%u sw %.6f\n", layer, static_cast<double>(sw));
     }
+    dump_node(pos_, layer, "moe_out", moe_out_, cfg_.n_embd);
 
     kern::vec_add(x_, moe_out_, cfg_.n_embd);
 
@@ -2951,6 +2968,8 @@ void Engine::qwen35_linear_post(u32 l) {
         acc += ssm_qkv_[c] * w[c * dconv + (dconv - 1)];
         qg_full_[c] = acc / (1.0f + std::exp(-acc));                      // SiLU
     }
+    dump_node(pos_, l, "qkv", ssm_qkv_, conv_dim);
+    dump_node(pos_, l, "conv", qg_full_, conv_dim);
     for (u32 j = 0; j + 1 < dconv - 1; ++j)
         std::memmove(cs + j * conv_dim, cs + (j + 1) * conv_dim,
                      static_cast<size_t>(conv_dim) * sizeof(f32));
@@ -2991,12 +3010,14 @@ void Engine::qwen35_linear_post(u32 l) {
     if (trace) { trace->linear_state += now_s() - phase_t; phase_t = now_s(); }
 
     // Gated RMSNorm: normalize per v-head with ssm_norm, multiply by SiLU(z).
+    dump_node(pos_, l, "ssm_gate_in", ssm_o_, value_dim);
     for (u32 h = 0; h < nv; ++h) {
         f32* oh = ssm_o_ + static_cast<u64>(h) * hd;
         kern::rmsnorm(oh, oh, L.ssm_norm, hd, eps);
         const f32* zh = ssm_z_ + static_cast<u64>(h) * hd;
         for (u32 i = 0; i < hd; ++i) oh[i] *= zh[i] / (1.0f + std::exp(-zh[i]));
     }
+    dump_node(pos_, l, "ssm_raw", ssm_o_, value_dim);
     if (has_hadamard_) {
         fwht_transform(ssm_o_, value_dim);  // folded ssm_out input
     }
@@ -3066,6 +3087,7 @@ bool Engine::forward_qwen35(u32 token, u32 pos) {
     kern::dequant_row(tok_embd_.t, row, x_, cfg_.n_embd);
     if (has_hadamard_) fwht_inverse(x_, cfg_.n_embd);  // tied embedding: restore primal basis
     if (trace_on()) { trace_stage(prefilling_).embedding += now_s() - embed_t; ++trace_stage(prefilling_).embedded_tokens; }
+    dump_node(pos, 0, "embd", x_, cfg_.n_embd);
 
     for (u32 l = 0; l < cfg_.n_layer; ++l) {
         Layer& L = layers_[l];
@@ -3073,22 +3095,28 @@ bool Engine::forward_qwen35(u32 token, u32 pos) {
         f64 phase_t = trace ? now_s() : 0.0;
         kern::rmsnorm(xb_, x_, L.attn_norm, cfg_.n_embd, cfg_.rms_eps);
         if (trace) { trace->norm += now_s() - phase_t; phase_t = now_s(); }
+        dump_node(pos, l, "attn_norm", xb_, cfg_.n_embd);
         if (((l + 1) % cfg_.full_attn_interval) != 0)
             qwen35_linear(l);
         else
             qwen35_full_attn(l, l, pos);
         if (trace) phase_t = now_s();
+        dump_node(pos, l, "attn_out", proj_, cfg_.n_embd);
         kern::vec_add(x_, proj_, cfg_.n_embd);
         if (trace) { trace->residual += now_s() - phase_t; phase_t = now_s(); }
+        dump_node(pos, l, "attn_res", x_, cfg_.n_embd);
         kern::rmsnorm(xb_, x_, L.ffn_norm, cfg_.n_embd, cfg_.rms_eps);
         if (trace) { trace->norm += now_s() - phase_t; phase_t = now_s(); }
+        dump_node(pos, l, "ffn_norm", xb_, cfg_.n_embd);
         if (has_hadamard_) fwht_transform(xb_, cfg_.n_embd);
         if (trace) { trace->rotation += now_s() - phase_t; phase_t = now_s(); }
         if (!moe(l, xb_)) return false;   // dense SwiGLU FFN
+        dump_node(pos, l, "l_out", x_, cfg_.n_embd);
     }
 
     const f64 final_t = trace_on() ? now_s() : 0.0;
     kern::rmsnorm(xb_, x_, out_norm_, cfg_.n_embd, cfg_.rms_eps);
+    dump_node(pos, 0xFFFFFFFFu, "out_norm", xb_, cfg_.n_embd);
     if (trace_on()) trace_stage(prefilling_).final_norm += now_s() - final_t;
     if (has_hadamard_ && out_tied_) fwht_transform(xb_, cfg_.n_embd);  // tied output head: rotate
     if (want_logits_) {
@@ -4298,6 +4326,7 @@ bool Engine::forward_qwen35_batch(const u32* ids, u32 nt, u32 pos0) {
         f32* xt = bx_ + static_cast<u64>(t) * cfg_.n_embd;
         kern::dequant_row(tok_embd_.t, row, xt, cfg_.n_embd);
         if (has_hadamard_) fwht_inverse(xt, cfg_.n_embd);
+        dump_node(pos0 + t, 0, "embd", xt, cfg_.n_embd);
     }
     if (trace_on()) {
         trace_stage(prefilling_).embedding += now_s() - embed_t;
@@ -4328,6 +4357,7 @@ bool Engine::forward_qwen35_batch(const u32* ids, u32 nt, u32 pos0) {
                             static_cast<size_t>(cfg_.ssm_dt_rank) * sizeof(f32));
                 std::memcpy(bk_ + static_cast<u64>(t) * kv_dim_, ssm_alpha_,
                             static_cast<size_t>(cfg_.ssm_dt_rank) * sizeof(f32));
+                dump_node(pos0 + t, l, "attn_norm", xb_, cfg_.n_embd);
                 const f64 rotation_t = trace ? now_s() : 0.0;
                 if (has_hadamard_) fwht_transform(xb_, cfg_.n_embd);
                 if (trace) trace->rotation += now_s() - rotation_t;
@@ -4353,14 +4383,17 @@ bool Engine::forward_qwen35_batch(const u32* ids, u32 nt, u32 pos0) {
                 std::memcpy(ssm_z_, buu_ + static_cast<u64>(t) * cfg_.ssm_d_inner,
                             static_cast<size_t>(cfg_.ssm_d_inner) * sizeof(f32));
                 qwen35_linear_post(l);
+                dump_node(pos0 + t, l, "attn_out", proj_, cfg_.n_embd);
                 const f64 residual_t = trace ? now_s() : 0.0;
                 kern::vec_add(x_, proj_, cfg_.n_embd);
                 if (trace) trace->residual += now_s() - residual_t;
+                dump_node(pos0 + t, l, "attn_res", x_, cfg_.n_embd);
                 std::memcpy(xt, x_, static_cast<size_t>(cfg_.n_embd) * sizeof(f32));
                 f32* ffn_in = bxb_ + static_cast<u64>(t) * cfg_.n_embd;
                 f64 phase_t = trace ? now_s() : 0.0;
                 kern::rmsnorm(ffn_in, x_, L.ffn_norm, cfg_.n_embd, cfg_.rms_eps);
                 if (trace) { trace->norm += now_s() - phase_t; phase_t = now_s(); }
+                dump_node(pos0 + t, l, "ffn_norm", ffn_in, cfg_.n_embd);
                 if (has_hadamard_) fwht_transform(ffn_in, cfg_.n_embd);
                 if (trace) trace->rotation += now_s() - phase_t;
             }
@@ -4373,14 +4406,18 @@ bool Engine::forward_qwen35_batch(const u32* ids, u32 nt, u32 pos0) {
                 f64 phase_t = trace ? now_s() : 0.0;
                 kern::rmsnorm(xb_, x_, L.attn_norm, cfg_.n_embd, cfg_.rms_eps);
                 if (trace) { trace->norm += now_s() - phase_t; phase_t = now_s(); }
+                dump_node(pos0 + t, l, "attn_norm", xb_, cfg_.n_embd);
                 qwen35_full_attn(l, l, pos0 + t);
                 if (trace) phase_t = now_s();
+                dump_node(pos0 + t, l, "attn_out", proj_, cfg_.n_embd);
                 kern::vec_add(x_, proj_, cfg_.n_embd);
                 if (trace) { trace->residual += now_s() - phase_t; phase_t = now_s(); }
+                dump_node(pos0 + t, l, "attn_res", x_, cfg_.n_embd);
                 std::memcpy(xt, x_, static_cast<size_t>(cfg_.n_embd) * sizeof(f32));
                 f32* ffn_in = bxb_ + static_cast<u64>(t) * cfg_.n_embd;
                 kern::rmsnorm(ffn_in, x_, L.ffn_norm, cfg_.n_embd, cfg_.rms_eps);
                 if (trace) { trace->norm += now_s() - phase_t; phase_t = now_s(); }
+                dump_node(pos0 + t, l, "ffn_norm", ffn_in, cfg_.n_embd);
                 if (has_hadamard_) fwht_transform(ffn_in, cfg_.n_embd);
                 if (trace) trace->rotation += now_s() - phase_t;
             }
@@ -4398,6 +4435,7 @@ bool Engine::forward_qwen35_batch(const u32* ids, u32 nt, u32 pos0) {
                 const f64 moe_t = trace ? now_s() : 0.0;
                 if (!moe(l, bxb_ + static_cast<u64>(t) * cfg_.n_embd)) return false;
                 if (trace) trace->ffn_gateup += now_s() - moe_t;
+                dump_node(pos0 + t, l, "l_out", x_, cfg_.n_embd);
                 std::memcpy(xt, x_, static_cast<size_t>(cfg_.n_embd) * sizeof(f32));
             }
             continue;
@@ -4442,6 +4480,7 @@ bool Engine::forward_qwen35_batch(const u32* ids, u32 nt, u32 pos0) {
                 static_cast<size_t>(cfg_.n_embd) * sizeof(f32));
     const f64 final_t = trace_on() ? now_s() : 0.0;
     kern::rmsnorm(xb_, x_, out_norm_, cfg_.n_embd, cfg_.rms_eps);
+    dump_node(pos0 + last, 0xFFFFFFFFu, "out_norm", xb_, cfg_.n_embd);
     if (trace_on()) trace_stage(prefilling_).final_norm += now_s() - final_t;
     if (has_hadamard_ && out_tied_) fwht_transform(xb_, cfg_.n_embd);
     if (want_logits_) {
@@ -4708,6 +4747,41 @@ bool Engine::prefill(const u32* ids, u32 n, char* err, u64 err_len) {
     if (trace_on()) trace_stage(true).wall_s += elapsed;
     telemetry().event("prefill", "tokens", static_cast<f64>(n));
     return true;
+}
+
+// Layer-dump probe: statistics of one activation node, so a layer can be
+// compared against llama.cpp's llama-eval-callback. Layer kNoLayer is the final
+// norm and the head, which sit outside any block. Read-only: it cannot change a
+// result, and it is off unless MOKSHA_LAYER_DUMP names a file.
+void Engine::dump_node(u32 pos, u32 layer, const char* node, const f32* v, u32 n) const {
+    if (dump_path_.empty() || !v || n == 0) return;
+    const bool final = layer == 0xFFFFFFFFu;
+    if (pos >= dump_pos_ || (!final && layer >= dump_layers_)) return;
+    f64 mean = 0.0, sq = 0.0;
+    f32 lo = v[0], hi = v[0];
+    for (u32 i = 0; i < n; ++i) {
+        const f64 x = v[i];
+        mean += x;
+        sq += x * x;
+        if (v[i] < lo) lo = v[i];
+        if (v[i] > hi) hi = v[i];
+    }
+    mean /= n;
+    sq /= n;
+    const f64 sd = std::sqrt(std::max<f64>(0.0, sq - mean * mean));
+    std::FILE* f = std::fopen(dump_path_.c_str(), "a");
+    if (!f) return;
+    // The first and last three values are there to catch a wrong element order,
+    // which a sum cannot see: a permuted vector has the same sum.
+    const u32 e = n > 3 ? n - 3 : 0;
+    std::fprintf(f,
+                 "pos %u L %d %-9s n %u mean %.6f std %.6f min %.6f max %.6f | %+.6f %+.6f "
+                 "%+.6f ... %+.6f %+.6f %+.6f\n",
+                 pos, final ? -1 : static_cast<int>(layer), node, n, mean, sd, static_cast<f64>(lo),
+                 static_cast<f64>(hi), static_cast<f64>(v[0]), static_cast<f64>(v[1]),
+                 static_cast<f64>(v[2]), static_cast<f64>(v[e]), static_cast<f64>(v[e + 1]),
+                 static_cast<f64>(v[e + 2]));
+    std::fclose(f);
 }
 
 // Expert-residence diagnostics (see engine.h). Both are cache-only: they change
