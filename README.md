@@ -160,11 +160,36 @@ place, but no MSVC toolchain was available to compile it.
 ./moksha_bench --model model.gguf --paged --copy --slots 16 --evict lfu --steps 24
 ```
 
-`moksha_bench` prints loads/hits/misses/evictions, an FNV-1a fingerprint over the
-logits of every step, and the two routing rates the eviction hint lives or dies by
-(cross-token reuse at the same layer, cross-layer Fate lookahead). That is what
-makes the paged-vs-resident and policy-vs-policy comparisons below checkable
-instead of asserted.
+`moksha_bench` prints loads/hits/misses/evictions, an FNV-1a fingerprint over the
+logits of every step, and the two routing rates the eviction hint lives or dies by
+(cross-token reuse at the same layer, cross-layer Fate lookahead). That is what
+makes the paged-vs-resident and policy-vs-policy comparisons below checkable
+instead of asserted.
+
+Four hashes, because one number cannot answer four different questions:
+
+| field | covers | use it to ask |
+| --- | --- | --- |
+| `fingerprint` | every logit of the whole vocabulary, raw bits, at the prefill and after each decoded step | "did one bit in 248k floats move" |
+| `fp_pre` | the same, prefill snapshot only | "did the prompt pass move, or a later step" |
+| `fpnum` / `fpnum_pre` | top-8 `(id, logprob rounded to 1e-4)` at the same snapshots | "did a number that decides the next token move" |
+| `fpout` | the emitted token ids only | "**is the answer the same**" |
+
+`fingerprint` covers logits and nothing else: not routing, not cache hits, not the
+KV bytes. So it cannot move for a reason outside the numbers, and it is stricter
+than any dump — a logits dump shows six decimals and top-8, while this hashes all
+248,144 floats to the last bit. Equal `fpout` is what "same output" means.
+
+A `fingerprint` that differs while the tokens do not is real and sub-print. The
+prompt pass is deterministic — same hash across repeats and across 8 and 16
+threads at one chunk size — but not bit-identical across chunk sizes. Measured on
+MiniCPM-V-4.7-35B-A3B, `--ram-gb 6`, 128-token prompt, `MOKSHA_PREFILL_BATCH`
+64 / 16 / 1: `fp_pre` `ca418c4460fd1c78` / `ec35db51869569f5` /
+`584f2191ac4f6dc7`, `fpnum_pre` different in all three, `fpout`
+`fab448b13c1f616a` in all three. Chunking changes the reduction shape — attention
+over the chunk, and the log-sum-exp over the vocabulary — and that moves the last
+digits, not the output. `moksha_logits` cannot see this: it prefills one token and
+then evals the rest singly, so it never runs a multi-token batch.
 
 `--paged` streams experts through the slot arena; `--copy` selects Regime B
 (copy into slots) instead of Regime A (execute over the mapping) and implies
@@ -182,6 +207,13 @@ streams them in copy mode by default, because resident mode on an over-budget
 model only thrashes the page cache. A *dense* model bigger than the budget is
 refused by name rather than run at a crawl, since streaming cannot shrink it.
 Both tools print the breakdown (`budget = dense + kv + ring + scratch`).
+
+Two bench flags are easy to confuse. `--ctx N` is the number of positions
+**reserved**; `--ctx-tokens N` repeats the prompt until it is N tokens, so it is
+prompt **length**. On the 21 GB model below, `--ctx-tokens 4096` is a 4,096-token
+prefill: 359 s at 16 threads and about 300 s at 8 (measured, both exit 0), against
+40 s for `--ctx-tokens 512`. That is slow work, not a stall, and a timeout shorter
+than the prompt can make it look like a hang.
 
 Measured here (Ryzen 9 5900XT, 96 GiB installed), 21.2 GB
 MiniCPM-V-4.7-35B-A3B Q4_K_M — 40 layers, 256 experts top-8 — 16 threads:

@@ -31,6 +31,16 @@ u32 argmax(const f32* v, u32 n) {
 
 // FNV-1a over the raw logits bytes. Two runs agree only if every logit bit
 // agrees, which is what "resident == paged" has to mean on a real file.
+//
+// What `fingerprint` covers, exactly: one snapshot of the whole logit vector
+// (vocab floats, raw bits, no rounding and no top-k) taken after the prefill and
+// again after every decoded step. It covers nothing else -- not routing, not
+// cache hits, not the KV bytes. So `fingerprint` equal means every logit bit at
+// every step was equal, which is stricter than the top-8 at six decimals that a
+// logits dump shows: a single ulp anywhere in 248k floats moves it. When it
+// differs but the dumped numbers do not, `fp_pre` (prefill snapshot only) says
+// whether the divergence is in the prompt pass, and `fpnum`/`fpout` say whether
+// anything that decides output moved.
 u64 fnv1a(u64 h, const void* p, size_t n) {
     const unsigned char* b = static_cast<const unsigned char*>(p);
     for (size_t i = 0; i < n; ++i) {
@@ -202,8 +212,12 @@ int main(int argc, char** argv) {
                      "usage: moksha_bench --model M.gguf [--prompt TEXT] [--threads N] [--paged] [--copy] [--slots N]\n"
                      "                    [--evict lfu|next-use] [--loops N] [--loop-begin N] [--loop-end N]\n"
                      "                    [--steps N] [--trim-every N] [--trim-slice N]\n"
-                     "                    [--ram-gb N] [--no-prefetch] [--dense-probe CSV]\n"
-                     "                    [--dense-probe-every N] [--bake 0|4|8]\n");
+                     "                    [--ctx N] [--ctx-tokens N] [--ram-gb N] [--no-prefetch]\n"
+                     "                    [--dense-probe CSV] [--dense-probe-every N] [--bake 0|4|8]\n"
+                     "  --ctx N           positions to reserve (0 = fit to the model and --ram-gb)\n"
+                     "  --ctx-tokens N    repeat the prompt up to N tokens (this is prompt LENGTH,\n"
+                     "                    not the context reservation; a 4096-token prompt is\n"
+                     "                    ~310 s of prefill at 8 threads on a 21 GB MoE)\n");
         return 2;
     }
 
@@ -320,6 +334,10 @@ int main(int argc, char** argv) {
 
     u64 fp = 1469598103934665603ull;
     u64 fpn = 1469598103934665603ull;
+    // Prefill-only snapshots, kept apart from the running hashes so a divergence
+    // can be attributed to the prompt pass or to a later step.
+    const u64 fp_pre = fnv1a(1469598103934665603ull, e.logits(), sizeof(f32) * e.vocab());
+    const u64 fpn_pre = fpn_step(1469598103934665603ull, e.logits(), e.vocab(), 8);
     fp = fnv1a(fp, e.logits(), sizeof(f32) * e.vocab());
     fpn = fpn_step(fpn, e.logits(), e.vocab(), 8);
     const f64 t1 = moksha::now_s();
@@ -388,19 +406,30 @@ int main(int argc, char** argv) {
                 static_cast<double>(e.stats().arena_bytes) / (1024.0 * 1024.0),
                 static_cast<double>(e.stats().kv_bytes) / (1024.0 * 1024.0), rss_mb,
                 peak_rss_mb);
-    std::printf("fingerprint %016llx | fpnum %016llx | tokens",
-                (unsigned long long)fp, (unsigned long long)fpn);
+    // Output fingerprint: the emitted token ids only. This is the one that
+    // answers "did the answer change" -- it cannot move unless a token did.
+    u64 fpo = 1469598103934665603ull;
+    for (moksha::u32 t : picked) fpo = fnv1a(fpo, &t, sizeof(t));
+
+    // Same shape as before, plus the two extra fields, so existing greps for
+    // "fingerprint" keep working.
+    std::printf("fingerprint %016llx | fp_pre %016llx | fpnum %016llx | fpnum_pre %016llx"
+                " | fpout %016llx | tokens",
+                (unsigned long long)fp, (unsigned long long)fp_pre, (unsigned long long)fpn,
+                (unsigned long long)fpn_pre, (unsigned long long)fpo);
     for (moksha::u32 t : picked) std::printf(" %u", t);
     std::printf("\n");
     std::printf(
         "{\"kind\":\"m0\",\"prefill_tok_s\":%.2f,\"decode_tok_s\":%.2f,\"arena_mb\":%.1f,"
-        "\"kv_mb\":%.1f,\"loads\":%llu,\"bytes\":%llu,\"fp\":\"%016llx\",\"fpn\":\"%016llx\",\"misses\":%llu,"
+        "\"kv_mb\":%.1f,\"loads\":%llu,\"bytes\":%llu,\"fp\":\"%016llx\",\"fpn\":\"%016llx\","
+        "\"fp_pre\":\"%016llx\",\"fpn_pre\":\"%016llx\",\"fpout\":\"%016llx\",\"misses\":%llu,"
         "\"evictions\":%llu,\"rss_mb\":%.1f,\"peak_rss_mb\":%.1f}\n",
         n / (prefill_s > 0 ? prefill_s : 1.0), decoded / (decode_s > 0 ? decode_s : 1.0),
         static_cast<double>(e.stats().arena_bytes) / (1024.0 * 1024.0),
         static_cast<double>(e.stats().kv_bytes) / (1024.0 * 1024.0),
         (unsigned long long)st.loads.load(), (unsigned long long)st.bytes_read.load(),
         (unsigned long long)fp, (unsigned long long)fpn,
+        (unsigned long long)fp_pre, (unsigned long long)fpn_pre, (unsigned long long)fpo,
         (unsigned long long)st.misses.load(),
         (unsigned long long)st.evictions.load(), rss_mb, peak_rss_mb);
     return 0;

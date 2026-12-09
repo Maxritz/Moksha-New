@@ -1097,6 +1097,14 @@ bool Engine::load(const char* path, const EngineOpts& opts, char* err, u64 err_l
     // proj_/q_/k_/v_/scores_/kbuf_/vbuf_ and the batch panels themselves. With
     // the token loop running in parallel that is an order-dependent race, which
     // is why prefill was reproducible at one thread and not at sixteen.
+    // Test hook: MOKSHA_PREFILL_BATCH=N clamps the chunk size, so one binary can
+    // run the batched path (N=64), a mixed path (N=16) and the per-token path
+    // (N=1) against each other. That A/B is how the batched logits were checked
+    // bit for bit; it must be set before this allocation, which sizes x_ by it.
+    if (const char* pb = std::getenv("MOKSHA_PREFILL_BATCH")) {
+        const int v = std::atoi(pb);
+        if (v > 0) prefill_batch_max_ = static_cast<u32>(std::min(v, 64));
+    }
     x_ = arena_.alloc_array<f32>(static_cast<u64>(prefill_batch_max_) * cfg_.n_embd);
     xb_ = arena_.alloc_array<f32>(cfg_.n_embd);
     proj_ = arena_.alloc_array<f32>(cfg_.n_embd);
