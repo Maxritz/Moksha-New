@@ -2935,6 +2935,91 @@ void Engine::qwen35_linear(u32 l) {
     qwen35_linear_post(l);
 }
 
+// qwen35 recurrent tail tasks. Each v-head owns a disjoint slice of the state
+// (ssm_state_[l][h]) and of ssm_o_[h], and reads only its own beta/decay and the
+// shared q/k/v rows. Fanning the per-head loops over the pool therefore cannot
+// change one value: each head keeps the exact summation order it had serially,
+// only the heads now run side by side.
+struct Q35DeltaCtx {
+    f32* state = nullptr;  // [nv * hd * hd] this layer's state, head-major
+    const f32* q = nullptr;
+    const f32* k = nullptr;
+    const f32* v = nullptr;
+    const f32* g = nullptr;     // [nv] log-decay
+    const f32* beta = nullptr;  // [nv] sigmoid(beta)
+    f32* o = nullptr;           // [value_dim]
+    u32 nk = 0, hd = 0;
+    f32 scale = 1.0f;
+};
+
+void q35_delta_task(void* raw, u32 h, u32) {
+    Q35DeltaCtx* c = static_cast<Q35DeltaCtx*>(raw);
+    const u32 hd = c->hd;
+    const u32 kh = h % c->nk;
+    const f32* qh = c->q + static_cast<u64>(kh) * hd;
+    const f32* khv = c->k + static_cast<u64>(kh) * hd;
+    const f32* vh = c->v + static_cast<u64>(h) * hd;
+    f32* M = c->state + static_cast<u64>(h) * hd * hd;
+    const f32 eg = std::exp(c->g[h]);
+    const f32 beta = c->beta[h];
+    f32* oh = c->o + static_cast<u64>(h) * hd;
+    // One pass per state row: decay it, take the error, apply the outer update,
+    // then project it with q while it is still hot. This is the same arithmetic
+    // in the same order per element as three separate sweeps (decay all rows,
+    // update all rows, project all rows), so the numbers do not move; it only
+    // cuts the state traffic from three sweeps to one read plus one write.
+    for (u32 j = 0; j < hd; ++j) {
+        f32* row = M + static_cast<u64>(j) * hd;
+        for (u32 i = 0; i < hd; ++i) row[i] *= eg;  // S *= exp(g)
+        const f32 sum = kern::dot_f32(row, khv, hd);
+        const f32 e = (vh[j] - sum) * beta;
+        for (u32 i = 0; i < hd; ++i) row[i] += e * khv[i];
+        oh[j] = c->scale * kern::dot_f32(row, qh, hd);
+    }
+}
+
+// Causal depthwise conv over [history | current] plus SiLU, one contiguous
+// channel range per task. Channels are independent (each reads its own tap
+// column of the history and writes its own conv output), so this is also
+// bit-identical to the serial channel loop.
+struct Q35ConvCtx {
+    f32* out = nullptr;        // [conv_dim] conv output, SiLU applied
+    const f32* in = nullptr;   // [conv_dim] raw qkv for this token
+    const f32* cs = nullptr;   // [(dconv-1) * conv_dim] history
+    const f32* w = nullptr;    // [conv_dim * dconv]
+    u32 conv_dim = 0, dconv = 0, chunk = 0;
+};
+
+void q35_conv_task(void* raw, u32 idx, u32) {
+    Q35ConvCtx* c = static_cast<Q35ConvCtx*>(raw);
+    const u32 conv_dim = c->conv_dim, dconv = c->dconv;
+    const u32 c0 = idx * c->chunk;
+    const u32 c1 = std::min(conv_dim, c0 + c->chunk);
+    for (u32 ch = c0; ch < c1; ++ch) {
+        f32 acc = 0.0f;
+        for (u32 j = 0; j < dconv - 1; ++j) acc += c->cs[j * conv_dim + ch] * c->w[ch * dconv + j];
+        acc += c->in[ch] * c->w[ch * dconv + (dconv - 1)];
+        c->out[ch] = acc / (1.0f + std::exp(-acc));  // SiLU
+    }
+}
+
+struct Q35GateCtx {
+    f32* o = nullptr;           // [value_dim] in place
+    const f32* z = nullptr;     // [value_dim] gate
+    const f32* norm = nullptr;  // ssm_norm
+    u32 hd = 0;
+    f32 eps = 0.0f;
+};
+
+void q35_gate_task(void* raw, u32 h, u32) {
+    Q35GateCtx* c = static_cast<Q35GateCtx*>(raw);
+    const u32 hd = c->hd;
+    f32* oh = c->o + static_cast<u64>(h) * hd;
+    kern::rmsnorm(oh, oh, c->norm, hd, c->eps);
+    const f32* zh = c->z + static_cast<u64>(h) * hd;
+    for (u32 i = 0; i < hd; ++i) oh[i] *= zh[i] / (1.0f + std::exp(-zh[i]));
+}
+
 // Continue a Qwen3.5 recurrent layer after beta/alpha/qkv/z projections are
 // ready in the engine scratch. Prefill batches those projections, then invokes
 // this stateful tail token-by-token in causal order.
@@ -2962,12 +3047,15 @@ void Engine::qwen35_linear_post(u32 l) {
     // conv-output buffer (size conv_dim); ssm_qkv_ stays raw for the history.
     f32* cs = conv_state_ + static_cast<u64>(l) * (dconv - 1) * conv_dim;
     const f32* w = static_cast<const f32*>(L.ssm_conv1d.p);               // w[c*dconv + tap]
-    for (u32 c = 0; c < conv_dim; ++c) {
-        f32 acc = 0.0f;
-        for (u32 j = 0; j < dconv - 1; ++j) acc += cs[j * conv_dim + c] * w[c * dconv + j];
-        acc += ssm_qkv_[c] * w[c * dconv + (dconv - 1)];
-        qg_full_[c] = acc / (1.0f + std::exp(-acc));                      // SiLU
-    }
+    Q35ConvCtx cc;
+    cc.out = qg_full_;
+    cc.in = ssm_qkv_;
+    cc.cs = cs;
+    cc.w = w;
+    cc.conv_dim = conv_dim;
+    cc.dconv = dconv;
+    cc.chunk = std::max<u32>(1, conv_dim / (pool_.size() * 4));
+    pool_.run(q35_conv_task, &cc, (conv_dim + cc.chunk - 1) / cc.chunk);
     dump_node(pos_, l, "qkv", ssm_qkv_, conv_dim);
     dump_node(pos_, l, "conv", qg_full_, conv_dim);
     for (u32 j = 0; j + 1 < dconv - 1; ++j)
@@ -2988,35 +3076,29 @@ void Engine::qwen35_linear_post(u32 l) {
     // Gated delta rule per v-head. State S is stored transposed: M[j*hd+i]=S[i][j].
     // V heads are tiled (v-head h uses k-head h % nk) to match the GGUF layout.
     const f32 scale = 1.0f / std::sqrt(static_cast<f32>(hd));
-    for (u32 h = 0; h < nv; ++h) {
-        const u32 kh = h % nk;
-        const f32* qh = q + static_cast<u64>(kh) * hd;
-        const f32* khv = k + static_cast<u64>(kh) * hd;
-        const f32* vh = v + static_cast<u64>(h) * hd;
-        f32* M = ssm_state_ + (static_cast<u64>(l) * nv + h) * hd * hd;
-        const f32 eg = std::exp(ssm_g_[h]);
-        for (u32 idx = 0; idx < hd * hd; ++idx) M[idx] *= eg;             // S *= exp(g)
-        const f32 beta = ssm_beta_[h];
-        for (u32 j = 0; j < hd; ++j) {                                    // err + outer update (row-wise)
-            f32* row = M + static_cast<u64>(j) * hd;
-            const f32 sum = kern::dot_f32(row, khv, hd);
-            const f32 e = (vh[j] - sum) * beta;
-            for (u32 i = 0; i < hd; ++i) row[i] += e * khv[i];
-        }
-        f32* oh = ssm_o_ + static_cast<u64>(h) * hd;
-        for (u32 j = 0; j < hd; ++j)
-            oh[j] = scale * kern::dot_f32(M + static_cast<u64>(j) * hd, qh, hd);
-    }
+    Q35DeltaCtx dc;
+    dc.state = ssm_state_ + static_cast<u64>(l) * nv * hd * hd;
+    dc.q = q;
+    dc.k = k;
+    dc.v = v;
+    dc.g = ssm_g_;
+    dc.beta = ssm_beta_;
+    dc.o = ssm_o_;
+    dc.nk = nk;
+    dc.hd = hd;
+    dc.scale = scale;
+    pool_.run(q35_delta_task, &dc, nv);
     if (trace) { trace->linear_state += now_s() - phase_t; phase_t = now_s(); }
 
     // Gated RMSNorm: normalize per v-head with ssm_norm, multiply by SiLU(z).
     dump_node(pos_, l, "ssm_gate_in", ssm_o_, value_dim);
-    for (u32 h = 0; h < nv; ++h) {
-        f32* oh = ssm_o_ + static_cast<u64>(h) * hd;
-        kern::rmsnorm(oh, oh, L.ssm_norm, hd, eps);
-        const f32* zh = ssm_z_ + static_cast<u64>(h) * hd;
-        for (u32 i = 0; i < hd; ++i) oh[i] *= zh[i] / (1.0f + std::exp(-zh[i]));
-    }
+    Q35GateCtx gc;
+    gc.o = ssm_o_;
+    gc.z = ssm_z_;
+    gc.norm = L.ssm_norm;
+    gc.hd = hd;
+    gc.eps = eps;
+    pool_.run(q35_gate_task, &gc, nv);
     dump_node(pos_, l, "ssm_raw", ssm_o_, value_dim);
     if (has_hadamard_) {
         fwht_transform(ssm_o_, value_dim);  // folded ssm_out input

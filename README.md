@@ -242,6 +242,21 @@ prefill: 359 s at 16 threads and about 300 s at 8 (measured, both exit 0), again
 40 s for `--ctx-tokens 512`. That is slow work, not a stall, and a timeout shorter
 than the prompt can make it look like a hang.
 
+**The qwen35 recurrent tail now runs on the pool.** MiniCPM-V-4.7's 30
+Gated-DeltaNet layers advanced their state, ran the depthwise conv and the gated
+norm on the calling thread, one token at a time. Those three loops touch only
+disjoint slices — one v-head of the state, or one channel of the conv — so they
+are now pool tasks: 32 v-head tasks for the delta rule and the gated norm, and
+contiguous channel ranges for the conv. Each task keeps the serial summation
+order for its own slice, so the numbers do not move: the same `fingerprint`,
+`fp_pre`, `fpnum`, `fpnum_pre` and `fpout` as the serial build at 512 tokens /
+`--ram-gb 6` and at 2048 tokens / `--ram-gb 8`. The delta-rule pass also runs one
+read plus one write per state row instead of three sweeps over the same row.
+Traced at `--ctx-tokens 2048`, `--ram-gb 8`, 16 threads, the block the trace files
+as `linear-state` (conv + state) went from 571 to 107 µs per layer-token, 32.0%
+to 9.2% of prefill wall, and prefill from 109.6 to 71.6 s (18.69 to 28.61 tok/s).
+At 512 tokens / `--ram-gb 6` the same change takes prefill from 31.3 to 19.1 s.
+
 Measured here (Ryzen 9 5900XT, 96 GiB installed), 21.2 GB
 MiniCPM-V-4.7-35B-A3B Q4_K_M — 40 layers, 256 experts top-8 — 16 threads:
 
