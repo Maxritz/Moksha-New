@@ -843,6 +843,15 @@ bool Engine::load(const char* path, const EngineOpts& opts, char* err, u64 err_l
     u32 n_ctx = opts.n_ctx ? opts.n_ctx : std::min<u32>(cfg_.n_ctx_train, 4096);
     n_ctx = std::min<u32>(n_ctx, cfg_.n_ctx_train ? cfg_.n_ctx_train : 4096);
     const bool kvq = opts_.kv_compressed && (cfg_.n_head_dim % QK) == 0;
+    // Q4_0 blocks are 32 elements wide, so a model whose head_dim is not a
+    // multiple of 32 cannot use the compressed ring. Say so instead of quietly
+    // spending 7.1x the KV memory the caller asked about.
+    if (opts_.kv_compressed && !kvq) {
+        std::fprintf(stderr,
+                     "moksha: note: --kvq4 needs a head_dim that is a multiple of %u; this "
+                     "model's head_dim is %u, so the KV ring stays FP32\n",
+                     QK, cfg_.n_head_dim);
+    }
     const bool mla = cfg_.is_mla;
     const u64 mla_row = mla ? (u64(cfg_.kv_lora) + cfg_.n_rot) : 0;  // f32 per pos per layer
     const u64 kv_per_pos = mla
