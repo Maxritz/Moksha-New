@@ -1079,6 +1079,8 @@ bool Engine::load(const char* path, const EngineOpts& opts, char* err, u64 err_l
         if (!store_.init(gguf_, experts_, arena_, sc, err, err_len)) {
             return fail("expert store init failed");
         }
+        // A paged miss is copied as 128 KiB chunks over this pool.
+        store_.attach_pool(&pool_);
     }
     if (baked) {
         // Re-pack every expert slab into RAM once. Refused (not downgraded) when

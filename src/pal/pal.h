@@ -28,7 +28,21 @@ void* file_map_ro(int fd, u64 bytes);   // nullptr on error
 void file_unmap(void* p, u64 bytes);
 
 // Positioned read, retried on EINTR/short reads. Returns bytes read, or -1.
+// On Windows this runs the read on the caller's synchronous handle, so two
+// threads that use it at the same time are serialised by the file object.
 i64 pread_exact(int fd, void* buf, u64 len, u64 off);
+
+// A second read-only handle on the same file, for reads that must be in flight
+// together. Windows needs FILE_FLAG_OVERLAPPED for that; a CRT (synchronous)
+// handle serialises concurrent ReadFile calls, which is exactly what made a
+// pool-shared chunked copy slower than one plain read. POSIX pread() already
+// allows concurrent reads, so there this is the same kind of descriptor.
+// Returns -1 on error; close with close_fd().
+int open_ro_async(const char* path);
+
+// Positioned read safe to run concurrently with other reads on an
+// open_ro_async() handle. Same contract as pread_exact().
+i64 pread_exact_async(int fd, void* buf, u64 len, u64 off);
 
 // Page-cache advice (no-ops where unsupported).
 void advise_willneed(int fd, u64 off, u64 len);

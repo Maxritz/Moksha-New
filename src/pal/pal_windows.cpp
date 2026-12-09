@@ -110,6 +110,60 @@ i64 pread_exact(int fd, void* buf, u64 len, u64 off) {
     return static_cast<i64>(done);
 }
 
+int open_ro_async(const char* path) {
+    if (!path) return -1;
+    // Ask the OS for one handle that accepts several reads at once.
+    HANDLE h = CreateFileA(path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
+                           OPEN_EXISTING,
+                           FILE_ATTRIBUTE_NORMAL | FILE_FLAG_RANDOM_ACCESS | FILE_FLAG_OVERLAPPED,
+                           nullptr);
+    if (h == INVALID_HANDLE_VALUE) return -1;
+    const int fd = _open_osfhandle(reinterpret_cast<intptr_t>(h), _O_RDONLY | _O_BINARY);
+    if (fd < 0) {
+        CloseHandle(h);
+        return -1;
+    }
+    return fd;
+}
+
+i64 pread_exact_async(int fd, void* buf, u64 len, u64 off) {
+    HANDLE h = handle_of(fd);
+    if (h == INVALID_HANDLE_VALUE) return -1;
+    u8* dst = static_cast<u8*>(buf);
+    u64 done = 0;
+    while (done < len) {
+        OVERLAPPED ov;
+        std::memset(&ov, 0, sizeof(ov));
+        const u64 at = off + done;
+        ov.Offset = static_cast<DWORD>(at & 0xFFFFFFFFull);
+        ov.OffsetHigh = static_cast<DWORD>(at >> 32);
+        // One event per chunk, not one per handle: several of these reads are in
+        // flight at the same time, so a shared event would signal a completion
+        // that belongs to another read.
+        ov.hEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+        if (!ov.hEvent) return done ? static_cast<i64>(done) : -1;
+        DWORD got = 0;
+        const DWORD want = static_cast<DWORD>(len - done > 0x7FFFFFFFull
+                                                  ? 0x7FFFFFFFull
+                                                  : (len - done));
+        BOOL ok = ReadFile(h, dst + done, want, &got, &ov);
+        DWORD err = ok ? 0 : GetLastError();
+        if (!ok && err == ERROR_IO_PENDING) {
+            if (WaitForSingleObject(ov.hEvent, INFINITE) == WAIT_OBJECT_0)
+                ok = GetOverlappedResult(h, &ov, &got, FALSE);
+            err = ok ? 0 : GetLastError();
+        }
+        CloseHandle(ov.hEvent);
+        if (!ok) {
+            if (err == ERROR_HANDLE_EOF) break;
+            return done ? static_cast<i64>(done) : -1;
+        }
+        if (got == 0) break;  // EOF
+        done += got;
+    }
+    return static_cast<i64>(done);
+}
+
 void advise_willneed(int fd, u64 off, u64 len) {
     // File-backed willneed has no portable Windows equivalent; the read-only
     // mapping is demand-paged and warmed via advise_willneed_map on the view.

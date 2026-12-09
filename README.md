@@ -263,6 +263,18 @@ measured 74.0 s of prefill at the same fingerprint as before
 (`dff317992500734e`, `fp_pre aaedd96da0c0be6b`).
 At 512 tokens / `--ram-gb 6` the same change takes prefill from 31.3 to 19.1 s.
 
+**A paged miss is now copied as 128 KiB chunks over the pool.** A CRT handle on
+Windows is synchronous, so two reads on it run one after the other; that is why
+an earlier chunked attempt across the pool made acquire slower, 1.41 to 2.63 s.
+The store now opens a second handle with `FILE_FLAG_OVERLAPPED` and copies each
+missing expert with one pool task per 128 KiB chunk (16 tasks for a 2 MB expert),
+so the chunks are in flight together. Traced at `--ctx-tokens 2048`, `--ram-gb 6`,
+16 threads: acquire went from 4.00 to 2.78 s (272 to 190 µs per copy, 1.44x, two
+runs each) and prefill from 87.2 to 85.4 s. The prefill difference is close to
+the acquire saving and inside this machine's run-to-run spread (the same baseline
+read 75.0 s in an earlier session), so the acquire line is the result. The five
+fingerprints do not move: the chunks write the same bytes to the same places.
+
 Measured here (Ryzen 9 5900XT, 96 GiB installed), 21.2 GB
 MiniCPM-V-4.7-35B-A3B Q4_K_M — 40 layers, 256 experts top-8 — 16 threads:
 

@@ -99,6 +99,15 @@ void advise_willneed(int fd, u64 off, u64 len) {
                           POSIX_FADV_WILLNEED);
 }
 
+// On POSIX pread() already allows two threads to read one descriptor at the
+// same time, so the "async" handle is a second read-only descriptor and the
+// read is the plain one.
+int open_ro_async(const char* path) { return open_ro(path); }
+
+i64 pread_exact_async(int fd, void* buf, u64 len, u64 off) {
+    return pread_exact(fd, buf, len, off);
+}
+
 void advise_willneed_map(void* addr, u64 len) {
     if (!addr || !len) return;
     (void)::madvise(addr, static_cast<size_t>(len), MADV_WILLNEED);

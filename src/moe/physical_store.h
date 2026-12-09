@@ -57,10 +57,14 @@ class PhysicalStore {
     PhysicalStore() = default;
     PhysicalStore(const PhysicalStore&) = delete;
     PhysicalStore& operator=(const PhysicalStore&) = delete;
+    ~PhysicalStore();
 
     bool init(const GgufFile& g, const ExpertIndex& idx, Arena& arena, const StoreConfig& cfg,
               char* err, u64 err_len);
     void reset();
+    // The pool that carries a chunked expert copy. Without it a miss is one
+    // serial read per part, as before.
+    void attach_pool(ThreadPool* pool) { pool_ = pool; }
 
     // Returns a pointer to this expert's part payload, loading it if needed.
     const u8* acquire(u32 layer, u32 expert, u32 part);
@@ -113,10 +117,15 @@ class PhysicalStore {
     u32 pick_victim();
     void release_slot(u32 slot);
     u64 load_into(u8* dst, u32 layer, u32 expert, int fd);
+    // Same bytes, read as 128 KiB chunks across the pool on the overlapped
+    // handle. False means "not loaded": the caller falls back to load_into().
+    bool load_chunked(u8* dst, u32 layer, u32 expert);
     u8* slot_part(u32 slot, u32 part) const;
 
     const ExpertIndex* idx_ = nullptr;
     int fd_ = -1;
+    int fd_async_ = -1;      // FILE_FLAG_OVERLAPPED twin of fd_, for chunked copies
+    ThreadPool* pool_ = nullptr;
     StoreConfig cfg_{};
     Slot* slots_ = nullptr;
     u32 resident_ = 0;
