@@ -576,7 +576,10 @@ The byte counter falls 31% and then stops moving, which is not a bug: it counts
 loads through the store, the down matrix was already acquired once per expert per
 group, and its saving is in reads the counter never saw. The time shows it. Grouping
 gate/up alone measured 3.5%; adding the down matrix took the same change to 8.9%.
-A 512-token check reads 21.4 s to 19.2 s (10.3%).
+A 512-token check reads 21.4 s to 19.2 s (10.3%). It helps more when the ring is smaller, where the
+expert step is a larger share: at `--ram-gb 4` the same 2048 tokens go 88.8 s to
+75.7 s (14.8%), with 55 036 loads and 98 169.8 MiB before against 21 704 loads and
+38 696.2 MiB after, and the same five fingerprints.
 
 The five fingerprints are identical in every run, at 512 and at 2048 tokens. Nothing
 in the numbers can move: routing is `moe()`'s own code on the same router output,
