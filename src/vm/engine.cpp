@@ -1819,6 +1819,21 @@ bool Engine::resolve_tensors(char* err, u64 err_len) {
                 vector_from_tensor(gguf_.tensor(name), L.ssm_norm, cfg_.ssm_d_state);
                 std::snprintf(name, sizeof(name), "blk.%u.ssm_out.weight", l);
                 if (!bind(gguf_.tensor(name), L.ssm_out, value_dim, cfg_.n_embd, "ssm_out")) return false;
+                // Per-expert FFN bias, if the file has one. The routed weights come
+                // from the expert index and this branch skips the generic MoE
+                // binding below, so a recurrent layer would otherwise drop it.
+                if (cfg_.n_expert) {
+                    auto bind_exbias = [&](const char* fmt, Mat& m) {
+                        std::snprintf(name, sizeof(name), fmt, l);
+                        const GgufTensor* t = gguf_.tensor(name);
+                        if (t && t->n_dims >= 2)
+                            (void)bind(t, m, static_cast<u32>(t->ne[0]), static_cast<u32>(t->ne[1]),
+                                       name);
+                    };
+                    bind_exbias("blk.%u.ffn_gate_exps.bias", L.gate_exps_bias);
+                    bind_exbias("blk.%u.ffn_up_exps.bias", L.up_exps_bias);
+                    bind_exbias("blk.%u.ffn_down_exps.bias", L.down_exps_bias);
+                }
             } else {
                 const u32 qg_dim = 2u * cfg_.n_head * hd;
                 const u32 kvh_dim = cfg_.n_head_kv * hd;
@@ -1889,6 +1904,22 @@ bool Engine::resolve_tensors(char* err, u64 err_len) {
                 vector_from_tensor(gguf_.tensor(name), L.ssm_norm, d_inner);
                 std::snprintf(name, sizeof(name), "blk.%u.ssm_out.weight", l);
                 if (!bind(gguf_.tensor(name), L.ssm_out, d_inner, cfg_.n_embd, "ssm_out")) return false;
+                // Per-expert FFN bias, if the file has one. The routed weights come
+                // from the expert index and the generic MoE binding below is skipped
+                // by this branch, so the bias has to be bound here or a recurrent
+                // layer would silently drop it.
+                if (cfg_.n_expert) {
+                    auto bind_exbias = [&](const char* fmt, Mat& m) {
+                        std::snprintf(name, sizeof(name), fmt, l);
+                        const GgufTensor* t = gguf_.tensor(name);
+                        if (t && t->n_dims >= 2)
+                            (void)bind(t, m, static_cast<u32>(t->ne[0]), static_cast<u32>(t->ne[1]),
+                                       name);
+                    };
+                    bind_exbias("blk.%u.ffn_gate_exps.bias", L.gate_exps_bias);
+                    bind_exbias("blk.%u.ffn_up_exps.bias", L.up_exps_bias);
+                    bind_exbias("blk.%u.ffn_down_exps.bias", L.down_exps_bias);
+                }
                 continue;  // ssm layer: no attn/ffn
             }
             std::snprintf(nm, sizeof(nm), "blk.%u.attn_q.weight", l);

@@ -36,6 +36,8 @@ struct Spec {
     // Down projection may use its own type (a Q4_K_M file is Q4_K gate/up with a
     // Q6_K down). Unknown = same as expert_type.
     TensorType down_type = TensorType::Unknown;
+    // Per-expert FFN bias (gpt-oss style): one vector per expert on the gate.
+    bool expert_bias = false;
     // Gated DeltaNet geometry, used when arch is a qwen35 family name. Every
     // layer is emitted as a recurrent block (full_attention_interval sits past
     // the last block), which needs the SSM tensors but no attention head layout.
@@ -394,6 +396,12 @@ inline bool write_model(const char* path, const Spec& spec, char* err, u64 err_l
         experts("blk.%u.ffn_gate_exps.weight", spec.n_embd, spec.n_ff, 0.12f, spec.expert_type);
         experts("blk.%u.ffn_up_exps.weight", spec.n_embd, spec.n_ff, 0.12f, spec.expert_type);
         experts("blk.%u.ffn_down_exps.weight", spec.n_ff, spec.n_embd, 0.12f, dt);
+        if (spec.expert_bias) {
+            std::vector<f32> b(static_cast<size_t>(spec.n_ff) * spec.n_expert);
+            for (auto& v : b) v = rng.sym(0.05f);
+            std::snprintf(name, sizeof(name), "blk.%u.ffn_gate_exps.bias", l);
+            tensors.push_back(make(name, {spec.n_ff, spec.n_expert}, b, wt));
+        }
     }
 
     // --- layout ---------------------------------------------------------------

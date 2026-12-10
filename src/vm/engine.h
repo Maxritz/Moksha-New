@@ -147,6 +147,13 @@ class Engine {
     void set_prefill_expert_group(u32 g) {
         if (g >= 1 && g <= 4) expert_group_ = g;
     }
+    // Router gating override (1 softmax, 2 sigmoid, 3 raw-logit top-k softmax,
+    // 4 sqrt-softplus). Test hook: the loader only reads expert_gating_func for
+    // the archs that use it, and the decline-rule test needs gating 3 on a
+    // qwen35moe model.
+    void set_expert_gating(u32 g) {
+        if (g >= 1 && g <= 4) cfg_.expert_gating = g;
+    }
     // How many prefill chunks moe_batch() served (0 = every token took the
     // per-token loop). The grouped-path test asserts on this, so a decline cannot
     // pass an equality check by comparing the fallback against itself.

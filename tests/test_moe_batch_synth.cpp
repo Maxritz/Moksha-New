@@ -7,17 +7,25 @@
 // per-token loop (group 1) and through a second fresh engine with the grouped
 // path (group 4), and requires every logit to match bit for bit.
 //
-// Two engines, not two prefills of one: reset() clears the KV ring and the
-// routing cache but not the hybrid recurrent state, so a second prefill in one
-// engine would differ for a reason that has nothing to do with grouping.
+// Two engines, not two prefills of one: reset() clears the KV ring, the routing
+// cache and the hybrid recurrent state, so a second prefill in one engine would
+// match, but a fresh engine keeps this test about grouping alone.
 //
 // The model is built here by the synthetic writer, with the expert layout this
 // path needs (Q4_K gate/up, Q6_K down) and no model download, so the gate runs
 // on every machine. The prompt is 14 tokens: three full groups of four and a
 // two-token tail group. The test also counts the chunks moe_batch() served, so a
 // decline cannot pass by comparing the per-token loop against itself.
+//
+// The decline rules get the same treatment: per-expert bias, SOFTMAX_WEIGHT
+// gating (expert_gating 3), a baked expert store and a layer-dump path each make
+// moe_batch() return false. For each one the test requires two things: the
+// grouped path served no chunk, and the logits still match the per-token loop bit
+// for bit. A rule that stopped declining would fail the first check, and a rule
+// that declined but changed the arithmetic would fail the second.
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <vector>
 
@@ -37,21 +45,49 @@ struct Run {
     bool finite = false;
 };
 
-bool run(const char* path, u32 group, Run& out) {
+// What a case turns on. `bias` and `gating` live in the model file, `bake` and
+// `dump` are engine settings.
+struct Case {
+    const char* name;
+    bool bias = false;
+    u32 gating = 0;
+    u32 bake_bits = 0;
+    bool dump = false;
+    bool expect_grouped = false;
+};
+
+void set_dump_env(const char* path) {
+#ifdef _WIN32
+    _putenv_s("MOKSHA_LAYER_DUMP", path ? path : "");
+#else
+    if (path)
+        setenv("MOKSHA_LAYER_DUMP", path, 1);
+    else
+        unsetenv("MOKSHA_LAYER_DUMP");
+#endif
+}
+
+bool run(const char* path, u32 group, const Case& c, Run& out) {
     moksha::EngineOpts o;
     o.n_threads = 2;
     o.n_ctx = 128;
+    o.bake_bits = c.bake_bits;
+    set_dump_env(c.dump ? "synthetic_moe_dump.txt" : nullptr);
     moksha::Engine engine;
     char err[512];
     if (!engine.load(path, o, err, sizeof(err))) {
         std::printf("FAIL load: %s\n", err);
+        set_dump_env(nullptr);
         return false;
     }
     engine.set_prefill_expert_group(group);
+    if (c.gating) engine.set_expert_gating(c.gating);
     if (!engine.prefill(kIds, 14, err, sizeof(err))) {
         std::printf("FAIL prefill: %s\n", err);
+        set_dump_env(nullptr);
         return false;
     }
+    set_dump_env(nullptr);
     const f32* lg = engine.logits();
     if (!lg) {
         std::printf("FAIL no logits\n");
@@ -59,76 +95,94 @@ bool run(const char* path, u32 group, Run& out) {
     }
     out.logits.assign(lg, lg + engine.vocab());
     out.grouped_chunks = engine.moe_batch_runs();
-    out.finite = true;
     f32 energy = 0.0f;
     u32 bad = 0;
-    f32 mx = 0.0f;
     for (f32 v : out.logits) {
         if (!std::isfinite(v)) ++bad;
-        if (std::fabs(v) > mx) mx = std::fabs(v);
         energy += v * v;
     }
-    std::printf("     group %u: %u non-finite, max |logit| %.4g, energy %.4g\n", group, bad, mx,
-                energy);
     out.finite = (bad == 0) && energy > 0.0f;
+    return true;
+}
+
+bool same(const std::vector<f32>& a, const std::vector<f32>& b, u32& at) {
+    if (a.size() != b.size()) return false;
+    for (u32 i = 0; i < a.size(); ++i) {
+        if (std::memcmp(&a[i], &b[i], sizeof(f32)) != 0) {
+            at = i;
+            return false;
+        }
+    }
     return true;
 }
 }  // namespace
 
 int main() {
-    const char* path = "synthetic_moe_batch.gguf";
-    synth::Spec spec;
+    synth::Spec base;
     // moe_batch() is wired into the qwen35 batch path, so the model has to be a
     // qwen35moe one: the generic batch path refuses an MoE layer outright.
-    spec.arch = "qwen35moe";
-    spec.n_layer = 2;
-    spec.n_embd = 256;   // QK_K-aligned, the grouped path's requirement
-    spec.n_head = 4;
-    spec.n_head_kv = 2;
-    spec.n_ff = 512;
-    spec.n_expert = 8;
-    spec.top_k = 2;
-    spec.ctx = 128;
-    spec.expert_type = moksha::TensorType::Q4_K;
-    spec.down_type = moksha::TensorType::Q6_K;
-    char err[512];
-    if (!synth::write_model(path, spec, err, sizeof(err))) {
-        std::printf("FAIL write_model: %s\n", err);
-        return 1;
-    }
+    base.arch = "qwen35moe";
+    base.n_layer = 2;
+    base.n_embd = 256;   // QK_K-aligned, the grouped path's requirement
+    base.n_head = 4;
+    base.n_head_kv = 2;
+    base.n_ff = 512;
+    base.n_expert = 8;
+    base.top_k = 2;
+    base.ctx = 128;
+    base.expert_type = moksha::TensorType::Q4_K;
+    base.down_type = moksha::TensorType::Q6_K;
 
-    Run plain;
-    Run grouped;
-    bool ok = run(path, 1, plain) && run(path, 4, grouped);
-    std::remove(path);
-    if (!ok) return 1;
+    const Case cases[] = {
+        {"grouped path runs", false, 0, 0, false, true},
+        {"per-expert bias", true, 0, 0, false, false},
+        {"expert_gating 3", false, 3, 0, false, false},
+        {"baked experts", false, 0, 4, false, false},
+        {"layer dump", false, 0, 0, true, false},
+    };
 
     int fails = 0;
     auto check = [&](bool cond, const char* what) {
         std::printf("%s %s\n", cond ? "ok  " : "FAIL", what);
         if (!cond) ++fails;
     };
-    check(plain.grouped_chunks == 0, "group 1 runs the per-token loop");
-    check(grouped.grouped_chunks > 0, "group 4 runs moe_batch()");
-    check(plain.finite && grouped.finite, "logits finite and not all zero");
-    std::printf("     %u logits, %llu grouped chunks\n", static_cast<unsigned>(plain.logits.size()),
-                static_cast<unsigned long long>(grouped.grouped_chunks));
 
-    bool same = plain.logits.size() == grouped.logits.size();
-    u32 at = 0;
-    if (same) {
-        for (u32 i = 0; i < plain.logits.size(); ++i) {
-            if (std::memcmp(&plain.logits[i], &grouped.logits[i], sizeof(f32)) != 0) {
-                same = false;
-                at = i;
-                break;
-            }
+    for (const Case& c : cases) {
+        synth::Spec spec = base;
+        spec.expert_bias = c.bias;
+        const char* path = "synthetic_moe_batch.gguf";
+        char err[512];
+        if (!synth::write_model(path, spec, err, sizeof(err))) {
+            std::printf("FAIL write_model(%s): %s\n", c.name, err);
+            ++fails;
+            continue;
         }
-    }
-    check(same, "0-byte logit difference");
-    if (!same) {
-        std::printf("     logit %u: per-token %.9g grouped %.9g\n", at, plain.logits[at],
-                    grouped.logits[at]);
+        Run plain;
+        Run grouped;
+        const bool ok = run(path, 1, c, plain) && run(path, 4, c, grouped);
+        std::remove(path);
+        std::remove("synthetic_moe_dump.txt");
+        if (!ok) {
+            ++fails;
+            continue;
+        }
+        std::printf("     %s: %llu grouped chunks, %u logits\n", c.name,
+                    static_cast<unsigned long long>(grouped.grouped_chunks),
+                    static_cast<unsigned>(plain.logits.size()));
+        if (c.expect_grouped) {
+            check(grouped.grouped_chunks > 0, "moe_batch() served the chunk");
+            check(plain.grouped_chunks == 0, "group 1 ran the per-token loop");
+        } else {
+            check(grouped.grouped_chunks == 0, "moe_batch() declined the chunk");
+        }
+        check(plain.finite && grouped.finite, "logits finite and not all zero");
+        u32 at = 0;
+        const bool eq = same(plain.logits, grouped.logits, at);
+        check(eq, "0-byte logit difference");
+        if (!eq) {
+            std::printf("     logit %u: per-token %.9g grouped %.9g\n", at, plain.logits[at],
+                        grouped.logits[at]);
+        }
     }
 
     std::printf(fails ? "test_moe_batch_synth: FAILED (%d)\n" : "test_moe_batch_synth: PASSED\n",
