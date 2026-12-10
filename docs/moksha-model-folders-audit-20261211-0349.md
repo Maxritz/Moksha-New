@@ -159,6 +159,7 @@ text decoders; refusing them is correct, and the reason string already says so. 
 statement for this build on this machine. |
 | B6 | P3 | Two files have no architecture tag at all (both under G:/More-models);
 they are broken or truncated containers, not models. |
+| B7 | P2 | Measured on Bonsai-27B-Q1_0 at 16 threads, 160-token prompt: chunked prefill with one token per chunk 6.07 tok/s, with 128-token chunks 5.35 tok/s. The logits fingerprint is `9582dd7441bedf55` for both, so the batched path is bit-identical, and here it is *slower*: the model is bound by the weight stream, so a wider chunk reads the same bytes with no saving. The empty `batch gemm` profile bucket was a counter that the qwen35 batch path does not use, not a missing branch. |
 
 ## 5. Against the PrismML docs
 
