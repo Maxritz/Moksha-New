@@ -18,11 +18,12 @@
 // decline cannot pass by comparing the per-token loop against itself.
 //
 // The decline rules get the same treatment: per-expert bias, SOFTMAX_WEIGHT
-// gating (expert_gating 3), a baked expert store and a layer-dump path each make
-// moe_batch() return false. For each one the test requires two things: the
-// grouped path served no chunk, and the logits still match the per-token loop bit
-// for bit. A rule that stopped declining would fail the first check, and a rule
-// that declined but changed the arithmetic would fail the second.
+// gating (expert_gating 3), a baked expert store, a layer-dump path, weight
+// loops and an expert type the grouped kernels do not take each make moe_batch()
+// return false. For each one the test requires two things: the grouped path
+// served no chunk, and the logits still match the per-token loop bit for bit. A
+// rule that stopped declining would fail the first check, and a rule that
+// declined but changed the arithmetic would fail the second.
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -45,14 +46,16 @@ struct Run {
     bool finite = false;
 };
 
-// What a case turns on. `bias` and `gating` live in the model file, `bake` and
-// `dump` are engine settings.
+// What a case turns on. `bias` and `expert_type` live in the model file, `gating`,
+// `bake`, `loops` and `dump` are engine settings.
 struct Case {
     const char* name;
     bool bias = false;
     u32 gating = 0;
     u32 bake_bits = 0;
     bool dump = false;
+    u32 loops = 1;
+    moksha::TensorType expert_type = moksha::TensorType::Q4_K;
     bool expect_grouped = false;
 };
 
@@ -72,6 +75,7 @@ bool run(const char* path, u32 group, const Case& c, Run& out) {
     o.n_threads = 2;
     o.n_ctx = 128;
     o.bake_bits = c.bake_bits;
+    o.loops = c.loops;
     set_dump_env(c.dump ? "synthetic_moe_dump.txt" : nullptr);
     moksha::Engine engine;
     char err[512];
@@ -134,11 +138,13 @@ int main() {
     base.down_type = moksha::TensorType::Q6_K;
 
     const Case cases[] = {
-        {"grouped path runs", false, 0, 0, false, true},
-        {"per-expert bias", true, 0, 0, false, false},
-        {"expert_gating 3", false, 3, 0, false, false},
-        {"baked experts", false, 0, 4, false, false},
-        {"layer dump", false, 0, 0, true, false},
+        {"grouped path runs", false, 0, 0, false, 1, moksha::TensorType::Q4_K, true},
+        {"per-expert bias", true, 0, 0, false, 1, moksha::TensorType::Q4_K, false},
+        {"expert_gating 3", false, 3, 0, false, 1, moksha::TensorType::Q4_K, false},
+        {"baked experts", false, 0, 4, false, 1, moksha::TensorType::Q4_K, false},
+        {"layer dump", false, 0, 0, true, 1, moksha::TensorType::Q4_K, false},
+        {"weight loops", false, 0, 0, false, 2, moksha::TensorType::Q4_K, false},
+        {"Q8_0 experts", false, 0, 0, false, 1, moksha::TensorType::Q8_0, false},
     };
 
     int fails = 0;
@@ -150,6 +156,11 @@ int main() {
     for (const Case& c : cases) {
         synth::Spec spec = base;
         spec.expert_bias = c.bias;
+        spec.expert_type = c.expert_type;
+        // Q6_K down with Q4_K gate/up is the layout the grouped path takes; any
+        // other expert type is a decline case, so down follows the gate.
+        spec.down_type = c.expert_type == moksha::TensorType::Q4_K ? moksha::TensorType::Q6_K
+                                                                   : moksha::TensorType::Unknown;
         const char* path = "synthetic_moe_batch.gguf";
         char err[512];
         if (!synth::write_model(path, spec, err, sizeof(err))) {
