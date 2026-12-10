@@ -77,3 +77,35 @@ build-cmake/moksha_bench.exe --model C:/GGUF/Llama-3.2-1B-Instruct-q4_0.gguf \
 
 The llama.cpp binaries live in the system temp folder and are not part of the
 repository.
+
+## 6. Why the prefill gap is arithmetic, not memory
+
+`gemv_q4_0` dequantises each 32-value block to f32 (`vpmovsxbd` + `vcvtdq2ps`)
+and then runs `vfmadd` against f32 activations. That is 2 conversions and 4
+FMA per 32 weights. llama.cpp's Q4_0 path quantises the activation to int8 and
+uses `vpmaddubsw` + `vpmaddwd`, which does 32 weights in 2 instructions.
+
+Measured rate: 4096 tokens x 1.24 B params x 2 flop = 10.2 TFLOP in 48.2 s =
+**211 GFLOP/s**. llama.cpp does the same work in 10.2 s = **1.0 TFLOP/s**.
+The 4.7x ratio is the instruction mix, not the bytes: both engines read the
+same 663 MiB per pass.
+
+So the fix is a 4-token int-dot GEMM for Q4_0 (and Q4_1/Q5_0/Q5_1/Q6_K after
+it): quantise 4 activation rows to int8 once, then for each weight row run
+`vpmaddubsw` against the 4 rows and keep 4 int32 accumulators. That is the
+same shape as the existing `gemm_q1_0` 4-token form.
+
+## 7. OpenBenchmarking reference (pts/llama-cpp)
+
+The Phoronix suite measures the same two numbers we do (Prompt Processing
+2048 and Text Generation 128) on CPU BLAS. Published CPU results for
+gpt-oss-20b Q8_0, pp2048: Threadripper 9980X 64-core 351 tok/s, 7980X 64-core
+141 tok/s. Scaled to 16 Zen 3 cores that is roughly 40-60 tok/s for a 20B Q8,
+i.e. about 2.5-3.5 tok/s per billion parameters of Q8 weights. Our 1B Q4_0 at
+85 tok/s pp4096 is 85 tok/s for 1.24 B params = 69 tok/s per billion, which is
+in the same order but still 4.7x below llama.cpp on the same file and box.
+
+The suite is a useful external yardstick because it fixes the prompt length
+(2048) and the generation length (128), so results are comparable across
+machines. Any future MOKSHA number should be reported at pp2048/tg128 as well
+as at 4096 so it can be placed in that table.
