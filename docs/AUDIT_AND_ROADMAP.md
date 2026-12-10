@@ -310,6 +310,22 @@ not device reads. Do not use them as a cold-read target. No storage API lifts th
 of the file it reads (F10b); DirectStorage removes the copy and the per-read CPU cost, which
 is a different saving.
 
+**No-cache reads, added 2026-12-10.** `--no-cache` on `moksha_bench` opens the model file with
+`FILE_FLAG_NO_BUFFERING` (`pal::open_ro_direct`) and reads each expert part as one sector-aligned
+span through a per-thread staging buffer (`PhysicalStore::read_aligned`), so the page cache is out
+of the path and the counters describe the drive. It implies `--paged --copy`. Same file, same
+128-slot ring, 8 threads, 10-token prompt:
+
+| run | decode | fingerprint |
+|---|---|---|
+| page cache | 145-240 ms/token | `298ad347e74cf6bd` |
+| no cache | 1043, 1046 and 1416 ms/token | `298ad347e74cf6bd` |
+
+The logits and the eight emitted tokens are identical in both modes, so the switch is cache-only
+as claimed. Load counts move a little (6887 against 6897) because prefetch timing changes which
+misses land where; the result does not. So at 128 slots on this file a decode token waits on the
+device for about a second, and the quicker figure was RAM.
+
 **Paged decode, measured 2026-12-10.** The V4 file cannot be run: `arch: 'deepseek4' needs
 the DeepSeek V4 sparse-attention block layout` is the clean refusal. The run below uses
 `Qwen3-30B-A3B-abliterated-erotic.i1-Q2_K.gguf` (11.2 GiB, 48 layers, 128 experts, top 8),

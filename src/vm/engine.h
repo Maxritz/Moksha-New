@@ -32,6 +32,10 @@ struct EngineOpts {
     u32 n_threads = 1;
     bool paged = false;       // stream experts through the Physical Store
     bool zero_copy = true;    // Regime A: execute over the mapping
+    // Read expert bytes with the page cache bypassed, so a paged run measures the
+    // device. A measurement switch: cache-only, it cannot change a result. Needs
+    // paged + copy mode; ignored otherwise.
+    bool direct_io = false;
     u32 slots = 0;            // 0 = derive from free RAM
     EvictPolicy evict = EvictPolicy::Lfu;  // victim rule when slots are full
     u32 n_ctx = 0;            // 0 = fit the training context to the RAM budget

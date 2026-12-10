@@ -126,6 +126,32 @@ int open_ro_async(const char* path) {
     return fd;
 }
 
+int open_ro_direct(const char* path) {
+    if (!path) return -1;
+    // FILE_FLAG_NO_BUFFERING takes the file cache out of the path: the read goes
+    // to the device, so the counters describe the drive and not RAM. It needs
+    // sector-aligned offsets, lengths and buffers, which the store arranges.
+    HANDLE h = CreateFileA(path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
+                           OPEN_EXISTING,
+                           FILE_ATTRIBUTE_NORMAL | FILE_FLAG_RANDOM_ACCESS |
+                               FILE_FLAG_OVERLAPPED | FILE_FLAG_NO_BUFFERING,
+                           nullptr);
+    if (h == INVALID_HANDLE_VALUE) return -1;
+    const int fd = _open_osfhandle(reinterpret_cast<intptr_t>(h), _O_RDONLY | _O_BINARY);
+    if (fd < 0) {
+        CloseHandle(h);
+        return -1;
+    }
+    return fd;
+}
+
+u64 direct_align() {
+    // GetDiskFreeSpaceA's second field is the sectors-per-cluster size agreed by
+    // the driver; 4096 is what both NVMe and the cache manager use here, and a
+    // larger alignment is still a multiple of the sector size, so it is safe.
+    return 4096;
+}
+
 i64 pread_exact_async(int fd, void* buf, u64 len, u64 off) {
     HANDLE h = handle_of(fd);
     if (h == INVALID_HANDLE_VALUE) return -1;

@@ -14,6 +14,7 @@
 
 #include <atomic>
 #include <vector>
+#include <cstdint>
 
 #include "core/arena.h"
 #include "core/threadpool.h"
@@ -36,6 +37,10 @@ struct StoreConfig {
     bool zero_copy = true;
     u32 n_slots = 0;
     EvictPolicy evict = EvictPolicy::Lfu;
+    // Open the file with no page-cache buffering and read sector-aligned spans
+    // through a staging buffer. A measurement switch: it can only change which
+    // bytes come from where, never the bytes themselves. Needs paged + copy.
+    bool direct = false;
 };
 
 struct StoreStats {
@@ -79,6 +84,9 @@ class PhysicalStore {
     // Warms the given experts for a layer, reading across `pool` workers.
     // Synchronous: the caller waits for the bytes.
     void prefetch(u32 layer, const u32* experts, u32 n, ThreadPool* pool);
+    // One call that the no-cache path needs: read `len` bytes at `off` through an
+    // aligned staging buffer. Returns the bytes delivered, or -1.
+    i64 read_aligned(u32 stage, u8* dst, u64 len, u64 off);
     // Declares the experts layer `layer` is about to need. Calls for the same
     // layer accumulate; a new layer replaces the set. Advisory and cache-only:
     // it can change which slots are evicted, never what a forward pass computes.
@@ -88,6 +96,7 @@ class PhysicalStore {
     const StoreStats& stats() const { return stats_; }
     bool paged() const { return cfg_.paged; }
     bool zero_copy() const { return cfg_.zero_copy; }
+    bool direct() const { return cfg_.direct; }
     u32 slot_count() const { return cfg_.n_slots; }
     EvictPolicy eviction() const { return cfg_.evict; }
     u32 resident() const { return resident_; }
@@ -120,7 +129,7 @@ class PhysicalStore {
     // goes through pread_exact_async (one event per read), the CRT handle keeps
     // pread_exact, where an event would buy nothing. Both write the same bytes to
     // the same place.
-    u64 load_into(u8* dst, u32 layer, u32 expert, int fd, bool async = false);
+    u64 load_into(u8* dst, u32 layer, u32 expert, int fd, bool async = false, u32 stage = 0);
     // Same bytes, read as 128 KiB chunks across the pool on the overlapped
     // handle. False means "not loaded": the caller falls back to load_into().
     bool load_chunked(u8* dst, u32 layer, u32 expert);
@@ -129,6 +138,8 @@ class PhysicalStore {
     const ExpertIndex* idx_ = nullptr;
     int fd_ = -1;
     int fd_async_ = -1;      // FILE_FLAG_OVERLAPPED twin of fd_, for chunked copies
+    int fd_direct_ = -1;     // no-page-cache twin, for cfg_.direct
+    u64 direct_span_ = 0;    // largest aligned span one no-cache read needs
     ThreadPool* pool_ = nullptr;
     StoreConfig cfg_{};
     Slot* slots_ = nullptr;

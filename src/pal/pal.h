@@ -44,6 +44,18 @@ int open_ro_async(const char* path);
 // open_ro_async() handle. Same contract as pread_exact().
 i64 pread_exact_async(int fd, void* buf, u64 len, u64 off);
 
+// Read-only handle that bypasses the page cache (Windows FILE_FLAG_NO_BUFFERING,
+// POSIX O_DIRECT), so a read measures the device. The caller must pass a buffer
+// and a file offset that are both multiples of the sector size; a read that is
+// not aligned fails instead of silently falling back to a cached one. Returns -1
+// on error -- close with close_fd(). Concurrent reads on the handle are legal, as
+// with open_ro_async().
+int open_ro_direct(const char* path);
+
+// Alignment a no-cache read needs on this platform (a multiple of the sector
+// size, never smaller than 512).
+u64 direct_align();
+
 // Page-cache advice (no-ops where unsupported).
 void advise_willneed(int fd, u64 off, u64 len);
 void advise_willneed_map(void* addr, u64 len);

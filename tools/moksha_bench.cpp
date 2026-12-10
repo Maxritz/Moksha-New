@@ -102,6 +102,7 @@ int main(int argc, char** argv) {
     int threads = 0;  // 0 = model-aware auto
     bool paged = false;
     bool zero_copy = true;
+    bool direct_io = false;
     int slots = 0;
     int steps = 24;
     int loops = 1;
@@ -147,6 +148,12 @@ int main(int argc, char** argv) {
         } else if (std::strcmp(k, "--paged") == 0) {
             paged = true;
         } else if (std::strcmp(k, "--copy") == 0) {
+            zero_copy = false;
+        } else if (std::strcmp(k, "--no-cache") == 0) {
+            // Read expert bytes past the page cache, so the counters describe the
+            // drive. Implies paged + copy; the result is unchanged either way.
+            direct_io = true;
+            paged = true;
             zero_copy = false;
         } else if (std::strcmp(k, "--slots") == 0) {
             const char* v = val();
@@ -219,6 +226,9 @@ int main(int argc, char** argv) {
                      "                    [--evict lfu|next-use] [--loops N] [--loop-begin N] [--loop-end N]\n"
                      "                    [--steps N] [--trim-every N] [--trim-slice N]\n"
                      "                    [--ctx N] [--ctx-tokens N] [--ram-gb N] [--no-prefetch]\n"
+                     "                    [--no-cache]\n"
+                     "  --no-cache        read experts with the page cache bypassed (implies\n"
+                     "                    --paged --copy) so a run measures the device\n"
                      "                    [--dense-probe CSV] [--dense-probe-every N] [--bake 0|4|8]\n"
                      "  --ctx N           positions to reserve (0 = fit to the model and --ram-gb)\n"
                      "  --ctx-tokens N    repeat the prompt up to N tokens (this is prompt LENGTH,\n"
@@ -246,6 +256,7 @@ int main(int argc, char** argv) {
     o.n_threads = static_cast<u32>(threads > 0 ? threads : 0);
     o.paged = paged;
     o.zero_copy = zero_copy;
+    o.direct_io = direct_io;
     o.slots = static_cast<u32>(slots > 0 ? slots : 0);
     o.evict = evict;
     o.loops = static_cast<u32>(loops > 0 ? loops : 1);

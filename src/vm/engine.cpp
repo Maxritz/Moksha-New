@@ -1144,6 +1144,12 @@ bool Engine::load(const char* path, const EngineOpts& opts, char* err, u64 err_l
         sc.zero_copy = baked ? true : zero_copy;
         sc.n_slots = slots;
         sc.evict = opts.evict;
+        // No-cache reads only mean something on a copied, paged slot.
+        sc.direct = !baked && opts.direct_io && sc.paged && !sc.zero_copy;
+        if (opts.direct_io && !sc.direct) {
+            std::fprintf(stderr,
+                         "direct reads: need --paged and --copy, ignored in this mode\n");
+        }
         if (!store_.init(gguf_, experts_, arena_, sc, err, err_len)) {
             return fail("expert store init failed");
         }

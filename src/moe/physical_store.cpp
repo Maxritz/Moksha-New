@@ -126,12 +126,43 @@ bool PhysicalStore::init(const GgufFile& g, const ExpertIndex& idx, Arena& arena
         if (!hint_) return fail("out of arena for the next-use hint table");
         // A failed open is not fatal: the copy path then stays serial.
         fd_async_ = pal::open_ro_async(g.path());
+        if (cfg_.direct) {
+            // A no-cache read needs its own handle: the flag is per handle, and
+            // the cache-manager handle above must keep its old behaviour.
+            fd_direct_ = pal::open_ro_direct(g.path());
+            if (fd_direct_ < 0) return fail("direct reads: the file cannot be opened uncached");
+            // The staging buffer is per thread, not per pool worker: a worker
+            // index is not unique across nested pool runs, and a shared buffer
+            // showed up as a wrong logit in testing.
+            direct_span_ = align_up(max_part_bytes_) + pal::direct_align() * 2;
+        }
     }
     return true;
 }
 
+i64 PhysicalStore::read_aligned(u32 stage, u8* dst, u64 len, u64 off) {
+    (void)stage;
+    if (fd_direct_ < 0 || direct_span_ == 0 || !dst || len == 0) return -1;
+    const u64 A = pal::direct_align();
+    const u64 first = off & ~(A - 1);
+    const u64 last = (off + len + A - 1) & ~(A - 1);
+    const u64 span = last - first;
+    if (span > direct_span_) return -1;
+    // One buffer per thread: no pool worker shares it with another.
+    thread_local std::vector<u8> tls;
+    if (tls.size() < span + A) tls.resize(static_cast<size_t>(span + A));
+    const uintptr_t base = reinterpret_cast<uintptr_t>(tls.data());
+    const uintptr_t pad = (A - (base % A)) % A;
+    u8* buf = reinterpret_cast<u8*>(base + pad);
+    const i64 got = pal::pread_exact_async(fd_direct_, buf, span, first);
+    if (got != static_cast<i64>(span)) return -1;
+    std::memcpy(dst, buf + (off - first), static_cast<size_t>(len));
+    return static_cast<i64>(len);
+}
+
 PhysicalStore::~PhysicalStore() {
     if (fd_async_ >= 0) pal::close_fd(fd_async_);
+    if (fd_direct_ >= 0) pal::close_fd(fd_direct_);
 }
 
 void PhysicalStore::reset() {
@@ -297,6 +328,9 @@ u8* PhysicalStore::slot_part(u32 slot, u32 part) const {
 }
 
 bool PhysicalStore::load_chunked(u8* dst, u32 layer, u32 expert) {
+    // A chunked read would land on unaligned offsets, which the no-cache handle
+    // refuses; load_into() reads one aligned span per part instead.
+    if (cfg_.direct) return false;
     if (!dst || fd_async_ < 0 || !pool_ || pool_->size() <= 1) return false;
     ChunkLoad c;
     c.fd = fd_async_;
@@ -319,14 +353,15 @@ bool PhysicalStore::load_chunked(u8* dst, u32 layer, u32 expert) {
     return c.failed.load(std::memory_order_relaxed) == 0;
 }
 
-u64 PhysicalStore::load_into(u8* dst, u32 layer, u32 expert, int fd, bool async) {
+u64 PhysicalStore::load_into(u8* dst, u32 layer, u32 expert, int fd, bool async, u32 stage) {
     if (!dst) return 0;
     u64 got_total = 0;
     for (u32 p = 0; p < kExpertParts; ++p) {
         const ExpertExtent& e = idx_->extent(layer, expert, p);
-        const i64 got = async
-                            ? pal::pread_exact_async(fd, dst + part_off_[p], e.bytes, e.file_off)
-                            : pal::pread_exact(fd, dst + part_off_[p], e.bytes, e.file_off);
+        const i64 got = cfg_.direct
+                            ? read_aligned(stage, dst + part_off_[p], e.bytes, e.file_off)
+                            : (async ? pal::pread_exact_async(fd, dst + part_off_[p], e.bytes, e.file_off)
+                                     : pal::pread_exact(fd, dst + part_off_[p], e.bytes, e.file_off));
         if (got < 0 || static_cast<u64>(got) != e.bytes) return got_total;
         got_total += e.bytes;
     }
@@ -358,8 +393,10 @@ const u8* PhysicalStore::acquire(u32 layer, u32 expert, u32 part) {
     const u64 want = idx_->expert_bytes(layer, expert);
     // Chunked across the pool first; the serial read is the fallback, and it
     // overwrites every byte of the slot so a torn chunked attempt cannot leak.
+    const int rfd = cfg_.direct ? fd_direct_ : fd_;
+    const bool rasync = cfg_.direct;  // the no-cache handle is overlapped
     bool ok = dst && load_chunked(dst, layer, expert);
-    if (!ok && dst) ok = load_into(dst, layer, expert, fd_) == want;
+    if (!ok && dst) ok = load_into(dst, layer, expert, rfd, rasync) == want;
     if (!ok) {
         // Never expose a partially loaded slot: fall back to the mapping.
         release_slot(slot);
@@ -404,8 +441,8 @@ void PhysicalStore::prefetch(u32 layer, const u32* experts, u32 n, ThreadPool* p
     // One task per expert across the pool. On Windows the CRT handle serialises
     // those reads, so use the overlapped twin when init() managed to open it;
     // without it the reads still happen, just one at a time.
-    ctx.fd = fd_async_ >= 0 ? fd_async_ : fd_;
-    ctx.async = fd_async_ >= 0;
+    ctx.fd = cfg_.direct ? fd_direct_ : (fd_async_ >= 0 ? fd_async_ : fd_);
+    ctx.async = cfg_.direct || fd_async_ >= 0;
     const u32 limit = std::min<u32>(n, std::min<u32>(free_slots, 512));
     for (u32 i = 0; i < limit; ++i) {
         const u32 expert = experts[i];
@@ -423,11 +460,11 @@ void PhysicalStore::prefetch(u32 layer, const u32* experts, u32 n, ThreadPool* p
     }
     if (ctx.n == 0) return;
 
-    auto task = [](void* raw, u32 index, u32) {
+    auto task = [](void* raw, u32 index, u32 worker) {
         LoadCtx* c = static_cast<LoadCtx*>(raw);
         const LoadCtx::Item& it = c->items[index];
         u8* dst = c->store->slot_part(it.slot, 0);
-        const u64 got = c->store->load_into(dst, it.layer, it.expert, c->fd, c->async);
+        const u64 got = c->store->load_into(dst, it.layer, it.expert, c->fd, c->async, worker);
         if (got != c->store->idx_->expert_bytes(it.layer, it.expert)) {
             c->store->release_slot(it.slot);
             return;

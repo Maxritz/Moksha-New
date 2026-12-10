@@ -104,6 +104,15 @@ void advise_willneed(int fd, u64 off, u64 len) {
 // read is the plain one.
 int open_ro_async(const char* path) { return open_ro(path); }
 
+int open_ro_direct(const char* path) {
+    if (!path) return -1;
+    int fd = ::open(path, O_RDONLY | O_DIRECT | O_CLOEXEC);
+    if (fd < 0) fd = ::open(path, O_RDONLY | O_CLOEXEC);  // no O_DIRECT: cached reads
+    return fd;
+}
+
+u64 direct_align() { return 4096; }
+
 i64 pread_exact_async(int fd, void* buf, u64 len, u64 off) {
     return pread_exact(fd, buf, len, off);
 }
