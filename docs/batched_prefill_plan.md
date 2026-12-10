@@ -224,9 +224,11 @@ Above the cap, fall back to chunked prefill for that prompt.
 
    One thing the gate found: `gemm()`'s batch kernels are not bit-identical to `gemv()` on every
    type and shape. On Qwen3-4B-MoE8 (Q4_K attention weights, `n_embd` 2560) a 34-token chunk moved
-   the prefill logits. So while `prefill_layered()` runs it sets `exact_gemm_`, and `gemm()` then
-   uses the per-token GEMV: slower, but the arithmetic is the per-token path's. The batch kernels
-   stay in use for `forward_batch()`.
+   the prefill logits. So the layered path walks that flag down as a parameter: `prefill_layered()`
+   calls `run_layer_chunk(..., exact=true)`, which passes it to `gemm()`, and `gemm()` then uses the
+   per-token GEMV: slower, but the arithmetic is the per-token path's. The batch kernels stay in use
+   for `forward_batch()`, whose calls leave the flag at its default `false`, so no engine-wide state
+   has to be set or reset.
 
    Gate 1 passed. Qwen3-4B-MoE8-exact-f16, 8 threads, `--paged --copy`, two decode steps, switch
    off then on: 34 tokens and 300 tokens (two chunks) give the same `fingerprint`, `fp_pre`,
@@ -264,7 +266,7 @@ held only for the pass: the vector is swapped out, capacity included, when `pref
 returns, so decode does not carry it. The
 contribution row is one chunk (`lm_contrib_`). Against a 0.97 GiB ring that saves 83.5 GiB of reads
 and 122 s of prefill, the staging is small; against a ring that already holds the model it is pure
-cost. Note the timing win above is with `exact_gemm_` on, so it comes from the reads, not from
+cost. Note the timing win above is with `exact` on, so it comes from the reads, not from
 batched GEMM.
 
 Gate 3 (TTFT at 4K/8K) is still open, so the switch stays off by default.

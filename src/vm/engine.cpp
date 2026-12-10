@@ -2237,13 +2237,13 @@ void Engine::probe_dense_down(u32 layer, u32 position, TensorType type, const vo
 }
 
 void Engine::gemm(TensorType t, const void* w, const f32* x, f32* y, u32 rows, u32 cols,
-                  u32 nt) {
+                  u32 nt, bool exact) {
     if (nt == 0 || rows == 0 || cols == 0) return;
     if (nt == 1) { gemv(t, w, x, y, rows, cols); return; }
-    // Layered prefill (prefill_layered) asks for the per-token GEMV: its batch
-    // kernels are not bit-identical to gemv on every type and shape (Q4_K at
-    // 2560 columns differs), and that path's gate is identical logits.
-    if (exact_gemm_) {
+    // The layered prefill (prefill_layered) asks for the per-token GEMV: its
+    // batch kernels are not bit-identical to gemv on every type and shape (Q4_K
+    // at 2560 columns differs), and that path's gate is identical logits.
+    if (exact) {
         for (u32 i = 0; i < nt; ++i)
             gemv(t, w, x + static_cast<u64>(i) * cols, y + static_cast<u64>(i) * rows, rows, cols);
         return;
@@ -5143,12 +5143,13 @@ bool Engine::forward_inkling(u32 token, u32 pos) {
 // Batched dense FFN: X[nt x n_embd] -> swiglu -> down -> X. Mirrors the dense
 // branch of moe() but token-major. Returns false for non-dense layers.
 bool Engine::forward_batch_dense_ffn(const Layer& L, u32 layer, u32 nt, u32 pos0,
-                                     f32* rows) {
+                                     f32* rows, bool exact) {
     const u32 ff = L.ffn_up.rows;
     const f64 _tg0 = prof_on() ? now_s() : 0.0;
     // Batched gate/up GEMM: bgu_[t] = Wgate * bxb_[t], buu_[t] = Wup * bxb_[t].
-    gemm(L.ffn_up.t, L.ffn_up.p, bxb_, buu_, ff, cfg_.n_embd, nt);
-    if (L.ffn_gate.p) gemm(L.ffn_gate.t, L.ffn_gate.p, bxb_, bgu_, ff, cfg_.n_embd, nt);
+    gemm(L.ffn_up.t, L.ffn_up.p, bxb_, buu_, ff, cfg_.n_embd, nt, exact);
+    if (L.ffn_gate.p)
+        gemm(L.ffn_gate.t, L.ffn_gate.p, bxb_, bgu_, ff, cfg_.n_embd, nt, exact);
     if (prof_on()) g_prof.b_gemm += now_s() - _tg0;
     parallel_tokens_impl([&](u32 t) {
         f32* gu = bgu_ + static_cast<u64>(t) * ff;
@@ -5164,7 +5165,7 @@ bool Engine::forward_batch_dense_ffn(const Layer& L, u32 layer, u32 nt, u32 pos0
     }, nt, pool_);
     // Batched down GEMM.
     const f64 _td0 = prof_on() ? now_s() : 0.0;
-    gemm(L.ffn_down.t, L.ffn_down.p, bact_, bdown_, cfg_.n_embd, ff, nt);
+    gemm(L.ffn_down.t, L.ffn_down.p, bact_, bdown_, cfg_.n_embd, ff, nt, exact);
     if (prof_on()) g_prof.b_gemm += now_s() - _td0;
     for (u32 t = 0; t < nt; ++t) {
         probe_dense_down(layer, pos0 + t, L.ffn_down.t, L.ffn_down.p,
@@ -5401,7 +5402,7 @@ bool Engine::forward_qwen35_batch(const u32* ids, u32 nt, u32 pos0) {
 // `rows`. `rows` is the residual stream for the chunk, not a fixed buffer: the same
 // code serves the per-chunk prefill today and a layer-major pass later, where the
 // whole prompt's rows live in one array.
-bool Engine::run_layer_chunk(u32 l, u32 kv_slot, f32* rows, u32 nt, u32 pos0) {
+bool Engine::run_layer_chunk(u32 l, u32 kv_slot, f32* rows, u32 nt, u32 pos0, bool exact) {
     const u32 hd = cfg_.n_head_dim;
     Layer& L = layers_[l];
     if (l + 1 < cfg_.n_layer) prefetch_layer(l + 1);  // stream next layer's weights
@@ -5412,9 +5413,9 @@ bool Engine::run_layer_chunk(u32 l, u32 kv_slot, f32* rows, u32 nt, u32 pos0) {
         kern::rmsnorm(xb, xt, L.attn_norm, cfg_.n_embd, cfg_.rms_eps);
     }, nt, pool_);
     const f64 _tg0 = prof_on() ? now_s() : 0.0;
-    gemm(L.wq.t, L.wq.p, bxb_, bq_, q_dim_, cfg_.n_embd, nt);
-    gemm(L.wk.t, L.wk.p, bxb_, bk_, kv_dim_, cfg_.n_embd, nt);
-    gemm(L.wv.t, L.wv.p, bxb_, bv_, kv_dim_, cfg_.n_embd, nt);
+    gemm(L.wq.t, L.wq.p, bxb_, bq_, q_dim_, cfg_.n_embd, nt, exact);
+    gemm(L.wk.t, L.wk.p, bxb_, bk_, kv_dim_, cfg_.n_embd, nt, exact);
+    gemm(L.wv.t, L.wv.p, bxb_, bv_, kv_dim_, cfg_.n_embd, nt, exact);
     if (prof_on()) g_prof.b_gemm += now_s() - _tg0;
     const f64 _tt0 = prof_on() ? now_s() : 0.0;
     parallel_tokens_impl([&](u32 t) {
@@ -5447,7 +5448,7 @@ bool Engine::run_layer_chunk(u32 l, u32 kv_slot, f32* rows, u32 nt, u32 pos0) {
     const f64 _ta0 = prof_on() ? now_s() : 0.0;
     attention_batch(kv_slot, pos0, nt, L.attn_sinks);
     if (prof_on()) g_prof.b_attn += now_s() - _ta0;
-    gemm(L.wo.t, L.wo.p, battn_, bproj_, cfg_.n_embd, q_dim_, nt);
+    gemm(L.wo.t, L.wo.p, battn_, bproj_, cfg_.n_embd, q_dim_, nt, exact);
     parallel_tokens_impl([&](u32 t) {
         f32* at = battn_ + static_cast<u64>(t) * q_dim_;
         if (L.attn_sub_norm) kern::rmsnorm(at, at, L.attn_sub_norm, q_dim_, cfg_.rms_eps);
@@ -5459,7 +5460,7 @@ bool Engine::run_layer_chunk(u32 l, u32 kv_slot, f32* rows, u32 nt, u32 pos0) {
                       cfg_.n_embd, cfg_.rms_eps);
     }, nt, pool_);
     if (cfg_.n_expert && !L.has_dense_ffn) return false;  // MoE batch not yet
-    return forward_batch_dense_ffn(L, l, nt, pos0, rows);
+    return forward_batch_dense_ffn(L, l, nt, pos0, rows, exact);
 }
 
 // Batched prefill for the standard dense decoder. Processes nt tokens together:
@@ -5556,12 +5557,10 @@ bool Engine::prefill_layered(const u32* ids, u32 n, char* err, u64 err_len) {
     // buffer through decode.
     auto release_rows = [&]() { std::vector<f32>().swap(lay_rows_); };
     auto fail = [&](const char* msg) {
-        exact_gemm_ = false;
         release_rows();
         if (err && err_len) std::snprintf(err, err_len, "engine: %s", msg);
         return false;
     };
-    exact_gemm_ = true;
     lay_rows_.assign(static_cast<u64>(n) * eN, 0.0f);
     for (u32 t = 0; t < n; ++t) {
         const u8* row = static_cast<const u8*>(tok_embd_.p) +
@@ -5575,7 +5574,8 @@ bool Engine::prefill_layered(const u32* ids, u32 n, char* err, u64 err_len) {
             // Never leave a one-token chunk last: the expert pass needs two.
             if (n - done - nt == 1 && nt > 1) --nt;
             f32* rows = lay_rows_.data() + static_cast<u64>(done) * eN;
-            const bool dense_done = run_layer_chunk(l, l, rows, nt, pos_ + done);
+            // exact = one gemv per token, so every number matches the per-token path.
+            const bool dense_done = run_layer_chunk(l, l, rows, nt, pos_ + done, true);
             if (!routed) {
                 if (!dense_done) return fail("a dense layer did not finish");
             } else if (dense_done) {
@@ -5599,7 +5599,6 @@ bool Engine::prefill_layered(const u32* ids, u32 n, char* err, u64 err_len) {
     kern::rmsnorm(bxb_, lay_rows_.data() + static_cast<u64>(last) * eN, out_norm_, eN,
                   cfg_.rms_eps);
     if (want_logits_) gemv(out_w_.t, out_w_.p, bxb_, logits_, cfg_.n_vocab, eN);
-    exact_gemm_ = false;
     release_rows();
     stats_.tokens += n;
     pos_ += n;

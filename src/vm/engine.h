@@ -296,9 +296,6 @@ class Engine {
     bool prefill_layered_eligible(u32 n, const char** why) const;
     bool prefill_layered(const u32* ids, u32 n, char* err, u64 err_len);
     std::vector<f32> lay_rows_;  // [n * n_embd] whole-prompt residual rows
-    // Set while prefill_layered() runs: gemm() then uses the per-token gemv, whose
-    // arithmetic is the one the per-token path uses. Off everywhere else.
-    bool exact_gemm_ = false;
     bool forward_qwen35_batch(const u32* ids, u32 nt, u32 pos0);
     bool forward_gemma4(u32 token, u32 pos);
     bool gemma4_moe(u32 layer, const f32* attn_out, f32* out);
@@ -344,7 +341,11 @@ class Engine {
     void prefetch_layer(u32 l);
     // Batched GEMM: Y[nt x rows] = W[rows x cols] * X[nt x cols]^T. Uses the
     // token-tiled box kernel for Q8_0; falls back to per-token gemv otherwise.
-    void gemm(TensorType t, const void* w, const f32* x, f32* y, u32 rows, u32 cols, u32 nt);
+    // `exact` asks for one gemv per token instead of the batch kernels: those are
+    // not bit-identical to gemv on every type and shape (Q4_K at 2560 columns
+    // differs), and the layered prefill's gate is identical logits.
+    void gemm(TensorType t, const void* w, const f32* x, f32* y, u32 rows, u32 cols, u32 nt,
+              bool exact = false);
     // Fused multi-expert GEMV: k experts share the input (gate_up) or have their
     // own (down). One parallel job over all experts, expert-interleaved tasks.
     void gemv_gate_up(TensorType tg, TensorType tu, const u8* const* wg, const u8* const* wu,
@@ -362,11 +363,12 @@ class Engine {
                    u32 rows, u32 cols);
     void attention(u32 kv_slot, u32 pos, const f32* sinks);
     void attention_batch(u32 kv_slot, u32 pos0, u32 nt, const f32* sinks);
-    bool forward_batch_dense_ffn(const Layer& L, u32 layer, u32 nt, u32 pos0, f32* rows);
+    bool forward_batch_dense_ffn(const Layer& L, u32 layer, u32 nt, u32 pos0, f32* rows,
+                                 bool exact = false);
     // One layer of a batched chunk over `nt` rows starting at `rows` (the chunk's
     // residual stream). Splitting it out is what lets a caller run every chunk of a
     // layer before moving to the next layer.
-    bool run_layer_chunk(u32 l, u32 kv_slot, f32* rows, u32 nt, u32 pos0);
+    bool run_layer_chunk(u32 l, u32 kv_slot, f32* rows, u32 nt, u32 pos0, bool exact = false);
     void probe_dense_down(u32 layer, u32 position, TensorType type, const void* weights,
                           const f32* input, const f32* dense_output, u32 rows, u32 cols);
     void attention_gemma4(u32 kv_slot, u32 pos, u32 hd, u32 nkv, u32 swa);
