@@ -2592,23 +2592,6 @@ void Engine::release_chunk_experts(u32 layer) {
 bool Engine::moe_batch(u32 layer, u32 nt) {
     Layer& L = layers_[layer];
     const u32 G = expert_group_;
-    {
-        static const bool v = std::getenv("MOKSHA_MOE_BATCH_DEBUG") != nullptr;
-        static bool once = false;
-        if (v && !once) {
-            once = true;
-            std::fprintf(stderr,
-                         "moe_batch L%u G=%u nt=%u ne=%u dense=%d shexp=%d bake=%d dump=%d "
-                         "loops=%u gate=%d bias=%d/%d/%d\n",
-                         layer, G, nt, cfg_.n_expert, static_cast<int>(L.has_dense_ffn),
-                         static_cast<int>(L.has_shexp), static_cast<int>(bake_.active()),
-                         static_cast<int>(!dump_path_.empty()), loops_,
-                         static_cast<int>(cfg_.expert_gating),
-                         static_cast<int>(L.gate_exps_bias.p != nullptr),
-                         static_cast<int>(L.up_exps_bias.p != nullptr),
-                         static_cast<int>(L.down_exps_bias.p != nullptr));
-        }
-    }
     if (G < 2 || nt < 2 || !cfg_.n_expert || L.has_dense_ffn) return false;
     if (bake_.active() || !dump_path_.empty() || loops_ != 1) return false;
     if (cfg_.expert_gating == 3 || L.gate_exps_bias.p || L.up_exps_bias.p || L.down_exps_bias.p)
@@ -2617,23 +2600,6 @@ bool Engine::moe_batch(u32 layer, u32 nt) {
     u32 k = cfg_.n_expert_used ? cfg_.n_expert_used : 1;
     if (k > ne) k = ne;
     if (k > kMaxRoute) return false;
-    const bool dbg = [] {
-        static const bool v = std::getenv("MOKSHA_MOE_BATCH_DEBUG") != nullptr;
-        return v;
-    }();
-    if (dbg) {
-        static bool once = false;
-        if (!once) {
-            once = true;
-            const GgufTensor* a = experts_.tensor(layer, 0);
-            const GgufTensor* b = experts_.tensor(layer, 1);
-            std::fprintf(stderr,
-                         "moe_batch L%u nt=%u ne=%u k=%u tg=%d tu=%d ff=%u eN=%u gate=%d\n", layer,
-                         nt, ne, k, a ? static_cast<int>(a->type) : -1,
-                         b ? static_cast<int>(b->type) : -1, experts_.n_ff_layer(layer),
-                         cfg_.n_embd, static_cast<int>(cfg_.expert_gating));
-        }
-    }
     const GgufTensor* tg_ = experts_.tensor(layer, 0);
     const GgufTensor* tu_ = experts_.tensor(layer, 1);
     const GgufTensor* td_ = experts_.tensor(layer, 2);
@@ -2822,13 +2788,6 @@ bool Engine::moe_batch(u32 layer, u32 nt) {
             }
         }
     }
-    if (std::getenv("MOKSHA_MOE_BATCH_DEBUG"))
-        std::fprintf(stderr, "moe_batch ran L%u nt=%u sel=%u distinct=%u\n", layer, nt, ns,
-                     [&] {
-                         u32 d = 0;
-                         for (u32 e = 0; e < ne; ++e) if (bxcnt_[e + 1] > bxcnt_[e]) ++d;
-                         return d;
-                     }());
     return true;
 }
 
