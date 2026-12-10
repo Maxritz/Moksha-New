@@ -5736,11 +5736,13 @@ bool Engine::prefill(const u32* ids, u32 n, char* err, u64 err_len) {
         telemetry().event("prefill", "tokens", static_cast<f64>(n));
         return true;
     };
-    // Opt-in layer-major path (MOKSHA_PREFILL_LAYER=1). It declines what it cannot
-    // reproduce exactly and the chunked path below then runs, so the switch can
-    // only change the traffic, never the logits.
-    if (const char* lp = std::getenv("MOKSHA_PREFILL_LAYER")) {
-        if (*lp && std::strcmp(lp, "0") != 0) {
+    // Layer-major prefill, the default after gate 3 (MOKSHA_PREFILL_LAYER=0 keeps
+    // the chunked path). It declines what it cannot reproduce exactly and the
+    // chunked path below then runs, so it can only change the traffic, never the
+    // logits.
+    {
+        const char* lp = std::getenv("MOKSHA_PREFILL_LAYER");
+        if (!lp || *lp == 0 || std::strcmp(lp, "0") != 0) {
             const char* why = nullptr;
             if (prefill_layered_eligible(n, &why)) {
                 if (!prefill_layered(ids, n, err, err_len)) {

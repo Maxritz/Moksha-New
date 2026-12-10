@@ -212,7 +212,8 @@ Above the cap, fall back to chunked prefill for that prompt.
    real weights and needs every activation bit-identical; it passes on MiniCPM-V-4.7-35B-A3B
    Q4_K_M (shared expert) and Qwen3-30B-A3B Q2_K, and `ctest` passes.
 3. ~~`prefill_layered(ids, n)`: chunk loop per layer, budget check, env switch
-   `MOKSHA_PREFILL_LAYER=1`, default off until gates 1 to 3 pass.~~ **Done, 2026-12-10.**
+   `MOKSHA_PREFILL_LAYER=1`, default off until gates 1 to 3 pass.~~ **Done, 2026-12-10; on by
+default after gate 3.**
    `prefill_layered()` stages the whole prompt's residual rows in `lay_rows_` (capped at
    `min(512 MiB, budget/4)`; above it the path declines), then runs the layer loop outside and the
    chunk loop inside. Each chunk calls `run_layer_chunk()`, which stops at a routed layer with the
@@ -269,8 +270,28 @@ and 122 s of prefill, the staging is small; against a ring that already holds th
 cost. Note the timing win above is with `exact` on, so it comes from the reads, not from
 batched GEMM.
 
-Gate 3 (TTFT at 4K/8K) is still open, so the switch stays off by default.
-4. Measure, then decide whether the default changes.
+**Gate 3, measured 2026-12-10: TTFT at 4K and 8K.**
+30B Q2_K again, 8 threads, `--paged --copy`, `--steps 0` so the number is prefill only, default
+ring (6144 slots, 11.60 GiB) and a small ring pinned at 512 slots (0.97 GiB). Every pair below
+returned the same `fingerprint`, `fp_pre`, `fpnum`, `fpnum_pre` and `fpout`, so the switch moved
+the time and nothing else.
+
+| prompt | ring | per token (off) | layered (on) | speedup | fingerprint (both) |
+|---|---|---|---|---|---|
+| 4096 | 6144 | 645.434 s | 528.866 s | 1.22x | `770a9e9c56de6218` |
+| 4096 | 512 | 811.288 s | 564.056 s | 1.44x | `770a9e9c56de6218` |
+| 8192 | 6144 | 1979.777 s | 1472.127 s | 1.34x | `5402aaca590c2ac3` |
+| 8192 | 512 | 2102.887 s | 1391.761 s | 1.51x | `5402aaca590c2ac3` |
+
+The 4K and 8K fingerprints differ because they are different prompt lengths, not because of the
+switch. Expert reads at 8K on the 512 ring: off 1,173,863 loads / 1,912,722 MiB, on 21,544 loads /
+35,093 MiB.
+
+**Decision: the layered path is now the default.** It is faster in all four cases, never slower,
+and exact in all of them; the small ring gains most, which is the case this work exists for.
+`MOKSHA_PREFILL_LAYER=0` keeps the chunked path, and a model or prompt the path cannot reproduce
+falls back to it by itself with the reason printed. The cost is the staged rows (32 MiB at 4K,
+128 MiB at 16K) held only during the pass.
 
 ### What it does not fix
 

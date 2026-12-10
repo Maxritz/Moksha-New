@@ -288,7 +288,7 @@ class Engine {
     // Batched prefill for the standard dense decoder (llama/mistral). Returns
     // false if the arch has no batch path (caller falls back to per-token).
     bool forward_batch(const u32* ids, u32 nt, u32 pos0);
-    // Layer-major prefill (MOKSHA_PREFILL_LAYER=1): the layer loop outside, the
+    // Layer-major prefill (default; MOKSHA_PREFILL_LAYER=0 disables): the layer loop outside, the
     // chunk loop inside, so one layer's whole prompt runs before the next layer
     // starts. The routed step goes through moe_layer_major() per chunk; the
     // residual rows for the whole prompt are staged, so the expert pass reads
