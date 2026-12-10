@@ -72,7 +72,7 @@ endif()
 enable_testing()
 foreach(t test_gguf test_tokenizer test_dequant test_gateA test_gateB test_loop test_evict test_kvcompress
           test_batch test_kquant test_logits_ref test_pool_stress test_qwen4_hc
-          test_arch_registry test_pool_util test_type_coverage)
+          test_arch_registry test_pool_util test_type_coverage test_gemv_nt)
   add_executable(${t} tests/${t}.cpp)
   target_include_directories(${t} PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tests)
   target_link_libraries(${t} PRIVATE moksha moksha_internal)
