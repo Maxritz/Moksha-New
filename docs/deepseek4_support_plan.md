@@ -348,6 +348,10 @@ layer, 2.22 GiB each, tensor type 42. The container is defined in the runtime's
 `ds41_vq_fmt.h`. Every value below was read from this file, not copied from the
 runtime's example.
 
+**This file has no `flags`, `mnb` or `cb_off` field.** They belong to the version
+3 payload. A reader that looks for them in version 2 gets codebook bytes as
+numbers (see 8.2), so do not read them at all.
+
 ### 8.1 Container
 
 ```
