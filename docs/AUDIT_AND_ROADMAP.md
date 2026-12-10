@@ -287,6 +287,21 @@ Priority is impact on the *low-RAM / large-model* goal; confidence is separate.
   *Fix:* none. Keep the pool as the queue. Re-run this benchmark before trusting the 12x
   number on other hardware.
 
+Three Windows routes to get model bytes from NVMe towards a device, if a GPU path is ever
+built. None has a target today: `src/` has no GPU code. Checked 2026-12-10.
+
+| Route | Reaches VRAM with no CPU copy | Notes |
+|---|---|---|
+| DirectStorage into a `D3D12_HEAP_FLAG_SHARED` buffer, then import the shared NT handle (`hipImportExternalMemory` or the CUDA equivalent), and share a fence as an external semaphore | Yes | Read-only by design (Microsoft's own README). Works on Windows 10 and 11. Adds a D3D12 device to the process. |
+| `IoRing` batched reads into pinned host memory, then `hipMemcpyAsync` | No, it stages through RAM | `ioringapi.h`, minimum build 22000. It cuts CPU overhead per read, not the drive's cold-read rate. |
+| `hipFile` / `cuFile` (GPUDirect Storage) | Yes | Linux only. NVIDIA states that GDS is not supported on Windows. |
+
+The published DirectStorage figures (11.7 GB/s on an RTX 3060 over a PCIe 3.0 x4 drive) are
+above that link's ceiling, so they are cache-warm and **inferred** to be page-cache reads,
+not device reads. Do not use them as a cold-read target. A cold pass over 128 KiB blocks on
+this box reaches 0.21 GB/s on one thread and stops near 0.4 GB/s past four (table above), and
+DirectStorage cannot lift that figure; it removes the copy and the per-read CPU cost.
+
 The same document set does support one thing Moksha already has. PSR (2610.34721, section
 32.1) routes against a deterministic logical cache so that transfer timing can move only the
 clock, never the selection. That is the `L`/`P` split in this engine, and it is what makes
