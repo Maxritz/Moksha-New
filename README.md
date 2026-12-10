@@ -604,6 +604,18 @@ the win is spent at four tokens. Eight also need more live accumulators than the
 registers hold, which costs more time than the shorter read saves. The 8-wide
 kernels were removed after the measurement, so the setting stays at 1 to 4.
 
+**The shared expert gets the same treatment.** It still ran once per token inside
+the batch path, and a timer around that loop put it at 4.01 / 4.08 s of the 39-40%
+expert step: one seventh of the step and 5.6% of the whole prefill. Its gate/up
+pair and its down matrix now serve the same group of four tokens through the same
+two kernels, which reads each of them once instead of four times. Same setup, 2048
+tokens at `--ram-gb 4`, 16 threads, two runs each: the shared expert falls to
+2.21 / 2.22 s, the expert step to 26.47 / 26.63 s (38.3% / 38.6% of the prefill),
+and the prefill itself from 71.73 / 72.48 s to 68.65 / 69.61 s, 4.2%. The five
+fingerprints are identical. It is not the 4x of the read count: the router GEMV,
+the SwiGLU and the weighted add still run per token, and only the matrix reads
+became shared.
+
 `--loops N` (optionally bounded by `--loop-begin`/`--loop-end`) applies
 weight-tied looping: every layer in the span is executed N times over the same
 weights, which is how looped / Universal-Transformer-style checkpoints are

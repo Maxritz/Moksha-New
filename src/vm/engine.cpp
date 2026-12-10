@@ -2737,28 +2737,60 @@ bool Engine::moe_batch(u32 layer, u32 nt) {
     // Shared expert, if the model has one: per token, after the routed sum, in
     // the same order moe() adds it.
     if (L.has_shexp) {
-        for (u32 t = 0; t < nt; ++t) {
-            const f32* xin = bxb_ + static_cast<u64>(t) * eN;
-            f32 sw = 1.0f;
-            if (L.shexp_router.ok()) {
-                f32 r = 0.0f;
-                gemv(L.shexp_router.t, L.shexp_router.p, xin, &r, 1, eN);
-                sw = 1.0f / (1.0f + std::exp(-r));
+        const u32 sff = L.shexp_up.rows;
+        const u32 S = expert_group_;
+        // The shared expert is one matmul per token, so it gets the routed step's
+        // treatment: one read of its gate/up pair and one of its down matrix per
+        // group of up to four tokens. With group 1 the helpers forward to the
+        // single-token GEMVs, so that setting is still the old path, token for
+        // token, and the parity tests keep comparing something.
+        const u64 nbuf = static_cast<u64>(4) * std::max(ff, sff);
+        bxgu_.resize(nbuf);
+        bxuu_.resize(nbuf);
+        bxact_.resize(nbuf);
+        bxdown_.resize(static_cast<u64>(4) * eN);
+        for (u32 t0 = 0; t0 < nt; t0 += S) {
+            const u32 g = std::min<u32>(S, nt - t0);
+            const f32* xs[4];
+            f32* gu[4];
+            f32* uu[4];
+            f32* ac[4];
+            f32* dn[4];
+            for (u32 j = 0; j < g; ++j) {
+                xs[j] = bxb_ + static_cast<u64>(t0 + j) * eN;
+                gu[j] = bxgu_.data() + static_cast<u64>(j) * sff;
+                uu[j] = bxuu_.data() + static_cast<u64>(j) * sff;
+                ac[j] = bxact_.data() + static_cast<u64>(j) * sff;
+                dn[j] = bxdown_.data() + static_cast<u64>(j) * eN;
             }
-            const u32 sff = L.shexp_up.rows;
-            gemv(L.shexp_up.t, L.shexp_up.p, xin, uu_, sff, eN);
             if (L.shexp_gate.p) {
-                gemv(L.shexp_gate.t, L.shexp_gate.p, xin, gu_, sff, eN);
-                kern::swiglu(act_, gu_, uu_, sff);
+                gemv_gate_up_nt(L.shexp_gate.t, L.shexp_up.t,
+                                static_cast<const u8*>(L.shexp_gate.p),
+                                static_cast<const u8*>(L.shexp_up.p), xs, gu, uu, sff, eN, g);
+                for (u32 j = 0; j < g; ++j) kern::swiglu(ac[j], gu[j], uu[j], sff);
             } else {
-                for (u32 i = 0; i < sff; ++i) {
-                    const f32 v = uu_[i];
-                    act_[i] = v / (1.0f + std::exp(-v));
+                // No gate (relu/sigmoid FFN): the up matrix is the only read, so
+                // batching it buys nothing the GEMVs do not already share.
+                for (u32 j = 0; j < g; ++j) {
+                    gemv(L.shexp_up.t, L.shexp_up.p, xs[j], uu[j], sff, eN);
+                    for (u32 i = 0; i < sff; ++i) {
+                        const f32 v = uu[j][i];
+                        ac[j][i] = v / (1.0f + std::exp(-v));
+                    }
                 }
             }
-            gemv(L.shexp_down.t, L.shexp_down.p, act_, down_, eN, sff);
-            f32* c = bxcontrib_.data() + static_cast<u64>(t) * eN;
-            for (u32 d = 0; d < eN; ++d) c[d] += sw * down_[d];
+            gemv_down_nt(L.shexp_down.t, static_cast<const u8*>(L.shexp_down.p), ac, dn, eN, sff,
+                         g);
+            for (u32 j = 0; j < g; ++j) {
+                f32 sw = 1.0f;
+                if (L.shexp_router.ok()) {
+                    f32 r = 0.0f;
+                    gemv(L.shexp_router.t, L.shexp_router.p, xs[j], &r, 1, eN);
+                    sw = 1.0f / (1.0f + std::exp(-r));
+                }
+                f32* c = bxcontrib_.data() + static_cast<u64>(t0 + j) * eN;
+                for (u32 d = 0; d < eN; ++d) c[d] += sw * dn[j][d];
+            }
         }
     }
 
