@@ -270,6 +270,30 @@ Priority is impact on the *low-RAM / large-model* goal; confidence is separate.
   *Impact:* Regime A cold reads + low-RAM phones. *Fix:* `PrefetchVirtualMemory` +
   `DiscardVirtualMemory`/arena shrink.
 
+- **F10b — Deeper read queues are not a lever here; the pool already saturates the drive.**
+  `physical_store.cpp:308-320` splits an expert copy into 128 KiB chunks and runs one
+  `pread_exact_async` per chunk over the pool, so each chunk costs one submit and one wait.
+  The uGDS paper (2610.30868) reports 12.12x for posting many small reads before waiting
+  (4-8 KiB requests, batch 128). Measured on this box, G: (XPG GAMMIX S70, NVMe), 128 KiB
+  random reads over the 53.5 GiB V4 file, 512 MiB per run, fresh offsets per run, two
+  repeats: one thread 0.21 GB/s both times; 4 threads 0.37 and 0.39; 16 threads 0.32;
+  posting 32 reads then waiting 0.38 both times; batch 64 0.36; batch 128 0.33. A chunk
+  sweep at 4 threads is flat from 32 KiB to 1 MiB (0.33-0.40), and at one thread it rises
+  with request size (0.12 at 32 KiB to 0.37 at 1 MiB).
+  *Impact:* batching gains nothing over the four in-flight reads the pool already issues,
+  so the 12x figure does not transfer to 128 KiB expert reads. That the drive tops out near
+  0.4 GB/s for random reads is a separate problem and worth its own look. The GPU half of
+  uGDS (cuFile, P2P DMA) has no target: `src/` has no GPU code.
+  *Fix:* none. Keep the pool as the queue. Re-run this benchmark before trusting the 12x
+  number on other hardware.
+
+The same document set does support one thing Moksha already has. PSR (2610.34721, section
+32.1) routes against a deterministic logical cache so that transfer timing can move only the
+clock, never the selection. That is the `L`/`P` split in this engine, and it is what makes
+Gate B possible. PSR also measured speculative decoding with block-level expert selection as
+slower than its own predictor on OLMoE, which agrees with the expert-prediction note in
+`docs/SUFFIX_DRAFTER_CANDIDATE.md` section 7.
+
 ### P3 — polish / honesty
 
 - **F11 — Docs describe built features in present tense.** `README:18-31` "Core Architectural
