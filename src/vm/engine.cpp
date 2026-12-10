@@ -2598,7 +2598,8 @@ void Engine::residual_add(f32* branch, u32 n) {
 
 void Engine::logit_scale_apply() {
     const f32 s = cfg_.granite_logit_scale;
-    if (s != 1.0f) kern::vec_scale(logits_, s, cfg_.n_vocab);
+    // HF divides: logits = logits / logits_scaling. The file stores the divisor.
+    if (s != 1.0f) kern::vec_scale(logits_, 1.0f / s, cfg_.n_vocab);
 }
 void Engine::attention(u32 kv_slot, u32 pos, const f32* sinks) {
     AttnCtx c;

@@ -45,7 +45,7 @@ const ArchRequirement kNeeds[] = {
     {"gemma3", "the Gemma 3 block layout"},
     {"phi3", "the Phi-3 block layout (needs the qwen4 pre-tokenizer with ignore_merges)"},
     {"starcoder2", "the StarCoder2 block layout"},
-    {"granite", "the Granite block layout (four scales and scaled residual implemented; still incoherent, needs the reference graph)"},
+    {"granite", "the Granite graph (scales, residual and NORM rope are in; layer-wise logits still differ from the reference)"},
     {"laguna", "the Laguna block layout"},
     {"spark2_5", "the Spark 2.5 block layout"},
     {"dflash", "the DFlash block layout"},
