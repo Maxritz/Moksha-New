@@ -296,6 +296,11 @@ and exact in all of them; the small ring gains most, which is the case this work
 falls back to it by itself with the reason printed. The cost is the staged rows (32 MiB at 4K,
 128 MiB at 16K) held only during the pass.
 
+Checked again after the flip, on models that decline the path: `Opus4.7-GODs.Ghost.Codex.Distill.4B-Q8_0`
+(qwen35, dense) prints `declined: dense model`, and MiniCPM-V-4.7-35B-A3B (qwen35moe) prints
+`declined: qwen35 has its own recurrent batch path`. A 300-token prefill in each case gives the
+same `fingerprint`, `fp_pre`, `fpnum`, `fpnum_pre` and emitted tokens as `MOKSHA_PREFILL_LAYER=0`.
+
 ### What it does not fix
 
 Attention cost, KV size, decode, and the bytes per expert. It only removes the repeat reads of
