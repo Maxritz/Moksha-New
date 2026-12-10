@@ -237,7 +237,7 @@ layer's coefficients by one and still looks plausible.
 The head uses `hc_head_fn` [16384, 4], `hc_head_base` [4] and a one-value
 `hc_head_scale`: only `pre`, with no `post` and no `comb`.
 
-### 7.2 The compressed KV  (answered for V4.1, open for V4)
+### 7.2 The compressed KV  (answered)
 
 Measured from the `Compressor` step in `ds4_ds41_forward.inc` and from
 `cuda/ds41_attn.cuh`. The input is the layer input `xn`, not the attention
