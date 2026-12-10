@@ -2788,6 +2788,7 @@ bool Engine::moe_batch(u32 layer, u32 nt) {
             }
         }
     }
+    ++bx_runs_;
     return true;
 }
 

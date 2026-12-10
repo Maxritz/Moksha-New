@@ -123,6 +123,19 @@ if(MOKSHA_MINICPM_MODEL)
   set_tests_properties(test_logits_minicpm PROPERTIES SKIP_RETURN_CODE 77)
 endif()
 
+# Engine-level check of the grouped prefill expert step: the same prompt through
+# the per-token loop and through moe_batch() must give bit-identical logits. It
+# loads a real Q4_K/Q6_K MoE (the kernels need those types) and only exists when
+# one is configured; otherwise it reports SKIP and exits 77.
+add_executable(test_moe_batch tests/test_moe_batch.cpp)
+target_link_libraries(test_moe_batch PRIVATE moksha moksha_internal)
+if(MOKSHA_MINICPM_MODEL)
+  add_test(NAME test_moe_batch COMMAND test_moe_batch ${MOKSHA_MINICPM_MODEL})
+else()
+  add_test(NAME test_moe_batch COMMAND test_moe_batch)
+endif()
+set_tests_properties(test_moe_batch PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 900)
+
 set(MOKSHA_MOE8_MODEL "" CACHE FILEPATH "Qwen3-4B-MoE8-exact-f16.gguf (exact dense-FFN reformat)")
 if(MOKSHA_MOE8_MODEL)
   set(_moe8_golden "${CMAKE_CURRENT_SOURCE_DIR}/tests/golden/qwen3-4b-instruct-2507-q4km-dense.logits")

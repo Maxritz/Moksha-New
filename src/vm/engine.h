@@ -141,6 +141,16 @@ class Engine {
     //   pin spec:   <path>[:<N>], N = experts to keep per layer (default 8)
     void set_expert_count_path(const char* path) { expert_count_path_ = path ? path : ""; }
     void set_expert_pin(const char* spec) { expert_pin_spec_ = spec ? spec : ""; }
+    // Diagnostic form of MOKSHA_PREFILL_EXPERT_GROUP (1..4). A value set here wins
+    // over the environment. It changes how many times one expert's weights are
+    // read, never the arithmetic, so the logits must stay bit-identical.
+    void set_prefill_expert_group(u32 g) {
+        if (g >= 1 && g <= 4) expert_group_ = g;
+    }
+    // How many prefill chunks moe_batch() served (0 = every token took the
+    // per-token loop). The grouped-path test asserts on this, so a decline cannot
+    // pass an equality check by comparing the fallback against itself.
+    u64 moe_batch_runs() const { return bx_runs_; }
 
     const ModelConfig& config() const { return cfg_; }
     const Tokenizer& tokenizer() const { return tok_; }
@@ -405,6 +415,7 @@ class Engine {
     // (its own buffer, so each token's adds happen in moe()'s order); act/gu/uu
     // hold one group of `expert_group_` tokens.
     u32 expert_group_ = 4;      // tokens per expert weight read (1 = off)
+    u64 bx_runs_ = 0;           // prefill chunks moe_batch() served
     std::vector<u32> bxsel_, bxord_, bxcnt_;
     std::vector<f32> bxw_, bxcontrib_, bxact_, bxgu_, bxuu_, bxdown_;
     std::vector<block_q8_0> bxq_;
