@@ -31,6 +31,7 @@ struct Args {
     int threads = 0;   // 0 = auto (physical cores; 2x for K-quant models)
     bool paged = false;
     bool zero_copy = true;
+    bool direct_io = false;  // --no-cache: read experts past the page cache
     int slots = 0;
     int ctx = 0;
     bool inspect = false;
@@ -67,6 +68,8 @@ void usage() {
         "  --paged            stream experts through slot arena\n"
         "  --slots N          expert slots when paged\n"
         "  --copy             Regime B (copy experts into slots; implies --paged)\n"
+        "  --no-cache         read experts with the page cache bypassed, so a paged\n"
+        "                     run measures the drive (implies --paged --copy)\n"
         "  --ctx N            context length\n"
         "  --loops N          weight-tied loop passes over the loop span (default 1)\n"
         "  --ram-gb N         fit the whole load into N GiB (default: free RAM);\n"
@@ -127,6 +130,11 @@ bool parse(int argc, char** argv, Args& a) {
         } else if (k == "--copy") {
             a.zero_copy = false;
             a.paged = true;  // copy mode only exists while streaming through slots
+        } else if (k == "--no-cache") {
+            // Cache-only: it decides where the bytes come from, never which bytes.
+            a.direct_io = true;
+            a.zero_copy = false;
+            a.paged = true;
         } else if (k == "--warm") {
             a.warm = true;
             a.zero_copy = false;  // warm-up settles experts into slots
@@ -240,6 +248,7 @@ void print_info(moksha::Engine& e) {
     std::printf("  kernels   %s\n", e.kernel_table().isa);
     std::printf("  experts   %s", e.store().paged() ? (e.store().zero_copy() ? "paged/zero-copy" : "paged/copy")
                                                      : "resident/mmio");
+    if (e.store().direct()) std::printf("+no-cache");
     if (e.store().paged() && !e.store().zero_copy()) {
         std::printf(" | slots %u x %.1f MiB | evict %s", e.store().slot_count(),
                     static_cast<double>(e.store().slot_bytes()) / (1024.0 * 1024.0),
@@ -540,6 +549,7 @@ int main(int argc, char** argv) {
     o.n_threads = static_cast<u32>(a.threads > 0 ? a.threads : 0);
     o.paged = a.paged;
     o.zero_copy = a.zero_copy;
+    o.direct_io = a.direct_io;
     o.slots = static_cast<u32>(a.slots > 0 ? a.slots : 0);
     o.n_ctx = static_cast<u32>(a.ctx > 0 ? a.ctx : 0);
     o.telemetry = a.telemetry;
