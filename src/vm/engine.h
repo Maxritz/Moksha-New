@@ -288,6 +288,17 @@ class Engine {
     // Batched prefill for the standard dense decoder (llama/mistral). Returns
     // false if the arch has no batch path (caller falls back to per-token).
     bool forward_batch(const u32* ids, u32 nt, u32 pos0);
+    // Layer-major prefill (MOKSHA_PREFILL_LAYER=1): the layer loop outside, the
+    // chunk loop inside, so one layer's whole prompt runs before the next layer
+    // starts. The routed step goes through moe_layer_major() per chunk; the
+    // residual rows for the whole prompt are staged, so the expert pass reads
+    // each layer's inputs once per chunk instead of per token.
+    bool prefill_layered_eligible(u32 n, const char** why) const;
+    bool prefill_layered(const u32* ids, u32 n, char* err, u64 err_len);
+    std::vector<f32> lay_rows_;  // [n * n_embd] whole-prompt residual rows
+    // Set while prefill_layered() runs: gemm() then uses the per-token gemv, whose
+    // arithmetic is the one the per-token path uses. Off everywhere else.
+    bool exact_gemm_ = false;
     bool forward_qwen35_batch(const u32* ids, u32 nt, u32 pos0);
     bool forward_gemma4(u32 token, u32 pos);
     bool gemma4_moe(u32 layer, const f32* attn_out, f32* out);
@@ -369,9 +380,10 @@ class Engine {
     bool moe_batch(u32 layer, u32 nt);
     // One layer's expert step over n prompt tokens: route them all first, then
     // read each expert once for the tokens that picked it. Reads the ffn inputs
-    // from bxb_ rows and adds the result to x_ rows, like moe_batch(). Declines
-    // anything it cannot reproduce exactly, so the caller can fall back.
-    bool moe_layer_major(u32 layer, u32 n, const char** why = nullptr);
+    // from bxb_ rows and adds the result to `out` rows (x_ when null), like
+    // moe_batch(). Declines anything it cannot reproduce exactly, so the caller
+    // can fall back.
+    bool moe_layer_major(u32 layer, u32 n, const char** why = nullptr, f32* out = nullptr);
     // Scratch for moe_layer_major(). Separate from moe_batch()'s, which is sized
     // to its token group.
     std::vector<u32> lm_sel_, lm_tok_, lm_start_;

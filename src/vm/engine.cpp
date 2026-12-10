@@ -2240,6 +2240,14 @@ void Engine::gemm(TensorType t, const void* w, const f32* x, f32* y, u32 rows, u
                   u32 nt) {
     if (nt == 0 || rows == 0 || cols == 0) return;
     if (nt == 1) { gemv(t, w, x, y, rows, cols); return; }
+    // Layered prefill (prefill_layered) asks for the per-token GEMV: its batch
+    // kernels are not bit-identical to gemv on every type and shape (Q4_K at
+    // 2560 columns differs), and that path's gate is identical logits.
+    if (exact_gemm_) {
+        for (u32 i = 0; i < nt; ++i)
+            gemv(t, w, x + static_cast<u64>(i) * cols, y + static_cast<u64>(i) * rows, rows, cols);
+        return;
+    }
     TraceStage* trace = trace_on() ? &trace_stage(prefilling_) : nullptr;
     const f64 trace_t = trace ? now_s() : 0.0;
     const u64 row_bytes_trace = type_row_bytes(t, cols);
@@ -2898,7 +2906,7 @@ bool Engine::moe_batch(u32 layer, u32 nt) {
 // It declines what it cannot reproduce: a dense layer, a shared expert, per-expert
 // biases, SOFTMAX_WEIGHT gating, the hadamard rotation, a bake, a dump path and a
 // looped span all stay on moe().
-bool Engine::moe_layer_major(u32 layer, u32 n, const char** why) {
+bool Engine::moe_layer_major(u32 layer, u32 n, const char** why, f32* out) {
     auto no = [&](const char* m) {
         if (why) *why = m;
         return false;
@@ -3060,8 +3068,9 @@ bool Engine::moe_layer_major(u32 layer, u32 n, const char** why) {
         }
     }
 
+    f32* xout = out ? out : x_;
     for (u32 t = 0; t < n; ++t) {
-        kern::vec_add(x_ + static_cast<u64>(t) * eN,
+        kern::vec_add(xout + static_cast<u64>(t) * eN,
                       lm_contrib_.data() + static_cast<u64>(t) * eN, eN);
     }
     return true;
@@ -5498,6 +5507,99 @@ bool Engine::forward_batch(const u32* ids, u32 nt, u32 pos0) {
     return true;
 }
 
+// Whether the layer-major prefill can run this prompt. The check is separate from
+// the run so a decline is reported once, with its reason, and the caller can take
+// the chunked path. Every item here is something moe_layer_major() or the chunked
+// layer body cannot reproduce bit for bit.
+bool Engine::prefill_layered_eligible(u32 n, const char** why) const {
+    auto no = [&](const char* m) {
+        if (why) *why = m;
+        return false;
+    };
+    if (cfg_.n_expert == 0) return no("dense model");
+    if (n < 2) return no("prompt shorter than 2 tokens");
+    if (loops_ != 1) return no("looped span");
+    if (cfg_.is_mla || cfg_.is_gemma4 || cfg_.is_nemotron_h || cfg_.is_inkling ||
+        cfg_.is_qwen4exp)
+        return no("arch has no batch path");
+    if (cfg_.is_qwen35) return no("qwen35 has its own recurrent batch path");
+    if (has_hadamard_) return no("hadamard rotation");
+    if (bake_.active()) return no("baked experts");
+    if (!dump_path_.empty()) return no("layer dump active");
+    if (cfg_.expert_gating == 3) return no("softmax-weight gating");
+    for (u32 l = 0; l < cfg_.n_layer; ++l) {
+        const Layer& L = layers_[l];
+        if (L.has_dense_ffn) continue;
+        if (L.gate_exps_bias.p || L.up_exps_bias.p || L.down_exps_bias.p)
+            return no("per-expert bias");
+    }
+    // One f32 residual row per prompt token, staged for the whole pass. The cap
+    // keeps a long prompt from taking memory the decode path needs: above it,
+    // chunked prefill is used instead.
+    const u64 row = static_cast<u64>(cfg_.n_embd) * sizeof(f32);
+    const u64 cap = std::min<u64>(512ull << 20, stats_.budget_bytes / 4);
+    if (static_cast<u64>(n) * row > cap) return no("prompt staging over the 512 MiB cap");
+    return true;
+}
+
+// Layer-major prefill. The layer loop is outside and the chunk loop inside, so
+// every chunk of a layer runs before the next layer starts. Chunks keep position
+// order, so a chunk's attention reads the keys the earlier chunks of this layer
+// wrote. The attention + norm part is run_layer_chunk()'s; it stops at a routed
+// layer with the chunk's ffn inputs already in bxb_, which is exactly what
+// moe_layer_major() reads. The result is added to this chunk's staged rows.
+bool Engine::prefill_layered(const u32* ids, u32 n, char* err, u64 err_len) {
+    const u32 eN = cfg_.n_embd;
+    const u32 B = prefill_batch_max_;
+    auto fail = [&](const char* msg) {
+        exact_gemm_ = false;
+        if (err && err_len) std::snprintf(err, err_len, "engine: %s", msg);
+        return false;
+    };
+    exact_gemm_ = true;
+    lay_rows_.assign(static_cast<u64>(n) * eN, 0.0f);
+    for (u32 t = 0; t < n; ++t) {
+        const u8* row = static_cast<const u8*>(tok_embd_.p) +
+                        static_cast<u64>(ids[t]) * tok_embd_.row_bytes();
+        kern::dequant_row(tok_embd_.t, row, lay_rows_.data() + static_cast<u64>(t) * eN, eN);
+    }
+    for (u32 l = 0; l < cfg_.n_layer; ++l) {
+        const bool routed = !layers_[l].has_dense_ffn;
+        for (u32 done = 0; done < n;) {
+            u32 nt = std::min<u32>(B, n - done);
+            // Never leave a one-token chunk last: the expert pass needs two.
+            if (n - done - nt == 1 && nt > 1) --nt;
+            f32* rows = lay_rows_.data() + static_cast<u64>(done) * eN;
+            const bool dense_done = run_layer_chunk(l, l, rows, nt, pos_ + done);
+            if (!routed) {
+                if (!dense_done) return fail("a dense layer did not finish");
+            } else if (dense_done) {
+                return fail("a routed layer ran a dense FFN");
+            } else {
+                const char* why = nullptr;
+                if (!moe_layer_major(l, nt, &why, rows)) {
+                    if (err && err_len) {
+                        std::snprintf(err, err_len, "engine: layered prefill, layer %u: %s", l,
+                                      why ? why : "expert step declined");
+                    }
+                    return false;
+                }
+            }
+            done += nt;
+        }
+    }
+    // Row 0 of bxb_, not row n-1: bxb_ holds one chunk, and the prompt can be
+    // longer than that.
+    const u32 last = n - 1;
+    kern::rmsnorm(bxb_, lay_rows_.data() + static_cast<u64>(last) * eN, out_norm_, eN,
+                  cfg_.rms_eps);
+    if (want_logits_) gemv(out_w_.t, out_w_.p, bxb_, logits_, cfg_.n_vocab, eN);
+    exact_gemm_ = false;
+    stats_.tokens += n;
+    pos_ += n;
+    return true;
+}
+
 bool Engine::forward(u32 token, u32 pos) {
     if (cfg_.is_mla) return forward_mla(token, pos);
     if (cfg_.is_gemma4) return forward_gemma4(token, pos);
@@ -5617,6 +5719,35 @@ bool Engine::prefill(const u32* ids, u32 n, char* err, u64 err_len) {
     }
     const f64 t0 = now_s();
     prefilling_ = true;
+    auto finish = [&]() {
+        prefilling_ = false;
+        want_logits_ = true;  // generation reads logits again
+        // Settle the prompt's experts into the ring once (the "10 second" step):
+        // decode then round-robins resident experts and only the cold tail hits disk.
+        if (opts_.warm) warm_experts();
+        const f64 elapsed = now_s() - t0;
+        stats_.prefill_s += elapsed;
+        if (trace_on()) trace_stage(true).wall_s += elapsed;
+        telemetry().event("prefill", "tokens", static_cast<f64>(n));
+        return true;
+    };
+    // Opt-in layer-major path (MOKSHA_PREFILL_LAYER=1). It declines what it cannot
+    // reproduce exactly and the chunked path below then runs, so the switch can
+    // only change the traffic, never the logits.
+    if (const char* lp = std::getenv("MOKSHA_PREFILL_LAYER")) {
+        if (*lp && std::strcmp(lp, "0") != 0) {
+            const char* why = nullptr;
+            if (prefill_layered_eligible(n, &why)) {
+                if (!prefill_layered(ids, n, err, err_len)) {
+                    prefilling_ = false;
+                    return false;
+                }
+                return finish();
+            }
+            std::fprintf(stderr, "moksha: layered prefill declined: %s; using chunked prefill\n",
+                         why);
+        }
+    }
     // Batched prefill: process the prompt in chunks of prefill_batch_max_. Each
     // chunk runs forward_batch() (batched QKV/wo GEMM + batched attention + dense
     // FFN). Only the final chunk needs logits. If the arch has no batch path,
@@ -5640,16 +5771,7 @@ bool Engine::prefill(const u32* ids, u32 n, char* err, u64 err_len) {
             }
         }
     }
-    prefilling_ = false;
-    want_logits_ = true;  // generation reads logits again
-    // Settle the prompt's experts into the ring once (the "10 second" step):
-    // decode then round-robins resident experts and only the cold tail hits disk.
-    if (opts_.warm) warm_experts();
-    const f64 elapsed = now_s() - t0;
-    stats_.prefill_s += elapsed;
-    if (trace_on()) trace_stage(true).wall_s += elapsed;
-    telemetry().event("prefill", "tokens", static_cast<f64>(n));
-    return true;
+    return finish();
 }
 
 // Layer-dump probe: statistics of one activation node, so a layer can be

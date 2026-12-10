@@ -211,8 +211,29 @@ Above the cap, fall back to chunked prefill for that prompt.
    `test_moe_layer_major` compares one routed layer over 14 tokens with attention from the
    real weights and needs every activation bit-identical; it passes on MiniCPM-V-4.7-35B-A3B
    Q4_K_M (shared expert) and Qwen3-30B-A3B Q2_K, and `ctest` passes.
-3. `prefill_layered(ids, n)`: chunk loop per layer, budget check, env switch
-   `MOKSHA_PREFILL_LAYER=1`, default off until gates 1 to 3 pass.
+3. ~~`prefill_layered(ids, n)`: chunk loop per layer, budget check, env switch
+   `MOKSHA_PREFILL_LAYER=1`, default off until gates 1 to 3 pass.~~ **Done, 2026-12-10.**
+   `prefill_layered()` stages the whole prompt's residual rows in `lay_rows_` (capped at
+   `min(512 MiB, budget/4)`; above it the path declines), then runs the layer loop outside and the
+   chunk loop inside. Each chunk calls `run_layer_chunk()`, which stops at a routed layer with the
+   chunk's ffn inputs in `bxb_`, and then `moe_layer_major(l, nt, &why, rows)`. Chunk sizes never
+   leave a one-token tail, because the expert pass needs two. It declines dense models, qwen35,
+   MLA, gemma4, nemotron_h, inkling, qwen4exp, a looped span, hadamard, a bake, the dump path,
+   softmax-weight gating and per-expert bias; `moe_layer_major()` declines anything else, and
+   `prefill()` then takes the chunked path with the reason printed.
+
+   One thing the gate found: `gemm()`'s batch kernels are not bit-identical to `gemv()` on every
+   type and shape. On Qwen3-4B-MoE8 (Q4_K attention weights, `n_embd` 2560) a 34-token chunk moved
+   the prefill logits. So while `prefill_layered()` runs it sets `exact_gemm_`, and `gemm()` then
+   uses the per-token GEMV: slower, but the arithmetic is the per-token path's. The batch kernels
+   stay in use for `forward_batch()`.
+
+   Gate 1 passed. Qwen3-4B-MoE8-exact-f16, 8 threads, `--paged --copy`, two decode steps, switch
+   off then on: 34 tokens and 300 tokens (two chunks) give the same `fingerprint`, `fp_pre`,
+   `fpnum`, `fpnum_pre`, `fpout` and emitted tokens. Prefill time fell from 51.2 s to 16.3 s at
+   300 tokens, and from 6.3 s to 2.4 s at 34. `ctest` 26/26. Gates 2 (expert traffic) and 3 (TTFT
+   at 4K/8K) are still open, so the switch stays off by default and the ring still reads one expert
+   pass per (layer, chunk): the traffic win needs `bxb_` sized for the whole prompt, not one chunk.
 4. Measure, then decide whether the default changes.
 
 ### What it does not fix
