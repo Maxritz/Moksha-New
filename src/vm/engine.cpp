@@ -381,6 +381,9 @@ void gemm_task(void* raw, u32 idx, u32) {
     else if (j->t == TensorType::Q4_K)
         kern::box::matmul_q4_K_batch_rows(j->w + static_cast<u64>(r0) * j->row_bytes, j->x, j->y,
                                           r0, nr, j->cols, j->nt, j->rows);
+    else if (j->t == TensorType::Q1_0)
+        kern::avx2::gemm_q1_0(j->w + static_cast<u64>(r0) * j->row_bytes, j->x, j->y,
+                              nr, j->cols, j->nt, r0, j->rows);
     else
         kern::box::matmul_q8_0_batch_rows(j->w + static_cast<u64>(r0) * j->row_bytes, j->x, j->y,
                                           r0, nr, j->cols, j->nt, j->rows);
@@ -2269,13 +2272,14 @@ void Engine::gemm(TensorType t, const void* w, const f32* x, f32* y, u32 rows, u
             m.other_gemm_products += static_cast<u64>(rows) * cols * nt;
         }
     };
-    if (t == TensorType::PTQ1_0 && !kern::table().avx2) {
+    if ((t == TensorType::PTQ1_0 || t == TensorType::Q1_0) && !kern::table().avx2) {
         for (u32 i = 0; i < nt; ++i)
             gemv(t, w, x + static_cast<u64>(i) * cols,
                  y + static_cast<u64>(i) * rows, rows, cols);
         return;
     }
-    if (t == TensorType::Q8_0 || t == TensorType::Q4_K || t == TensorType::PTQ1_0) {
+    if (t == TensorType::Q8_0 || t == TensorType::Q4_K || t == TensorType::PTQ1_0 ||
+        t == TensorType::Q1_0) {
         const u64 row_bytes = type_row_bytes(t, cols);
         const u64 work = static_cast<u64>(rows) * cols * nt;
         if (pool_.size() <= 1 || work < (1ull << 17)) {
@@ -2290,6 +2294,8 @@ void Engine::gemm(TensorType t, const void* w, const f32* x, f32* y, u32 rows, u
             }
             else if (t == TensorType::Q4_K)
                 kern::box::matmul_q4_K_batch(w, x, y, rows, cols, nt);
+            else if (t == TensorType::Q1_0)
+                kern::avx2::gemm_q1_0(w, x, y, rows, cols, nt, 0, rows);
             else
                 kern::box::matmul_q8_0_batch(w, x, y, rows, cols, nt);
             record_gemm_trace();

@@ -582,25 +582,112 @@ MOKSHA_AVX2 void gemv_nvfp4_sparse(const void* w, const f32* x, f32* y, u32 rows
 }
 
 // Q1_0 GEMV: 128 sign bits -> ±d.
+//
+// Every weight of a block is the block scale with its sign flipped, so the
+// eight weights of one sign byte are one XOR against a byte-indexed mask
+// vector. The older loop rebuilt that vector from eight scalar bits per byte
+// (eight shifts, eight stores, an i8 load, two converts and a multiply), which
+// cost about six times the FMA it fed. Same values, same order, so the result
+// is bit-identical; only the unpack is gone.
+namespace {
+struct Q1SignMasks {
+    u32 v[256][8];
+    Q1SignMasks() {
+        for (u32 q = 0; q < 256; ++q)
+            for (u32 k = 0; k < 8; ++k) v[q][k] = ((q >> k) & 1) ? 0x80000000u : 0u;
+    }
+};
+const Q1SignMasks& q1_sign_masks() {
+    static const Q1SignMasks m;
+    return m;
+}
+MOKSHA_AVX2 inline __m256 q1_eight(const __m256 dv, const u8 q, const u32 (*mask)[8]) {
+    return _mm256_xor_ps(
+        dv, _mm256_castsi256_ps(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(mask[q]))));
+}
+}  // namespace
+
+// Four rows per pass. One row is a chain of dependent FMAs (8 weights every
+// four cycles), so a row at a time leaves the FMA ports idle and loads x once
+// per row. Four rows share each x load and keep four chains in flight. Rows are
+// independent, and each row still accumulates in block-then-byte order, so
+// every output is bit-identical to the row-at-a-time version.
 MOKSHA_AVX2 void gemv_q1_0(const void* w, const f32* x, f32* y, u32 rows, u32 cols) {
     const block_q1_0* W = static_cast<const block_q1_0*>(w);
     const u32 nb = cols / QK1_0;
-    for (u32 r = 0; r < rows; ++r) {
+    const u32 (*mask)[8] = q1_sign_masks().v;
+    u32 r = 0;
+    for (; r + 4 <= rows; r += 4) {
+        const block_q1_0* p0 = W + static_cast<u64>(r) * nb;
+        const block_q1_0* p1 = p0 + nb;
+        const block_q1_0* p2 = p1 + nb;
+        const block_q1_0* p3 = p2 + nb;
+        __m256 a0 = _mm256_setzero_ps(), a1 = _mm256_setzero_ps();
+        __m256 a2 = _mm256_setzero_ps(), a3 = _mm256_setzero_ps();
+        for (u32 b = 0; b < nb; ++b) {
+            const __m256 d0 = _mm256_set1_ps(half_to_float(p0[b].d));
+            const __m256 d1 = _mm256_set1_ps(half_to_float(p1[b].d));
+            const __m256 d2 = _mm256_set1_ps(half_to_float(p2[b].d));
+            const __m256 d3 = _mm256_set1_ps(half_to_float(p3[b].d));
+            const f32* xb = x + static_cast<u64>(b) * QK1_0;
+            for (u32 j = 0; j < QK1_0 / 8; ++j) {
+                const __m256 xv = _mm256_loadu_ps(xb + j * 8);
+                a0 = _mm256_fmadd_ps(q1_eight(d0, p0[b].qs[j], mask), xv, a0);
+                a1 = _mm256_fmadd_ps(q1_eight(d1, p1[b].qs[j], mask), xv, a1);
+                a2 = _mm256_fmadd_ps(q1_eight(d2, p2[b].qs[j], mask), xv, a2);
+                a3 = _mm256_fmadd_ps(q1_eight(d3, p3[b].qs[j], mask), xv, a3);
+            }
+        }
+        y[r + 0] = hsum256(a0);
+        y[r + 1] = hsum256(a1);
+        y[r + 2] = hsum256(a2);
+        y[r + 3] = hsum256(a3);
+    }
+    for (; r < rows; ++r) {
         const block_q1_0* row = W + static_cast<u64>(r) * nb;
         __m256 acc = _mm256_setzero_ps();
         for (u32 b = 0; b < nb; ++b) {
             const __m256 dv = _mm256_set1_ps(half_to_float(row[b].d));
             const f32* xb = x + static_cast<u64>(b) * QK1_0;
             for (u32 j = 0; j < QK1_0 / 8; ++j) {
-                const u8 q = row[b].qs[j];
-                i8 sgn8[8];
-                for (u32 k = 0; k < 8; ++k) sgn8[k] = ((q >> k) & 1) ? -1 : 1;
-                __m128i sv = _mm_loadl_epi64(reinterpret_cast<const __m128i*>(sgn8));
-                __m256 v = _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(sv)), dv);
+                const __m256 v = q1_eight(dv, row[b].qs[j], mask);
                 acc = _mm256_fmadd_ps(v, _mm256_loadu_ps(xb + j * 8), acc);
             }
         }
         y[r] = hsum256(acc);
+    }
+}
+
+// Q1_0 GEMM for prefill: four tokens per pass over a weight row. The row is
+// 18 bytes per 128 columns, so it stays in L1; the pass then costs one mask
+// load and four FMAs instead of four separate loads of the same bytes. Each
+// token keeps its own accumulator and the same accumulation order as the GEMV,
+// so every row it writes is bit-identical to that GEMV.
+MOKSHA_AVX2 void gemm_q1_0(const void* w, const f32* x, f32* y, u32 rows, u32 cols,
+                          u32 n_tokens, u32 row0, u32 y_rows) {
+    const block_q1_0* W = static_cast<const block_q1_0*>(w);
+    const u32 nb = cols / QK1_0;
+    const u32 (*mask)[8] = q1_sign_masks().v;
+    for (u32 r = 0; r < rows; ++r) {
+        const block_q1_0* row = W + static_cast<u64>(r) * nb;
+        for (u32 t0 = 0; t0 < n_tokens; t0 += 4) {
+            const u32 tn = std::min<u32>(4, n_tokens - t0);
+            __m256 acc[4] = {_mm256_setzero_ps(), _mm256_setzero_ps(), _mm256_setzero_ps(),
+                             _mm256_setzero_ps()};
+            for (u32 b = 0; b < nb; ++b) {
+                const __m256 dv = _mm256_set1_ps(half_to_float(row[b].d));
+                const f32* xb = x + static_cast<u64>(t0) * cols + static_cast<u64>(b) * QK1_0;
+                for (u32 j = 0; j < QK1_0 / 8; ++j) {
+                    const __m256 v = q1_eight(dv, row[b].qs[j], mask);
+                    const f32* xj = xb + j * 8;
+                    for (u32 q = 0; q < tn; ++q)
+                        acc[q] = _mm256_fmadd_ps(v, _mm256_loadu_ps(xj + static_cast<u64>(q) * cols),
+                                                 acc[q]);
+                }
+            }
+            for (u32 q = 0; q < tn; ++q)
+                y[static_cast<u64>(t0 + q) * y_rows + row0 + r] = hsum256(acc[q]);
+        }
     }
 }
 

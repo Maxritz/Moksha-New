@@ -60,6 +60,8 @@ void gemv_nvfp4(const void* w, const f32* x, f32* y, u32 rows, u32 cols);
 void gemv_nvfp4_sparse(const void* w, const f32* x, f32* y, u32 rows, u32 cols,
                        const u32* nz_idx, const f32* nz_val, u32 nnz);
 void gemv_q1_0(const void* w, const f32* x, f32* y, u32 rows, u32 cols);
+void gemm_q1_0(const void* w, const f32* x, f32* y, u32 rows, u32 cols, u32 n_tokens,
+                  u32 row0, u32 y_rows);
 void gemv_ptq1_0(const void* w, const f32* x, f32* y, u32 rows, u32 cols);
 void gemv_ptq1_0_avx512(const void* w, const f32* x, f32* y, u32 rows, u32 cols);
 void gemv_ptq1_0_avx512_r2(const void* w, const f32* x, f32* y, u32 rows, u32 cols);
