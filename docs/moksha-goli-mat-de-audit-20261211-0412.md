@@ -8,7 +8,7 @@ ledger is at the end; a claim without a command or a file is not a finding.
 
 | ID | sev | file / symbol | requirement | observation | status |
 |---|---|---|---|---|---|
-| A5 | P1 | `src/vm/engine.cpp` hadamard + qwen35 ssm_out | Bonsai 2 must run its fold correctly or refuse | the file declares `prism.hadamard.gdn_v_grouped = 1`; the engine refuses by name. The exact permutation is now known: `ssm_out` input `[hd, n_k, rep]` -> `[hd, rep, n_k]`, hd = 6144/48 = 128, nk = 16, rep = 3, permute before signs and rotation | refuted fix, documented |
+| A5 | P1 | `src/vm/engine.cpp` hadamard + qwen35 ssm_out | Bonsai 2 must run its fold correctly or refuse | **fixed.** Two defects: (1) the folded head rotation was gated on `out_tied_`, so an untied folded head (`output.weight`) was read unrotated; (2) `gdn_v_grouped` was not implemented. Both are in: the head rotates whenever the file is folded, and the ssm_out input is permuted `[hd, n_k, rep]` -> `[hd, rep, n_k]` (hd 128, nk 16, rep 3) before the signs and the rotation. Bonsai 2 now answers `The quick brown fox jumps over the lazy dog.` at 3.3 tok/s | fixed, verified |
 | A6 | P2 | `src/core/types.h` Q2_0 | A group-128 legacy file must not decode as group 64 | no local file to test; guard specified but not written | open, BLOCKED |
 | A7 | P2 | `src/gguf/arch_registry.cpp` MTP | A draft head must not be silently ignored | warning at load; head dropped. Reference layout documented: 15 tensors, `blk.N.nextn.*`, plain Q4_0 | fixed (warning) |
 | B1 | P1 | registry: `granite` | the family must answer coherently | four scales + scaled residual + NORM rope implemented; still incoherent at 9.5 tok/s; logit division corrected (HF divides by `logits_scaling`); refuses by name with that state | open, in tree |

@@ -296,6 +296,7 @@ class Engine {
     // false if the arch has no batch path (caller falls back to per-token).
     bool forward_batch(const u32* ids, u32 nt, u32 pos0);
     void residual_add(f32* branch, u32 n);
+    void gdn_group_permute(f32* x, u32 n);
     void logit_scale_apply();
     // Layer-major prefill (default; MOKSHA_PREFILL_LAYER=0 disables): the layer loop outside, the
     // chunk loop inside, so one layer's whole prompt runs before the next layer
@@ -601,6 +602,7 @@ class Engine {
     f32* ssm_k_ = nullptr;       // [key_dim]
     f32* ssm_v_ = nullptr;       // [value_dim]
     f32* ssm_o_ = nullptr;       // [value_dim]
+    f32* gdn_perm_ = nullptr;    // [value_dim] scratch for gdn_v_grouped
     f32* conv_state_ = nullptr;  // [n_layer * (d_conv-1) * conv_dim]
     f32* ssm_state_ = nullptr;   // [n_layer * num_v * head_v * head_v]
     // Bytes behind the recurrent state, kept so reset() can zero it without

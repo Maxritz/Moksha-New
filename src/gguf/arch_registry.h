@@ -97,6 +97,9 @@ struct ModelConfig {
     bool is_gemma4 = false;
     // granite: four scalars the graph applies outside the weights.
     bool is_granite = false;
+    // prism.hadamard.gdn_v_grouped: the ssm_out input is stored in tiled
+    // value-head order and must be permuted to grouped order before the fold.
+    bool gdn_v_grouped = false;
     f32 granite_attn_scale = 0.0f;  // 0 = 1/sqrt(head_dim)
     f32 granite_embed_scale = 1.0f;
     f32 granite_residual_scale = 1.0f;

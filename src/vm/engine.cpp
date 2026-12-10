@@ -686,14 +686,13 @@ bool Engine::load(const char* path, const EngineOpts& opts, char* err, u64 err_l
 
     // prism.hadamard (Bonsai folded weights): read the activation-rotation params.
     if (gguf_.kv("prism.hadamard.block_size")) {
-        // gdn_v_grouped reorders the value heads of ssm_out before the rotation.
-        // This build has no such permutation, so a file that sets it would run
-        // with permuted inputs and answer with garbage. Refuse instead.
+        // gdn_v_grouped reorders the value heads of ssm_out before the rotation:
+        // tiled [hd, n_k, rep] -> grouped [hd, rep, n_k].
         u32 gdn_grouped = 0;
         if (gguf_.get_u32("prism.hadamard.gdn_v_grouped", &gdn_grouped) && gdn_grouped != 0)
-            return fail("prism.hadamard.gdn_v_grouped needs the grouped GDN value layout, "
-                        "which this build does not implement");
+            cfg_.gdn_v_grouped = true;
         has_hadamard_ = true;
+        if (std::getenv("MOKSHA_NO_FOLD")) has_hadamard_ = false;  // diagnostic: run the file unfolded
         u32 bs = 0;
         if (gguf_.get_u32("prism.hadamard.block_size", &bs)) hadamard_block_ = bs;
         if (const GgufKv* w = gguf_.kv("prism.hadamard.sign_widths")) {
@@ -1110,6 +1109,7 @@ bool Engine::load(const char* path, const EngineOpts& opts, char* err, u64 err_l
         ssm_k_ = arena_.alloc_array<f32>(key_dim);
         ssm_v_ = arena_.alloc_array<f32>(value_dim);
         ssm_o_ = arena_.alloc_array<f32>(value_dim);
+        if (cfg_.gdn_v_grouped) gdn_perm_ = arena_.alloc_array<f32>(value_dim);
         conv_state_bytes_ =
             (u64)cfg_.n_layer * (cfg_.ssm_d_conv - 1) * conv_dim * sizeof(f32);
         ssm_state_bytes_ =
@@ -2613,6 +2613,21 @@ void Engine::logit_scale_apply() {
     // HF divides: logits = logits / logits_scaling. The file stores the divisor.
     if (s != 1.0f) kern::vec_scale(logits_, 1.0f / s, cfg_.n_vocab);
 }
+// prism.hadamard.gdn_v_grouped: the ssm_out input is stored in tiled value-head
+// order [hd, n_k, rep]; the fold was rounded in grouped order [hd, rep, n_k].
+// Grouped entry j = h + hd*(r + rep*k) reads tiled entry h + hd*(k + nk*r).
+void Engine::gdn_group_permute(f32* x, u32 n) {
+    const u32 nv = cfg_.ssm_dt_rank, nk = cfg_.ssm_n_group;
+    if (!gdn_perm_ || nv == 0 || nk == 0 || nv % nk != 0 || n % nv != 0) return;
+    const u32 hd = n / nv, rep = nv / nk;
+    if (rep <= 1) return;
+    for (u32 k = 0; k < nk; ++k)
+        for (u32 r = 0; r < rep; ++r)
+            for (u32 h = 0; h < hd; ++h)
+                gdn_perm_[h + hd * (r + rep * k)] = x[h + hd * (k + nk * r)];
+    std::memcpy(x, gdn_perm_, static_cast<size_t>(n) * sizeof(f32));
+}
+
 void Engine::attention(u32 kv_slot, u32 pos, const f32* sinks) {
     AttnCtx c;
     c.q = q_;
@@ -4023,6 +4038,7 @@ void Engine::qwen35_linear_post(u32 l) {
     gc.eps = eps;
     pool_.run(q35_gate_task, &gc, nv);
     dump_node(pos_, l, "ssm_raw", ssm_o_, value_dim);
+    if (cfg_.gdn_v_grouped) gdn_group_permute(ssm_o_, value_dim);
     if (has_hadamard_) {
         fwht_transform(ssm_o_, value_dim);  // folded ssm_out input
     }
@@ -4124,7 +4140,7 @@ bool Engine::forward_qwen35(u32 token, u32 pos) {
     kern::rmsnorm(xb_, x_, out_norm_, cfg_.n_embd, cfg_.rms_eps);
     dump_node(pos, 0xFFFFFFFFu, "out_norm", xb_, cfg_.n_embd);
     if (trace_on()) trace_stage(prefilling_).final_norm += now_s() - final_t;
-    if (has_hadamard_ && out_tied_) fwht_transform(xb_, cfg_.n_embd);  // tied output head: rotate
+    if (has_hadamard_) fwht_transform(xb_, cfg_.n_embd);  // folded output head: rotate
     if (want_logits_) {
         const f64 head_t = trace_on() ? now_s() : 0.0;
         gemv(out_w_.t, out_w_.p, xb_, logits_, cfg_.n_vocab, cfg_.n_embd);
