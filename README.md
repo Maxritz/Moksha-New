@@ -593,6 +593,13 @@ reproduce exactly (dense FFN, per-expert bias, SOFTMAX_WEIGHT gating, bake, weig
 loops, a dump path) makes it decline, and the per-token loop runs instead.
 `MOKSHA_PREFILL_EXPERT_GROUP` takes 1 to 4.
 
+Eight tokens per read was tried at the same `--ram-gb 4` and the same 2048 tokens,
+two runs each: 71.0 / 72.0 s against 68.7 / 71.1 s for four. The byte counter does
+not fall either, 38 821.4 MiB and 21 780 loads against 38 696.2 MiB and 21 704, so
+the win is spent at four tokens. Eight also need more live accumulators than the
+registers hold, which costs more time than the shorter read saves. The 8-wide
+kernels were removed after the measurement, so the setting stays at 1 to 4.
+
 `--loops N` (optionally bounded by `--loop-begin`/`--loop-end`) applies
 weight-tied looping: every layer in the span is executed N times over the same
 weights, which is how looped / Universal-Transformer-style checkpoints are
