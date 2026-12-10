@@ -175,7 +175,10 @@ folds into one: 4 or 128, with 0 meaning no compression. The sliding window is
 
 V4.1 replaces the three per-expert tensors with one `blk.L.ffn_exps_vq.blob` per
 layer, 2.22 GiB each, tensor type 42. The container is defined in the runtime's
-`ds41_vq_fmt.h`:
+`ds41_vq_fmt.h`. Every value below was read from this file, not copied from the
+runtime's example.
+
+### 8.1 Container
 
 ```
 layer blob:
@@ -185,34 +188,81 @@ layer blob:
 slot 0 = gate (w1), slot 1 = up (w3), slot 2 = down (w2)
 ```
 
-Version 2 payload:
+Measured on `blk.0` and on `blk.14`: magic `DQVL`, **version 2**, layer 0 and
+14, `nexp` 384. The slot table is 384 x 3 u64 = 9,216 bytes, so it ends at byte
+9,232 and the first payload starts there. The first six offsets are 9,232,
+2,074,152, 4,139,072, 6,209,624, 8,274,544 and 10,339,464.
+
+### 8.2 Payload, version 2 (`DQVQ`)
 
 ```
 [u32 'DQVQ'][u16 dim][u16 nc][u32 rows][u32 cols]
-[codebook: nc * dim f16][gains: rows f16][index stream]
+[codebook: nc * dim f16]
+[gains: rows f16]
+[index stream: rows * cols / dim indices, ceil(log2(nc)) bits each, LE]
 value = codebook[index][d] * gain[row]
-index width = ceil(log2(nc)) bits, little-endian bit packing
 ```
 
-Version 3 payload, which the V4.1 file carries:
+Measured on `blk.0`:
 
-```
-[u32 'DQV3'][u16 dim][u16 nc][u32 rows][u32 cols]
-[u32 flags][u32 mnb][u32 cb_off]
-```
+| field | gate (slot 0) | up (slot 1) | down (slot 2) |
+| --- | --- | --- | --- |
+| magic | `DQVQ` | `DQVQ` | `DQVQ` |
+| dim | 8 | 8 | 8 |
+| nc | 2048 | 2048 | 2048 |
+| rows | 2304 | 2304 | 5120 |
+| cols | 5120 | 5120 | 2304 |
+| codebook bytes | 32,768 | 32,768 | 32,768 |
+| gain bytes | 4,608 | 4,608 | 10,240 |
+| indices | 1,474,560 | 1,474,560 | 1,474,560 |
+| index bytes at 11 bits | 2,027,520 | 2,027,520 | 2,027,520 |
+| payload bytes | 2,064,920 | 2,064,920 | 2,070,552 |
 
-In v3 the codebook is hoisted to one per layer, placed right after the blob
-header, and its entries are E4M3 rather than f16. The index is split into a
-fixed 12-bit main stream plus a 1-bit plane. The runtime's measured example is
-`dim 8, nc 8192, rows 2304, cols 5120, flags 3, mnb 12, cb_off 9232`, which is
-the 13-bit build. This file is the 11-bit build, so its real values must be read
-from the blob header before a decoder is written.
+The codebook holds 2048 vectors of 8 f16 values. The first vector of `blk.0`
+slot 0 is 0.2754, -0.3579, -0.3271, -0.2268, -0.9429, -1.3965, -0.2092, 1.0684.
+The first four gains are 0.0206, 0.0253, 0.0216 and 0.0207.
 
-A decoder must therefore do four things: check the `DQVL` magic and the version
-(2 or 3), read `nexp` and the slot table, read each payload header, and expand
-`dim`-wide codebook rows with a per-row gain. The blob count in this file,
-2,380,959,760 elements, is not a multiple of 256, which is why the GGUF reader
-stops with "tensor element count not block aligned" before any of this runs.
+Each payload is 8 bytes longer than its fields: 16 + 32,768 + 4,608 + 2,027,520
+= 2,064,912, and the stride is 2,064,920. The last 8 bytes are zero. Treat them
+as padding.
+
+### 8.3 Index packing
+
+`nc` is 2048, so one index is 11 bits. The stream is little-endian bit packing
+with no per-row reset: index `i` starts at bit `i * 11`, and a 3-byte window
+read at byte `i * 11 / 8`, shifted right by `i * 11 % 8` and masked to 11 bits,
+gives the value. The runtime's reference decoder does exactly this, and it takes
+the width from `nc` rather than from a constant. 1,474,560 indices x 11 bits =
+2,027,520 bytes.
+
+### 8.4 The whole blob
+
+`blk.0` is 2,380,959,776 bytes: 9,232 of header and slot table, then 384
+experts x (2 x 2,064,920 + 2,070,552) = 2,380,950,528, then 16 bytes of tail
+padding to a 32-byte boundary. 11 bits per weight is 1.375, which matches the
+1.39 bits per weight the model card claims.
+
+### 8.5 Version 3
+
+The format also has a version 3 (`DQV3`), which the 13-bit build uses: the
+codebook moves to one per layer in E4M3 right after the blob header, and the
+index splits into a 12-bit main stream plus a 1-bit plane. This file does not
+use it. A decoder must still check the version and refuse an unknown one,
+because a wrong version decodes to fake weights with no error.
+
+### 8.6 What a decoder must do
+
+1. Check `DQVL` and the version, 2 or 3.
+2. Read `nexp` and the slot table at byte 16.
+3. For each of the three slots, read the payload header, the codebook and the
+   gains.
+4. Expand each row as `codebook[index][d] * gain[row]`.
+5. Refuse a blob whose `nexp` is not 384 or whose `dim` is not 8, instead of
+   reading past the end.
+
+The blob's element count, 2,380,959,760, is not a multiple of 256, which is why
+the GGUF reader stops with "tensor element count not block aligned" before any
+of this runs.
 
 ## 9. V4.1: engram
 
@@ -235,18 +285,30 @@ contribution; its own docs say results from it do not represent the model.
 
 ## 10. Work order
 
-1. This document. Done.
-2. `src/gguf/arch_registry.cpp`: a `deepseek4` config branch that reads the keys
-   in section 2, and a `deepseek4-dspark` branch for the draft head. Move the
-   arch from `kNeeds` to `kSupported` only when the forward pass exists, because
-   `tests/test_arch_registry.cpp` keeps the two tables disjoint.
-3. `src/vm/engine.cpp`: `forward_deepseek4`, in this order: hyper-connection
-   mixer, MLA attention with the sink, the two compressors and the indexer, the
-   hash or router selection, the routed and shared expert FFN, then the head
-   mixer. Sections 6 and 7 are the spec and its gaps.
-4. Expert store: map `ffn_gate_exps` / `ffn_up_exps` / `ffn_down_exps` into the
-   existing index and slot store. V4 needs no new reader.
-5. V4.1 only: the vq decoder from section 8, then engram from section 9.
-6. Gates: a synthetic GGUF case for the arch registry, a Python reference for
-   the block (llama.cpp does not support `deepseek4`), and logits fingerprints
-   in the style of `tests/test_logits_minicpm.cpp`.
+Two phases. V4 comes first, because it needs no new container and no engram.
+V4.1 reuses the same block and adds the vq decoder and engram.
+
+### Phase A: V4 Flash
+
+A1. This document. Done.
+A2. `src/gguf/arch_registry.cpp`: a `deepseek4` config branch that reads the keys
+    in section 2. Leave the arch in `kNeeds` until A5 lands, because
+    `tests/test_arch_registry.cpp` keeps the two tables disjoint.
+A3. `src/vm/engine.cpp`: `forward_deepseek4`, in this order: hyper-connection
+    mixer, MLA attention with the sink, the two compressors and the indexer, the
+    hash or router selection, the routed and shared expert FFN, then the head
+    mixer. Sections 6 and 7 are the spec and its gaps.
+A4. Expert store: map `ffn_gate_exps`, `ffn_up_exps` and `ffn_down_exps` into the
+    existing index and slot store. V4 needs no new reader.
+A5. Gates: a synthetic GGUF case for the arch registry, a Python reference for
+    the block (llama.cpp does not support `deepseek4`), and logits fingerprints
+    in the style of `tests/test_logits_minicpm.cpp`.
+A6. Move `deepseek4` from `kNeeds` to `kSupported`.
+
+### Phase B: V4.1 Flash
+
+B1. The vq decoder from section 8, with its own test that decodes one payload
+    and compares it against the runtime's oracle.
+B2. Bind `blk.L.ffn_exps_vq.blob` as the expert source for the same block.
+B3. Engram from section 9, or a no-engram diagnostic first, as the runtime does.
+B4. The `deepseek4-dspark` draft head, after the main model runs.
