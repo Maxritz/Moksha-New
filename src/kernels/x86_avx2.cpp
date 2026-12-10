@@ -691,6 +691,54 @@ MOKSHA_AVX2 void gemm_q1_0(const void* w, const f32* x, f32* y, u32 rows, u32 co
     }
 }
 
+// PQ2_0: the Q2_0 codec at group 128. One byte holds four 2-bit codes; a
+// 256-entry table turns a byte into its four (code - 1) values, so the weight
+// vector is a table load, a convert and one multiply by the block scale.
+namespace {
+struct Pq2Codes {
+    i32 v[256][4];
+    Pq2Codes() {
+        for (u32 q = 0; q < 256; ++q) {
+            v[q][0] = static_cast<i32>(q & 3) - 1;
+            v[q][1] = static_cast<i32>((q >> 2) & 3) - 1;
+            v[q][2] = static_cast<i32>((q >> 4) & 3) - 1;
+            v[q][3] = static_cast<i32>((q >> 6) & 3) - 1;
+        }
+    }
+};
+const Pq2Codes& pq2_codes() {
+    static const Pq2Codes c;
+    return c;
+}
+MOKSHA_AVX2 inline __m256 pq2_eight(const __m256 dv, const u8 q0, const u8 q1,
+                                    const i32 (*t)[4]) {
+    const __m128 c0 = _mm_cvtepi32_ps(
+        _mm_loadu_si128(reinterpret_cast<const __m128i*>(t[q0])));
+    const __m128 c1 = _mm_cvtepi32_ps(
+        _mm_loadu_si128(reinterpret_cast<const __m128i*>(t[q1])));
+    return _mm256_mul_ps(_mm256_set_m128(c1, c0), dv);
+}
+}  // namespace
+
+MOKSHA_AVX2 void gemv_pq2_0(const void* w, const f32* x, f32* y, u32 rows, u32 cols) {
+    const block_pq2_0* W = static_cast<const block_pq2_0*>(w);
+    const u32 nb = cols / 128;
+    const i32 (*t)[4] = pq2_codes().v;
+    for (u32 r = 0; r < rows; ++r) {
+        const block_pq2_0* row = W + static_cast<u64>(r) * nb;
+        __m256 acc = _mm256_setzero_ps();
+        for (u32 b = 0; b < nb; ++b) {
+            const __m256 dv = _mm256_set1_ps(half_to_float(row[b].d));
+            const f32* xb = x + static_cast<u64>(b) * 128;
+            for (u32 j = 0; j < 16; ++j) {
+                const __m256 v = pq2_eight(dv, row[b].qs[2 * j], row[b].qs[2 * j + 1], t);
+                acc = _mm256_fmadd_ps(v, _mm256_loadu_ps(xb + j * 8), acc);
+            }
+        }
+        y[r] = hsum256(acc);
+    }
+}
+
 // PTQ1_0 (Bonsai/Prism) stores five ternary digits per byte. Pack the
 // decoded trits into a tiny dword LUT and use AVX2 gathers to unpack eight
 // source bytes at once. Direct vector FMA avoids scalar dequantization and the

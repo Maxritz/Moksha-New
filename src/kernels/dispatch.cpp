@@ -23,7 +23,7 @@ const KernelTable& table() {
                                 TensorType::Q5_1,  TensorType::Q2_K,  TensorType::Q3_K,
                                 TensorType::Q4_K,  TensorType::Q5_K,  TensorType::Q6_K,
                                 TensorType::IQ4_NL, TensorType::IQ1_S, TensorType::IQ1_M,
-                                TensorType::PTQ1_0};
+                                TensorType::PTQ1_0, TensorType::PQ2_0};
     for (TensorType ty : types) t.gemv[static_cast<u32>(ty)] = scalar_gemv(ty);
 
     t.avx2 = cpu_has(kIsaAvx2) && cpu_has(kIsaFma);
@@ -64,6 +64,7 @@ const KernelTable& table() {
         t.gemv[static_cast<u32>(TensorType::NVFP4)] = avx2::gemv_nvfp4;
         t.gemv[static_cast<u32>(TensorType::Q1_0)] = avx2::gemv_q1_0;
         t.gemv[static_cast<u32>(TensorType::PTQ1_0)] = avx2::gemv_ptq1_0;
+        t.gemv[static_cast<u32>(TensorType::PQ2_0)] = avx2::gemv_pq2_0;
         // AVX-512F path is a non-VNNI PTQ1 specialization; topology_detect has
         // verified full ZMM/opmask state. MOKSHA_FORCE_AVX2=1 keeps an explicit
         // baseline override for controlled comparisons and compatibility checks.

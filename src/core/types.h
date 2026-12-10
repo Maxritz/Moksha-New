@@ -135,6 +135,14 @@ struct block_q2_0 {
 };
 static_assert(sizeof(block_q2_0) == 18, "block_q2_0 layout");
 
+// PQ2_0: 128 elements, 34 bytes. The Q2_0 codec at group 128: one fp16 scale
+// per 128 weights, four 2-bit codes per byte, value (q - 1) * d.
+struct block_pq2_0 {
+    u16 d;
+    u8 qs[128 / 4];
+};
+static_assert(sizeof(block_pq2_0) == 34, "block_pq2_0 layout");
+
 struct block_q5_0 {
     u16 d;        // fp16 scale
     u8 qh[4];     // 32 high bits (bit j = element j, bit j+16 = element j+16)
@@ -397,6 +405,7 @@ enum class TensorType : u32 {
     TQ1_0 = 34,
     TQ2_0 = 35,
     PTQ1_0 = 143,  // Prism/Bonsai ternary, group-128 (qs[24]+qh[2]+f16 d = 28 B)
+    PQ2_0 = 142,   // Prism Q2_0 codec at group 128 (f16 d + 32 B of 2-bit codes = 34 B)
     Unknown = 0xFFFFFFFFu,
 };
 
@@ -435,6 +444,7 @@ inline const char* type_name(TensorType t) {
         case TensorType::Q1_0: return "Q1_0";
         case TensorType::TQ1_0: return "TQ1_0";
         case TensorType::PTQ1_0: return "PTQ1_0";
+        case TensorType::PQ2_0: return "PQ2_0";
         case TensorType::TQ2_0: return "TQ2_0";
         default: return "UNKNOWN";
     }
@@ -475,6 +485,7 @@ inline u32 type_block_elems(TensorType t) {
         case TensorType::TQ1_0: return QK_K;
         case TensorType::TQ2_0: return QK_K;
         case TensorType::PTQ1_0: return 128;
+        case TensorType::PQ2_0: return 128;
         case TensorType::Q2_0: return QK2_0;
         default: return 0;
     }
@@ -515,6 +526,7 @@ inline u32 type_block_bytes(TensorType t) {
         case TensorType::TQ1_0: return 54;
         case TensorType::TQ2_0: return 66;
         case TensorType::PTQ1_0: return 28;
+        case TensorType::PQ2_0: return 34;
         case TensorType::Q2_0: return 18;
         default: return 0;
     }
@@ -536,6 +548,7 @@ inline bool type_supported(TensorType t) {
         case TensorType::Q4_0:
         case TensorType::Q4_1:
         case TensorType::Q2_0:
+        case TensorType::PQ2_0:
         case TensorType::Q5_0:
         case TensorType::Q5_1:
         case TensorType::Q8_0:

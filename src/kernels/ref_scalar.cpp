@@ -441,6 +441,21 @@ void dequant_row(TensorType t, const void* src, f32* dst, u32 n) {
             }
             return;
         }
+        case TensorType::PQ2_0: {
+            const block_pq2_0* b = static_cast<const block_pq2_0*>(src);
+            for (u32 i = 0; i < n / 128; ++i) {
+                const f32 d = half_to_float(b[i].d);
+                f32* y = dst + static_cast<u64>(i) * 128;
+                for (u32 j = 0; j < 32; ++j) {
+                    const u8 q = b[i].qs[j];
+                    y[j * 4 + 0] = (f32(i32(q & 3) - 1)) * d;
+                    y[j * 4 + 1] = (f32(i32((q >> 2) & 3) - 1)) * d;
+                    y[j * 4 + 2] = (f32(i32((q >> 4) & 3) - 1)) * d;
+                    y[j * 4 + 3] = (f32(i32((q >> 6) & 3) - 1)) * d;
+                }
+            }
+            return;
+        }
         case TensorType::TQ2_0: {
             const block_tq2_0* b = static_cast<const block_tq2_0*>(src);
             for (u32 i = 0; i < n / QK_K; ++i) {
@@ -1010,6 +1025,12 @@ void matvec_scalar(TensorType t, const void* w, const f32* x, f32* y, u32 rows, 
                                        [](const block_ptq1_0& b, f32* o) {
                                            dequant_row(TensorType::PTQ1_0, &b, o, 128);
                                        });
+            return;
+        case TensorType::PQ2_0:
+            gemv_generic<block_pq2_0>(w, x, y, rows, cols, 128,
+                                      [](const block_pq2_0& b, f32* o) {
+                                          dequant_row(TensorType::PQ2_0, &b, o, 128);
+                                      });
             return;
         case TensorType::Q4_K:
             gemv_q4_k_scalar(w, x, y, rows, cols);
