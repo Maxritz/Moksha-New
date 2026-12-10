@@ -229,7 +229,8 @@ Measured on `blk.0` and on `blk.14`: magic `DQVL`, **version 2**, layer 0 and
 value = codebook[index][d] * gain[row]
 ```
 
-Measured on `blk.0`:
+Measured on `blk.0` and on `blk.14`. Both carry the same geometry, so one
+table covers both.
 
 | field | gate (slot 0) | up (slot 1) | down (slot 2) |
 | --- | --- | --- | --- |
@@ -244,9 +245,26 @@ Measured on `blk.0`:
 | index bytes at 11 bits | 2,027,520 | 2,027,520 | 2,027,520 |
 | payload bytes | 2,064,920 | 2,064,920 | 2,070,552 |
 
-The codebook holds 2048 vectors of 8 f16 values. The first vector of `blk.0`
-slot 0 is 0.2754, -0.3579, -0.3271, -0.2268, -0.9429, -1.3965, -0.2092, 1.0684.
-The first four gains are 0.0206, 0.0253, 0.0216 and 0.0207.
+In hex, the payload header of both layers reads `dim` 0x0008, `nc` 0x0800,
+`rows` 0x0900 (gate, up) or 0x1400 (down), and `cols` 0x1400 (gate, up) or
+0x0900 (down).
+
+**This file has no `flags`, `mnb` or `cb_off` field.** Those three belong to the
+version 3 payload. A version 2 header is 16 bytes, so the codebook starts at
+byte 16. Reading a version 3 header anyway yields codebook bytes as integers:
+
+| layer | bytes 16 to 28 read as flags, mnb, cb_off |
+| --- | --- |
+| `blk.0` | 3048879208, 3007493436, 3180772235 |
+| `blk.14` | 3146955047, 2922165714, 1016281312 |
+
+Those numbers are not usable. They are the first 12 bytes of the codebook: for
+`blk.0` the six f16 values 0.2754, -0.3579, -0.3271, -0.2268, -0.9429, -1.3965,
+and for `blk.14` -0.6440, -0.9463, -0.3638, -0.0964, 0.6094, 1.1436. A decoder
+for this file must stop the header at 16 bytes.
+
+The codebook holds 2048 vectors of 8 f16 values. The first four gains of
+`blk.0` slot 0 are 0.0206, 0.0253, 0.0216 and 0.0207.
 
 Each payload is 8 bytes longer than its fields: 16 + 32,768 + 4,608 + 2,027,520
 = 2,064,912, and the stride is 2,064,920. The last 8 bytes are zero. Treat them
