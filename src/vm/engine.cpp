@@ -832,6 +832,18 @@ bool Engine::load(const char* path, const EngineOpts& opts, char* err, u64 err_l
     // A model whose experts do not fit the reserve streams by default: resident
     // mode would leave the page cache to thrash, which is slower than a ring. Copy
     // mode, because only that bounds what stays resident.
+    // Weight policy: the engine runs every weight in the quantisation the file
+    // carries. The only place that rewrites weights is `--bake`, which dequantises
+    // a row and re-packs it at a wider width. That is opt-in, and MOKSHA_NO_DEQUANT=1
+    // forbids it outright, so a mixed-precision experiment cannot creep into a run
+    // that is supposed to stay bit-exact on the original quants.
+    if (opts.bake_bits != 0 && std::getenv("MOKSHA_NO_DEQUANT")) {
+        std::snprintf(err, err_len,
+                      "MOKSHA_NO_DEQUANT=1 forbids the load-time re-pack; drop --bake %u and "
+                      "run the file in its original quantisation",
+                      opts.bake_bits);
+        return false;
+    }
     const bool baked_model = !dense && opts.bake_bits != 0;
     bool paged = opts.paged;
     bool zero_copy = opts.zero_copy;
