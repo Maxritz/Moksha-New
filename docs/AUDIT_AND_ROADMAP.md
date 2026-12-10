@@ -346,6 +346,56 @@ is resident after the first pass, so the 655 MiB a token counts as read costs RA
 than RAM, so a real "how much of a token is disk" figure needs a file bigger than 96 GiB, and
 the only two that size are the V4 and V4.1 files this build refuses.
 
+**Ring size, measured 2026-12-10.** Same method (`--paged --copy --no-cache`, 8 threads, 10-token
+prompt, 96 GiB box, 82.9 GiB reported free). A slot costs what the largest expert part in the file
+costs: 1.93 MiB on the 30B Q2_K, 3.69 MiB on `Qwen3-Coder-53B-A3B ... i1-Q4_K_M.gguf` (29.9 GiB,
+10752 slots, 28.6 GiB of expert payload).
+
+| file | ring | ring size | decode | loads / evictions |
+|---|---|---|---|---|
+| 30B Q2_K | 128 | 0.24 GiB | 926 ms | 6897 / 6850 |
+| 30B Q2_K | 256 | 0.48 GiB | 905 ms | 6852 / 6770 |
+| 30B Q2_K | 512 | 0.97 GiB | 570 ms | 4324 / 4171 |
+| 30B Q2_K | 1024 | 1.93 GiB | 263 ms | 2170 / 1882 |
+| 30B Q2_K | 2048 | 3.87 GiB | 161-201 ms | 1528-1665 / 217-351 |
+| 30B Q2_K | 4096 | 7.73 GiB | 200 ms | 1645 / 0 |
+| 30B Q2_K | 6144 (whole model) | 11.60 GiB | 159-198 ms | 1645 / 0 |
+| 53B Q4_K_M | 2048 | 7.38 GiB | 1003 ms | 6233 / 4170 |
+| 53B Q4_K_M | 10752 (whole model) | 38.76 GiB | 481 ms | 4038 / 0 |
+| 53B Q4_K_M, `--ram-gb 16` | 3687 (rule) | 13.29 GiB | 474 ms | 4048 / 346 |
+| 53B Q4_K_M, `--ram-gb 16` | 2048 | 7.38 GiB | 1505 ms | 6233 / 4170 |
+
+Two things read out of it. First, the gain saturates at the working set, not at the model: 30B at
+2048, 4096 and 6144 slots all touch 1645 of 6144 experts on this prompt and all land in 159-201 ms,
+so the 7.7 GiB between 2048 and 6144 buys nothing here, and the spread inside that band is noise.
+The 53B is the opposite case, because 18 tokens touched 4038 of its 10752 experts: 2048 slots miss
+4170 times and the whole-model ring misses none, for 2.1x the speed. A ring smaller than the working
+set pays per token; a ring larger than it pays once, in RAM. Second, the ring's cost is set by the
+biggest expert part in the model, so one slot per (layer, expert) holds 38.8 GiB on the 53B for
+28.6 GiB of weights. The extra 10 GiB is not wasted in principle (a small expert can sit in a big
+slot), but it is RAM that a plain sum of the expert extents would not ask for.
+
+**What the slot budget rule does with that, and whether to change it.** `engine.cpp:1001` sizes an
+unpinned ring as `(budget - dense - kv - scratch) / slot_bytes`, capped at one slot per
+(layer, expert) and at 65535, floor 4. On this box that cap, not RAM, binds: the rule returns the
+whole model for both files above (6144 and 10752 slots, peak RSS 13.3 and 42.3 GiB, against 82.9
+GiB free). The formula earns its keep only when the budget is pinned: at `--ram-gb 16` on the 53B
+it picks 3687 slots and 474 ms/token, where the 2048 ring it replaces gives 1505 ms. So the rule
+should keep its shape. Two guards are worth adding, and neither changes the arithmetic:
+
+- Leave the page cache something. At `--ram-gb 16` on the 53B the rule spends 15.0 of 16.0 GiB
+  (RSS 16.2 GiB with the mapping) on the arena, and the dense weights are mapped, not resident, so
+  every dense read on every token wants page cache the budget no longer has. Hold back
+  `min(2 GiB, 10%)` of the budget before the division. *Inferred:* the cost of the squeezed cache is
+  not measured here, because no file on this box is larger than RAM with `--no-cache` off.
+- Say the target out loud: ring >= working set. The rule cannot know the working set at load, but a
+  log line at load reporting `slots`, `slot_bytes` and the model's (layer, expert) count would make
+  a ring below the model visible, which is the case the user is paying for.
+
+The `avail / 10`, cap-4096 rule in `physical_store.cpp:99-105` is a second, disagreeing formula. It
+only runs when the engine passes `n_slots == 0`, and the engine floors its own choice at 4, so it is
+dead from the engine path and should be removed or replaced with the same expression.
+
 The same document set does support one thing Moksha already has. PSR (2610.34721, section
 32.1) routes against a deterministic logical cache so that transfer timing can move only the
 clock, never the selection. That is the `L`/`P` split in this engine, and it is what makes
