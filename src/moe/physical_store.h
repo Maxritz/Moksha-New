@@ -86,7 +86,7 @@ class PhysicalStore {
     void prefetch(u32 layer, const u32* experts, u32 n, ThreadPool* pool);
     // One call that the no-cache path needs: read `len` bytes at `off` through an
     // aligned staging buffer. Returns the bytes delivered, or -1.
-    i64 read_aligned(u32 stage, u8* dst, u64 len, u64 off);
+    i64 read_aligned(u8* dst, u64 len, u64 off);
     // Declares the experts layer `layer` is about to need. Calls for the same
     // layer accumulate; a new layer replaces the set. Advisory and cache-only:
     // it can change which slots are evicted, never what a forward pass computes.
@@ -129,7 +129,7 @@ class PhysicalStore {
     // goes through pread_exact_async (one event per read), the CRT handle keeps
     // pread_exact, where an event would buy nothing. Both write the same bytes to
     // the same place.
-    u64 load_into(u8* dst, u32 layer, u32 expert, int fd, bool async = false, u32 stage = 0);
+    u64 load_into(u8* dst, u32 layer, u32 expert, int fd, bool async = false);
     // Same bytes, read as 128 KiB chunks across the pool on the overlapped
     // handle. False means "not loaded": the caller falls back to load_into().
     bool load_chunked(u8* dst, u32 layer, u32 expert);

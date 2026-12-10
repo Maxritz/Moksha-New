@@ -5190,7 +5190,6 @@ bool Engine::forward_batch(const u32* ids, u32 nt, u32 pos0) {
     if (cfg_.is_mla || cfg_.is_gemma4 || cfg_.is_nemotron_h || cfg_.is_inkling)
         return false;  // no batch path yet
     if (nt == 0 || nt > prefill_batch_max_ || pos0 + nt > n_ctx_) return false;
-    const u32 hd = cfg_.n_head_dim;
 
     // Token embeddings.
     for (u32 t = 0; t < nt; ++t) {

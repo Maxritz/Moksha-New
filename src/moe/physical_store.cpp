@@ -140,8 +140,7 @@ bool PhysicalStore::init(const GgufFile& g, const ExpertIndex& idx, Arena& arena
     return true;
 }
 
-i64 PhysicalStore::read_aligned(u32 stage, u8* dst, u64 len, u64 off) {
-    (void)stage;
+i64 PhysicalStore::read_aligned(u8* dst, u64 len, u64 off) {
     if (fd_direct_ < 0 || direct_span_ == 0 || !dst || len == 0) return -1;
     const u64 A = pal::direct_align();
     const u64 first = off & ~(A - 1);
@@ -353,13 +352,13 @@ bool PhysicalStore::load_chunked(u8* dst, u32 layer, u32 expert) {
     return c.failed.load(std::memory_order_relaxed) == 0;
 }
 
-u64 PhysicalStore::load_into(u8* dst, u32 layer, u32 expert, int fd, bool async, u32 stage) {
+u64 PhysicalStore::load_into(u8* dst, u32 layer, u32 expert, int fd, bool async) {
     if (!dst) return 0;
     u64 got_total = 0;
     for (u32 p = 0; p < kExpertParts; ++p) {
         const ExpertExtent& e = idx_->extent(layer, expert, p);
         const i64 got = cfg_.direct
-                            ? read_aligned(stage, dst + part_off_[p], e.bytes, e.file_off)
+                            ? read_aligned(dst + part_off_[p], e.bytes, e.file_off)
                             : (async ? pal::pread_exact_async(fd, dst + part_off_[p], e.bytes, e.file_off)
                                      : pal::pread_exact(fd, dst + part_off_[p], e.bytes, e.file_off));
         if (got < 0 || static_cast<u64>(got) != e.bytes) return got_total;
@@ -460,11 +459,11 @@ void PhysicalStore::prefetch(u32 layer, const u32* experts, u32 n, ThreadPool* p
     }
     if (ctx.n == 0) return;
 
-    auto task = [](void* raw, u32 index, u32 worker) {
+    auto task = [](void* raw, u32 index, u32) {
         LoadCtx* c = static_cast<LoadCtx*>(raw);
         const LoadCtx::Item& it = c->items[index];
         u8* dst = c->store->slot_part(it.slot, 0);
-        const u64 got = c->store->load_into(dst, it.layer, it.expert, c->fd, c->async, worker);
+        const u64 got = c->store->load_into(dst, it.layer, it.expert, c->fd, c->async);
         if (got != c->store->idx_->expert_bytes(it.layer, it.expert)) {
             c->store->release_slot(it.slot);
             return;
