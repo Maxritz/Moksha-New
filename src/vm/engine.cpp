@@ -1054,11 +1054,12 @@ bool Engine::load(const char* path, const EngineOpts& opts, char* err, u64 err_l
         ssm_k_ = arena_.alloc_array<f32>(key_dim);
         ssm_v_ = arena_.alloc_array<f32>(value_dim);
         ssm_o_ = arena_.alloc_array<f32>(value_dim);
-        conv_state_ = static_cast<f32*>(arena_.alloc0(
-            (u64)cfg_.n_layer * (cfg_.ssm_d_conv - 1) * conv_dim * sizeof(f32), 64));
-        ssm_state_ = static_cast<f32*>(arena_.alloc0(
-            (u64)cfg_.n_layer * cfg_.ssm_dt_rank * cfg_.ssm_d_state * cfg_.ssm_d_state * sizeof(f32),
-            64));
+        conv_state_bytes_ =
+            (u64)cfg_.n_layer * (cfg_.ssm_d_conv - 1) * conv_dim * sizeof(f32);
+        ssm_state_bytes_ =
+            (u64)cfg_.n_layer * cfg_.ssm_dt_rank * cfg_.ssm_d_state * cfg_.ssm_d_state * sizeof(f32);
+        conv_state_ = static_cast<f32*>(arena_.alloc0(conv_state_bytes_, 64));
+        ssm_state_ = static_cast<f32*>(arena_.alloc0(ssm_state_bytes_, 64));
         if (!qg_full_ || !ssm_qkv_ || !ssm_z_ || !ssm_beta_ || !ssm_alpha_ || !ssm_g_ || !ssm_q_ ||
             !ssm_k_ || !ssm_v_ || !ssm_o_ || !conv_state_ || !ssm_state_)
             return fail("out of arena for qwen35 scratch/state");
@@ -1075,10 +1076,11 @@ bool Engine::load(const char* path, const EngineOpts& opts, char* err, u64 err_l
         nm_zxBCdt_ = arena_.alloc_array<f32>(d_in_proj);
         nm_conv_ = arena_.alloc_array<f32>(conv_dim);
         nm_y_ = arena_.alloc_array<f32>(d_inner);
-        nm_state_ = static_cast<f32*>(arena_.alloc0(
-            (u64)cfg_.n_layer * n_head * d_state * head_v * sizeof(f32), 64));
-        nm_conv_state_ = static_cast<f32*>(arena_.alloc0(
-            (u64)cfg_.n_layer * (cfg_.ssm_d_conv - 1) * conv_dim * sizeof(f32), 64));
+        nm_state_bytes_ = (u64)cfg_.n_layer * n_head * d_state * head_v * sizeof(f32);
+        nm_conv_state_bytes_ =
+            (u64)cfg_.n_layer * (cfg_.ssm_d_conv - 1) * conv_dim * sizeof(f32);
+        nm_state_ = static_cast<f32*>(arena_.alloc0(nm_state_bytes_, 64));
+        nm_conv_state_ = static_cast<f32*>(arena_.alloc0(nm_conv_state_bytes_, 64));
         if (!nm_zxBCdt_ || !nm_conv_ || !nm_y_ || !nm_state_ || !nm_conv_state_)
             return fail("out of arena for nemotron_h scratch/state");
     }
@@ -1338,7 +1340,9 @@ void Engine::unload() {
     qg_full_ = ssm_qkv_ = ssm_z_ = ssm_beta_ = ssm_alpha_ = ssm_g_ = nullptr;
     ssm_q_ = ssm_k_ = ssm_v_ = ssm_o_ = nullptr;
     conv_state_ = ssm_state_ = nullptr;
+    conv_state_bytes_ = ssm_state_bytes_ = 0;
     nm_zxBCdt_ = nm_conv_ = nm_y_ = nm_state_ = nm_conv_state_ = nullptr;
+    nm_state_bytes_ = nm_conv_state_bytes_ = 0;
     ink_stack_ = ink_bank_ = ink_pre_ = ink_hold_ = ink_prev_ = nullptr;
     ink_in_ = ink_mix_ = ink_msgs_ = ink_tmp_ = nullptr;
     ink_rel_ = ink_sink_ = ink_rel_bias_ = nullptr;
@@ -5495,6 +5499,16 @@ void Engine::reset() {
     pred_n_ = 0;
     kv_.reset();
     logical_.reset();
+    // The hybrid recurrent state is part of where the sequence is, not of the
+    // weights: the convolution window and the delta-rule matrices carry the last
+    // pass's tokens. A fresh engine starts them at zero, so reset() must put them
+    // back to zero too, or the next turn in the same process starts from the
+    // previous turn's state and the first prefill is the only honest one.
+    if (conv_state_ && conv_state_bytes_) std::memset(conv_state_, 0, conv_state_bytes_);
+    if (ssm_state_ && ssm_state_bytes_) std::memset(ssm_state_, 0, ssm_state_bytes_);
+    if (nm_state_ && nm_state_bytes_) std::memset(nm_state_, 0, nm_state_bytes_);
+    if (nm_conv_state_ && nm_conv_state_bytes_)
+        std::memset(nm_conv_state_, 0, nm_conv_state_bytes_);
     // The drafter's context rows are keyed to the KV positions it fed, so they
     // have to go with the cache or its proposals would sit at stale positions.
     drafter_.clear_context();

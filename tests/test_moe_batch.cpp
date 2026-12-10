@@ -7,10 +7,12 @@
 // per-token loop (expert group 1) and through a second fresh engine with the
 // grouped path (group 4), and requires every logit to match bit for bit.
 //
-// Two engines, not two prefills of one engine: reset() clears the KV ring and
-// the routing cache but not the hybrid recurrent state (conv_state_, ssm_state_),
-// so a second prefill in one engine starts from the previous pass's state and
-// would differ for a reason that has nothing to do with grouping.
+// Two engines, not two prefills of one engine, because reset() clears the KV
+// ring, the routing cache and (since the qwen35moe norm fix) the hybrid
+// recurrent state: a second prefill in one engine has to reproduce the first
+// exactly, and this test checks that too. If reset() ever stops zeroing
+// conv_state_/ssm_state_, the second pass starts from the first one's conv
+// window and delta matrices and the repeat check fails.
 //
 // The prompt is 14 tokens, so the grouped run forms three full groups and one
 // two-token tail group. The test also counts the chunks moe_batch() served:
@@ -36,11 +38,13 @@ const u32 kIds[] = {1000, 1001, 1002, 1003, 1004, 1005, 1006,
                     1007, 1008, 1009, 1010, 1011, 1012, 1013};
 
 struct Run {
-    std::vector<f32> logits;
-    u64 grouped_chunks = 0;
+    std::vector<f32> logits;   // first prefill
+    std::vector<f32> repeat;   // same prompt again, after reset()
+    u64 grouped_chunks = 0;    // first prefill
+    u64 repeat_chunks = 0;     // second prefill
 };
 
-// One fresh engine, one prefill, the logits of the last position.
+// One fresh engine, two prefills of the same prompt with a reset() between.
 bool run(const char* model, u32 group, Run& out) {
     EngineOpts opts;
     opts.n_threads = 4;
@@ -64,6 +68,37 @@ bool run(const char* model, u32 group, Run& out) {
     }
     out.logits.assign(lg, lg + eng.vocab());
     out.grouped_chunks = eng.moe_batch_runs();
+
+    // Same engine, same prompt, second pass: reset() has to put the position, the
+    // KV ring and the recurrent state back, so this must land on the same logits
+    // as the first pass.
+    eng.reset();
+    if (!eng.prefill(kIds, 14, err, sizeof(err))) {
+        std::printf("prefill failed after reset(): %s\n", err);
+        return false;
+    }
+    const f32* lg2 = eng.logits();
+    if (!lg2) {
+        std::printf("no logits after the second prefill\n");
+        return false;
+    }
+    out.repeat.assign(lg2, lg2 + eng.vocab());
+    out.repeat_chunks = eng.moe_batch_runs() - out.grouped_chunks;
+    return true;
+}
+
+bool same(const std::vector<f32>& a, const std::vector<f32>& b, const char* what) {
+    if (a.size() != b.size()) {
+        std::printf("FAILED: %s: %u logits against %u\n", what, static_cast<unsigned>(a.size()),
+                    static_cast<unsigned>(b.size()));
+        return false;
+    }
+    for (u32 i = 0; i < a.size(); ++i) {
+        if (std::memcmp(&a[i], &b[i], sizeof(f32)) != 0) {
+            std::printf("FAILED: %s: logit %u: %.9g against %.9g\n", what, i, a[i], b[i]);
+            return false;
+        }
+    }
     return true;
 }
 }  // namespace
@@ -95,16 +130,20 @@ int main(int argc, char** argv) {
         return 1;
     }
 
-    for (u32 i = 0; i < plain.logits.size(); ++i) {
-        if (std::memcmp(&plain.logits[i], &grouped.logits[i], sizeof(f32)) != 0) {
-            std::printf("FAILED: logit %u: per-token %.9g grouped %.9g\n", i, plain.logits[i],
-                        grouped.logits[i]);
-            return 1;
-        }
-    }
-    std::printf("%u logits bit-identical, %llu grouped chunks served\n",
+    if (!same(plain.logits, grouped.logits, "per-token against grouped")) return 1;
+    std::printf("ok   %u logits bit-identical, %llu grouped chunks served\n",
                 static_cast<unsigned>(plain.logits.size()),
                 static_cast<unsigned long long>(grouped.grouped_chunks));
+
+    if (!same(plain.logits, plain.repeat, "per-token, prefill repeated after reset()")) return 1;
+    if (!same(grouped.logits, grouped.repeat, "grouped, prefill repeated after reset()")) return 1;
+    if (grouped.repeat_chunks == 0) {
+        std::printf("FAILED: the second prefill served no grouped chunks\n");
+        return 1;
+    }
+    std::printf("ok   prefill repeated after reset() gives the same logits (%llu grouped chunks "
+                "in the second pass)\n",
+                static_cast<unsigned long long>(grouped.repeat_chunks));
     std::printf("PASSED\n");
     return 0;
 }

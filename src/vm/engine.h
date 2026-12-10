@@ -539,12 +539,18 @@ class Engine {
     f32* ssm_o_ = nullptr;       // [value_dim]
     f32* conv_state_ = nullptr;  // [n_layer * (d_conv-1) * conv_dim]
     f32* ssm_state_ = nullptr;   // [n_layer * num_v * head_v * head_v]
+    // Bytes behind the recurrent state, kept so reset() can zero it without
+    // repeating the geometry.
+    u64 conv_state_bytes_ = 0;
+    u64 ssm_state_bytes_ = 0;
     // nemotron_h Mamba2 scratch + state.
     f32* nm_zxBCdt_ = nullptr;   // [d_in_proj = 2*d_inner + 2*n_group*d_state + n_head]
     f32* nm_conv_ = nullptr;     // [conv_dim]
     f32* nm_y_ = nullptr;        // [d_inner]
     f32* nm_state_ = nullptr;    // [n_layer * n_head * d_state * head_v]
     f32* nm_conv_state_ = nullptr;  // [n_layer * (d_conv-1) * conv_dim]
+    u64 nm_state_bytes_ = 0;
+    u64 nm_conv_state_bytes_ = 0;
     // prism.hadamard (Bonsai): folded weights need a blockwise FWHT on activations.
     bool has_hadamard_ = false;
     u32 hadamard_block_ = 512;
