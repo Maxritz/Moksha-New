@@ -359,6 +359,22 @@ wrote an empty file, `--warm` settled 0 experts, and `last_routes()` stayed 0.
 the expert counts. Measured on Qwen3-4B-MoE8, 40 tokens: 289 count lines on both
 paths: `[warm] experts=288` on both; identical `fingerprint`.
 
+**Grouping does not replace the layered pass.** The grouped step (`moe_batch()`,
+`MOKSHA_PREFILL_EXPERT_GROUP`) only takes Q4_K gate/up with Q4_K or Q6_K down, and it is the
+fallback path: the default prefill is the layered one, so one file cannot show both.
+
+- **30B Q2_K**: the grouped step declines on the expert type, so group 4 and group 32 give
+  the same run, the per-token loop. The group setting moves nothing on this file.
+- **Ornith**: a group of 64 cut device reads by only 1.9%. The reads this file waits on are
+  not the ones grouping can merge, so a bigger group does not close the gap.
+- **No file here has both Q4_K experts and a layered-eligible arch.** That is the plain
+  reason the grouped and layered numbers never meet on one model. The Q4_K file of that 30B
+  model would answer it, but the copy here is incomplete (18.6 GB of the 21.1 GB file), so it
+  cannot be loaded.
+
+The expert-group results above are as measured on those two files. No run here put a Q4_K
+expert file on the layered path, because no such file here loads.
+
 Checked again after the flip, on models that decline the path: `Opus4.7-GODs.Ghost.Codex.Distill.4B-Q8_0`
 (qwen35, dense) prints `declined: dense model`, and MiniCPM-V-4.7-35B-A3B (qwen35moe) prints
 `declined: qwen35 has its own recurrent batch path`. A 300-token prefill in each case gives the
