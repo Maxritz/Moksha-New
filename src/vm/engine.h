@@ -413,6 +413,9 @@ class Engine {
     f32* ink_guc_ = nullptr;    // [ink_gate_rank] message-gate hidden row
     u32 ink_stack_n_ = 0;       // block states on the stack right now
     f32* ink_hist_ = nullptr;   // [n_apps * 4 * (taps-1) * n_embd]
+    // Bytes behind ink_hist_, kept so reset() can zero the short-conv history
+    // without repeating the geometry (same reason as conv_state_bytes_).
+    u64 ink_hist_bytes_ = 0;
     f32* g_qkv_ = nullptr;       // [max(q_dim + 2*kv_dim)] fused qkv scratch
     f32* g_tmp_ = nullptr;       // [n_embd] gemma4 router scratch
     u32* sidecar_hot_ = nullptr; // [n_layer * sidecar_n_] hot expert ids

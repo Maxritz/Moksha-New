@@ -1126,8 +1126,8 @@ bool Engine::load(const char* path, const EngineOpts& opts, char* err, u64 err_l
         ink_vbuf_ = arena_.alloc_array<f32>(q_dim_);
         ink_scores_ = arena_.alloc_array<f32>(static_cast<u64>(n_ctx_) * cfg_.n_head);
         const u64 taps = cfg_.ink_conv_taps ? cfg_.ink_conv_taps - 1 : 0;
-        ink_hist_ = static_cast<f32*>(arena_.alloc0(
-            static_cast<u64>(kv_slots_) * 4ull * taps * n * sizeof(f32), 64));
+        ink_hist_bytes_ = static_cast<u64>(kv_slots_) * 4ull * taps * n * sizeof(f32);
+        ink_hist_ = static_cast<f32*>(arena_.alloc0(ink_hist_bytes_, 64));
         if (!ink_stack_ || !ink_bank_ || !ink_pre_ || !ink_hold_ || !ink_prev_ || !ink_in_ ||
             !ink_mix_ || !ink_msgs_ || !ink_tmp_ || !ink_rel_ || !ink_sink_ || !ink_ctx_ ||
             !ink_gate_ || !ink_guc_ || !ink_kbuf_ || !ink_vbuf_ || !ink_scores_ || !ink_hist_)
@@ -1347,6 +1347,7 @@ void Engine::unload() {
     ink_in_ = ink_mix_ = ink_msgs_ = ink_tmp_ = nullptr;
     ink_rel_ = ink_sink_ = ink_rel_bias_ = nullptr;
     ink_ctx_ = ink_gate_ = ink_guc_ = ink_kbuf_ = ink_vbuf_ = ink_scores_ = ink_hist_ = nullptr;
+    ink_hist_bytes_ = 0;
     ink_stack_n_ = 0;
     hadamard_signs_ = nullptr;
     has_hadamard_ = false;
@@ -5540,6 +5541,12 @@ void Engine::reset() {
     if (nm_state_ && nm_state_bytes_) std::memset(nm_state_, 0, nm_state_bytes_);
     if (nm_conv_state_ && nm_conv_state_bytes_)
         std::memset(nm_conv_state_, 0, nm_conv_state_bytes_);
+    // inkling2_loop keeps the last taps-1 rows of four short convolutions per
+    // application in ink_hist_. That is the same kind of state as the window
+    // above: a fresh engine starts it at zero, so a turn after reset() must too.
+    // tests/test_cli_turns found this one: turn two kept turn one's rows and
+    // answered from them (same prompt, different logits).
+    if (ink_hist_ && ink_hist_bytes_) std::memset(ink_hist_, 0, ink_hist_bytes_);
     // The drafter's context rows are keyed to the KV positions it fed, so they
     // have to go with the cache or its proposals would sit at stale positions.
     drafter_.clear_context();
