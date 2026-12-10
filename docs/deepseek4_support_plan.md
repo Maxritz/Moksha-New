@@ -166,10 +166,10 @@ path.
 
 **Hyper-connections replace the plain residual.** Four streams of 4096 are
 carried, so the mixer input is 16384 wide. `hc_*_fn` maps 16384 -> 24, then
-`hc_*_base` is added and `hc_*_scale` applied, and 20 sinkhorn iterations turn
-the 24 numbers into the mixing weights. 24 = 4 streams x 6 is **inferred**; the
-exact split is in the runtime's `core_v41_*.c`. The head has the same mixer with
-4 outputs instead of 24.
+`hc_*_base` is added and `hc_*_scale` applied, and a sinkhorn pass turns the 24
+numbers into the mixing weights. Measured from the runtime: 24 = 2 x 4 + 4 x 4,
+which is four `pre` values, four `post` values and a 4 x 4 `comb` matrix (7.1).
+The head has only the 4 `pre` outputs.
 
 **Routing has two modes.** Layers 0 to 2 are hash layers: `ffn_gate_tid2eid`
 maps the token id to 6 expert ids directly, and there is no router bias. Layers
@@ -187,21 +187,159 @@ the top 512 positions. `compress_ratios` says how many positions each layer
 folds into one: 4 or 128, with 0 meaning no compression. The sliding window is
 128.
 
-## 7. Open questions the runtime source must answer
+## 7. The six questions, answered from the runtime source
 
-1. The hyper-connection arithmetic: how the 24 numbers split into the 4x4
-   mixing matrix, what the 3 scales multiply, and where the sinkhorn iterations
-   sit.
-2. The compressor arithmetic: what the gate multiplies, how the 4 `ape` rows are
-   used, and how a ratio of 4 or 128 folds positions.
-3. The indexer arithmetic: how `indexer.proj` (64 wide) and `indexer.attn_q_b`
-   (8192 = 64 x 128) combine, and how top 512 is taken over compressed blocks.
-4. Layer 42 carries a compressor but `compress_ratios[42]` is 0. Either the
-   array is off by one or the last layer's compressor is unused.
-5. `exp_probs_b.bias` is missing on the three hash layers. Confirm that the hash
-   path has no bias at all.
-6. The `swiglu_clamp_exp` value is 10.0 on every layer, so the clamp is uniform,
-   but confirm whether it applies to the gate, the up, or both.
+The source is the `ds4` engine at `github.com/Baekpica/ds4-dfm-rs`: the forward
+driver `ds4_ds41_forward.inc`, the kernels under `cuda/` and the V4 code in
+`ds4.c`. That engine builds one model at a time and the build I read is V4.1
+(40 layers, 5120 wide), so every answer below is for V4.1 unless a line says
+otherwise. Where the V4 file's shapes differ, the difference is stated and the
+part that stays open is marked.
+
+### 7.1 Hyper-connection arithmetic  (answered)
+
+Measured from `cuda/ds41_hc.cuh`, whose header names the official
+`hc_mixes` / `hc_split_sinkhorn` / `hc_pre` / `hc_post` as the ground truth.
+
+Take the four residual lanes as `hc[4][4096]`, so `flat` is 16384 wide, and
+`mix_hc = 2*hc + hc*hc = 24`.
+
+1. Weightless RMS over the whole row: `inv = 1 / sqrt(mean(flat^2) + rms_eps)`.
+   No weight tensor is used.
+2. `mix = (flat @ hc_fn.T) * inv`. `hc_fn` is [16384, 24]. The RMS factor is
+   applied after the product, and it is a multiply, not a divide per element.
+3. Split with `scale` [3] and `base` [24], indices j and k from 0 to 3:
+   ```
+   pre[k]       = sigmoid(mix[k]     * scale[0] + base[k])   + hc_eps
+   post[k]      = 2 * sigmoid(mix[4+k] * scale[1] + base[4+k])
+   comb[j][k]   = mix[8 + 4j + k] * scale[2] + base[8 + 4j + k]
+   ```
+   So the 24 numbers are 4 `pre`, 4 `post` and 16 `comb`. The guess "4 streams
+   x 6" was wrong.
+4. `comb` starts as a softmax over each row, plus `hc_eps`. Then it is divided by
+   (sum over j + `hc_eps`). Then 19 rounds of (divide by row sum + eps, divide by
+   column sum + eps). With 20 iterations in the file that is 20 column passes
+   and 19 row passes, and every divide carries its own epsilon.
+5. Mix down: `x[d] = bf16(sum_k pre[k] * hc[k][d])`, then the layer norm:
+   `xn[d] = bf16(norm_w[d] * x[d] * inv2)`, where `inv2` is the RMS of `x`.
+6. Mix up: `out[k][d] = bf16(post[k] * y[d] + sum_j comb[j][k] * hc[j][d])`.
+
+The order is measured and is easy to get wrong: the `pre` that mixes down is the
+**previous** hyper-connection's, never the one just computed. A half block
+computes its own `pre`, `post` and `comb`, mixes down with the incoming `pre`,
+runs attention or the MoE, then mixes up. It passes its own `pre` to the next
+half, and the last layer's `ffn` half passes its `pre` to the head. The engine
+warns that using the fresh `pre` instead does not fail, it only shifts every
+layer's coefficients by one and still looks plausible.
+
+The head uses `hc_head_fn` [16384, 4], `hc_head_base` [4] and a one-value
+`hc_head_scale`: only `pre`, with no `post` and no `comb`.
+
+### 7.2 The compressed KV  (answered for V4.1, open for V4)
+
+Measured from the `Compressor` step in `ds4_ds41_forward.inc` and from
+`cuda/ds41_attn.cuh`. The input is the layer input `xn`, not the attention
+output.
+
+- ratio 0: no compressor runs. The layer attends to its 128-token window only.
+- ratio 1: `latent = rms_norm(kv_proj(x))`. No gate and no pooling.
+- ratio r above 1: keep tokens until a group of r is complete. For each channel
+  d, `w[t] = softmax over the r tokens of sc[t][d]`, and
+  `pooled[d] = bf16(sum_t w[t] * kv[t][d])`. The softmax runs over the group and
+  per channel; it is not one weight per token. Then
+  `latent = rms_norm(pooled)` with `attn_compressor_norm`.
+- The group takes the position of its first token. RoPE runs on the latent at
+  that position with `scale = ratio`, and it uses `compress_rope_freq_base`
+  (160000) with the YaRN settings, not the window's 10000 base.
+- A layer that is also an index source builds the index key from the same
+  latent: `k = rms_norm(indexer.wk @ latent)` (512 -> 128), RoPE at the same
+  position and scale, then fp4.
+
+The V4 file does not have that shape. Measured in it: `attn_compressor_kv` and
+`attn_compressor_gate` are 4096 -> 1024, but `attn_compressor_norm` is 512 wide,
+and each layer also carries `attn_compressor_ape` [1024, 4]. The index key comes
+from `indexer_compressor_kv` / `_gate` (4096 -> 256) with a 128-wide norm and an
+`ape` [256, 4], in place of `indexer.wk` and `indexer.k_norm`.
+
+So each V4 projection is exactly twice as wide as its norm, and there are four
+`ape` rows. **The role of the second half and of `ape` is still open.** Two
+readings fit the widths, both **inferred**: (a) the projection emits a key half
+and a value half of equal width, and the norm covers one half; (b) the second
+half is a second latent, and `ape` [dim, 4] tags the slot inside a group of four.
+The ratio-128 layers also carry a 4-row `ape`, which fits neither reading, so a
+port must settle this against the official V4 code before it can be correct.
+
+### 7.3 The indexer  (answered)
+
+Measured from the index source step in `ds4_ds41_forward.inc` and
+`cuda/ds41_indexer.cuh`.
+
+- `q = indexer.attn_q_b @ q_lora_norm(x)`, which is 64 heads of 128 (8192 wide,
+  the same in V4), then RoPE, then a fake fp4 quantisation with block 32.
+- `w = round_bf16(indexer.proj @ x)`, 64 values, scaled by
+  `1/sqrt(128) / sqrt(64)`, one weight per head.
+- The score of a compressed group for one query is the sum over heads of
+  `w[h] * max(q[h] . k[h], 0)`. The clamp at zero is applied before the sum, and
+  the two 1/sqrt factors are folded into `w`.
+- A query sees only the groups that end at or before it, and takes the
+  `min(512, visible groups)` best. That is `indexer.top_k` = 512.
+- V4.1 only: the candidate-source layer first keeps 2048 blocks of 8 groups, and
+  later index sources score only that list. The V4 file has no
+  `candidate_*` metadata key, so V4 has no block stage (**inferred** from the
+  absence).
+- The keys are not this layer's. They come from the KV source layer's key cache,
+  so a non-source index layer reads its source's cache.
+
+V4 has no `*_source_layers` metadata key either (68 keys, none match). A V4 port
+must build the map from layer to source itself, and the tensors are the only
+evidence: compressors on layers 2 to 42, indexers on the even layers 2 to 42.
+**Which layer shares which source is open.**
+
+### 7.4 Layer 42  (answered)
+
+`compress_ratios` in the V4 file has **44** entries for 43 layers:
+`[0, 0, 4, 128, 4, 128, ... , 4, 128, 4, 0]`. The ratio of layer `il` is
+`ratios[il]`, so layer 42 is 4 and the 44th entry is a spare that is never read.
+Layer 42 therefore compresses, and its compressor tensors are live. The array is
+not off by one; it has one extra value at the end.
+
+The runtime reads the same way: `ds4_layer_compress_ratio(il)` returns
+`ratios[il]`, and it treats a KV source layer with ratio 0 as an error, so ratio
+0 means "window only" and never "no ratio".
+
+### 7.5 The hash layers have no bias  (answered)
+
+Measured in `ds4.c` (`layer_hash_selected_experts`,
+`layer_hash_router_weights_one`) and in the V4 file.
+
+- The ids come straight from the table: `sel[i] = ffn_gate_tid2eid[token][i]`,
+  six entries, I32.
+- The weights still come from the router:
+  `probs = sqrt(softplus(ffn_gate_inp @ x))`, read at the six selected ids,
+  divided by their sum (with a 6.1e-5 floor) and multiplied by
+  `expert_weights_scale`, which is 1.5 in the V4 file. The softplus uses the
+  torch threshold 20: `z` above 20 is returned as `z`.
+- The bias only moves the score used to **select** experts: the router takes
+  `topk(probs + bias)`, and the weight is `probs` alone. A hash layer does not
+  select, so it needs no bias. Its absence on layers 0 to 2 is correct and not a
+  missing tensor.
+
+### 7.6 The SwiGLU clamp hits both inputs, differently  (answered)
+
+Measured in the SwiGLU kernel header and entry in `cuda/ds41_router.cuh`, and
+the same in the reference `DeepseekV41SwiGLU`:
+
+```
+up   = clamp(up, -limit, +limit)   # both directions
+gate = min(gate, limit)            # upper side only
+h    = bf16(silu(gate) * up)
+```
+
+The limit is `deepseek4.swiglu_clamp_exp`, a per-layer float array. In the V4
+file it has 43 entries and all of them are 10.0. The runtime refuses an array
+shorter than the layer count and compares every entry with one constant, so a
+port may treat the clamp as uniform for this file, but it must still read the
+array. The clamp applies to the routed experts and to the shared expert both.
 
 ## 8. V4.1: the vq expert blob
 
