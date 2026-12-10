@@ -33,6 +33,16 @@ struct Spec {
     u32 top_k = 2;
     u32 ctx = 128;
     TensorType expert_type = TensorType::Q8_0;
+    // Down projection may use its own type (a Q4_K_M file is Q4_K gate/up with a
+    // Q6_K down). Unknown = same as expert_type.
+    TensorType down_type = TensorType::Unknown;
+    // Gated DeltaNet geometry, used when arch is a qwen35 family name. Every
+    // layer is emitted as a recurrent block (full_attention_interval sits past
+    // the last block), which needs the SSM tensors but no attention head layout.
+    u32 ssm_d_state = 16;
+    u32 ssm_n_group = 4;
+    u32 ssm_d_conv = 4;
+    u32 ssm_dt_rank = 4;
     const char* arch = "qwen3moe";
 };
 
@@ -130,6 +140,43 @@ inline std::vector<u8> quantize_rows(const std::vector<f32>& src, u32 rows, u32 
         }
         return out;
     }
+    // Q4_K / Q6_K blocks are filled with deterministic code bytes behind a fixed
+    // scale instead of a real quantiser. Any byte pattern is a legal block, the
+    // values stay finite and small, and a test that compares two code paths over
+    // the same file does not care what the weights mean.
+    if (t == TensorType::Q4_K) {
+        const u32 nb = cols / moksha::QK_K;
+        out.resize(static_cast<size_t>(rows) * nb * sizeof(moksha::block_q4_K));
+        Rng rng;
+        for (u32 r = 0; r < rows; ++r) {
+            auto* dst = reinterpret_cast<moksha::block_q4_K*>(out.data()) +
+                        static_cast<size_t>(r) * nb;
+            for (u32 b = 0; b < nb; ++b) {
+                dst[b].d = moksha::float_to_half(0.01f);
+                dst[b].dmin = moksha::float_to_half(0.005f);
+                for (auto& s : dst[b].scales) s = static_cast<u8>(rng.next() & 0xFF);
+                for (auto& q : dst[b].qs) q = static_cast<u8>(rng.next() & 0xFF);
+            }
+        }
+        return out;
+    }
+    if (t == TensorType::Q6_K) {
+        const u32 nb = cols / moksha::QK_K;
+        out.resize(static_cast<size_t>(rows) * nb * sizeof(moksha::block_q6_K));
+        Rng rng;
+        for (u32 r = 0; r < rows; ++r) {
+            auto* dst = reinterpret_cast<moksha::block_q6_K*>(out.data()) +
+                        static_cast<size_t>(r) * nb;
+            for (u32 b = 0; b < nb; ++b) {
+                dst[b].d = moksha::float_to_half(0.01f);
+                for (auto& q : dst[b].ql) q = static_cast<u8>(rng.next() & 0xFF);
+                for (auto& q : dst[b].qh) q = static_cast<u8>(rng.next() & 0xFF);
+                for (auto& s : dst[b].scales)
+                    s = static_cast<moksha::i8>(static_cast<int>(rng.next() % 41) - 20);
+            }
+        }
+        return out;
+    }
     return out;
 }
 
@@ -163,6 +210,12 @@ inline bool write_model(const char* path, const Spec& spec, char* err, u64 err_l
     };
     if (spec.n_embd % spec.n_head != 0) return fail("embd not divisible by heads");
     if (spec.n_embd % 32 != 0 || spec.n_ff % 32 != 0) return fail("dims must be 32-aligned");
+    const TensorType dt =
+        spec.down_type == TensorType::Unknown ? spec.expert_type : spec.down_type;
+    const auto kquant = [](TensorType t) { return t == TensorType::Q4_K || t == TensorType::Q6_K; };
+    if ((kquant(spec.expert_type) || kquant(dt)) &&
+        (spec.n_embd % moksha::QK_K != 0 || spec.n_ff % moksha::QK_K != 0))
+        return fail("Q4_K/Q6_K experts need 256-aligned embd and ffn width");
 
     // --- vocabulary: 256 byte tokens + merges + special -----------------------
     u32 cs[256];
@@ -228,6 +281,15 @@ inline bool write_model(const char* path, const Spec& spec, char* err, u64 err_l
     kv_f32(arch + ".rope.freq_base", 10000.0f);
     kv_f32(arch + ".attention.layer_norm_rms_epsilon", 1e-5f);
     kv_bool(arch + ".expert_weights_norm", true);
+    const bool qwen = arch.rfind("qwen35", 0) == 0;
+    if (qwen) {
+        kv_u32(arch + ".full_attention_interval", spec.n_layer + 1);
+        kv_u32(arch + ".ssm.state_size", spec.ssm_d_state);
+        kv_u32(arch + ".ssm.conv_kernel", spec.ssm_d_conv);
+        kv_u32(arch + ".ssm.time_step_rank", spec.ssm_dt_rank);
+        kv_u32(arch + ".ssm.group_count", spec.ssm_n_group);
+        kv_u32(arch + ".ssm.inner_size", spec.n_embd);
+    }
     kv_str("tokenizer.ggml.model", "gpt2");
     kv_u32("tokenizer.ggml.eos_token_id", eos_id);
     kv_u32("tokenizer.ggml.bos_token_id", eos_id);
@@ -292,23 +354,46 @@ inline bool write_model(const char* path, const Spec& spec, char* err, u64 err_l
             std::snprintf(n2, sizeof(n2), fmt, l);
             tensors.push_back(make(n2, {cols, rows}, w, wt));
         };
-        mat("blk.%u.attn_q.weight", spec.n_embd, q_dim, 0.15f);
-        mat("blk.%u.attn_k.weight", spec.n_embd, kv_dim, 0.15f);
-        mat("blk.%u.attn_v.weight", spec.n_embd, kv_dim, 0.15f);
-        mat("blk.%u.attn_output.weight", q_dim, spec.n_embd, 0.15f);
+        auto vec = [&](const char* fmt, u32 n, f32 value) {
+            std::vector<f32> v(n, value);
+            char n2[96];
+            std::snprintf(n2, sizeof(n2), fmt, l);
+            tensors.push_back(make(n2, {n}, v, wt));
+        };
+        if (qwen) {
+            // Gated DeltaNet block: conv/gate widths derive from the SSM geometry
+            // the loader reads back out of the metadata above.
+            const u32 key_dim = spec.ssm_n_group * spec.ssm_d_state;
+            const u32 value_dim = spec.n_embd;
+            const u32 conv_dim = 2u * key_dim + value_dim;
+            mat("blk.%u.attn_qkv.weight", spec.n_embd, conv_dim, 0.02f);
+            mat("blk.%u.attn_gate.weight", spec.n_embd, value_dim, 0.02f);
+            mat("blk.%u.ssm_conv1d.weight", spec.ssm_d_conv, conv_dim, 0.01f);
+            vec("blk.%u.ssm_dt.bias", spec.ssm_dt_rank, 0.0f);
+            vec("blk.%u.ssm_a", spec.ssm_dt_rank, -4.0f);
+            mat("blk.%u.ssm_alpha.weight", spec.n_embd, spec.ssm_dt_rank, 0.02f);
+            mat("blk.%u.ssm_beta.weight", spec.n_embd, spec.ssm_dt_rank, 0.02f);
+            vec("blk.%u.ssm_norm.weight", spec.ssm_d_state, 1.0f);
+            mat("blk.%u.ssm_out.weight", value_dim, spec.n_embd, 0.02f);
+        } else {
+            mat("blk.%u.attn_q.weight", spec.n_embd, q_dim, 0.15f);
+            mat("blk.%u.attn_k.weight", spec.n_embd, kv_dim, 0.15f);
+            mat("blk.%u.attn_v.weight", spec.n_embd, kv_dim, 0.15f);
+            mat("blk.%u.attn_output.weight", q_dim, spec.n_embd, 0.15f);
+        }
         mat("blk.%u.ffn_gate_inp.weight", spec.n_embd, spec.n_expert, 0.6f);
 
         // Packed 3D expert tensors, quantised through the active expert type.
-        auto experts = [&](const char* fmt, u32 cols, u32 rows, f32 scale) {
+        auto experts = [&](const char* fmt, u32 cols, u32 rows, f32 scale, TensorType ty) {
             std::vector<f32> w(static_cast<size_t>(cols) * rows * spec.n_expert);
             for (auto& v : w) v = rng.sym(scale);
             char n2[96];
             std::snprintf(n2, sizeof(n2), fmt, l);
-            tensors.push_back(make(n2, {cols, rows, spec.n_expert}, w, spec.expert_type));
+            tensors.push_back(make(n2, {cols, rows, spec.n_expert}, w, ty));
         };
-        experts("blk.%u.ffn_gate_exps.weight", spec.n_embd, spec.n_ff, 0.12f);
-        experts("blk.%u.ffn_up_exps.weight", spec.n_embd, spec.n_ff, 0.12f);
-        experts("blk.%u.ffn_down_exps.weight", spec.n_ff, spec.n_embd, 0.12f);
+        experts("blk.%u.ffn_gate_exps.weight", spec.n_embd, spec.n_ff, 0.12f, spec.expert_type);
+        experts("blk.%u.ffn_up_exps.weight", spec.n_embd, spec.n_ff, 0.12f, spec.expert_type);
+        experts("blk.%u.ffn_down_exps.weight", spec.n_ff, spec.n_embd, 0.12f, dt);
     }
 
     // --- layout ---------------------------------------------------------------
