@@ -59,10 +59,15 @@ has no engram. V4.1 needs the vq decoder and 203 GB of engram tables on top.
 
 ## 3. V4 Flash: the tensors of `blk.0`
 
-`blk.0` is a plain layer: no compressor, no indexer. It is one of the three hash
-layers, so it routes by token id and carries no router bias.
+`blk.0` is a plain layer: no compressor and no indexer appear in its list
+(measured). It is one of the three hash layers, so it routes by token id
+(**inferred** from the `ffn_gate_tid2eid` tensor) and carries no router bias
+(measured: the list has no `exp_probs_b.bias`).
 
-| tensor | shape | type | role |
+The name, shape and type of every row below are measured from the file. The role
+column is inferred from those names and shapes, not read from the runtime source.
+
+| tensor | shape | type | role (inferred) |
 | --- | --- | --- | --- |
 | `attn_norm.weight` | [4096] | F32 | RMS norm before attention |
 | `attn_q_a.weight` | [4096, 1024] | Q8_0 | 4096 -> 1024 query down-projection |
@@ -94,9 +99,10 @@ layers, so it routes by token id and carries no router bias.
 `blk.2` is the first layer with a compressor, and it is an indexer source layer.
 It has 34 tensors: the same 24 as `blk.0` plus 10 for the compressor and the
 indexer. They are listed below in file order, which puts the expert tensors
-first.
+first. As in section 3, the name, shape and type are measured and the role
+column is inferred.
 
-| tensor | shape | type | role |
+| tensor | shape | type | role (inferred) |
 | --- | --- | --- | --- |
 | `ffn_gate_tid2eid.weight` | [6, 129280] | I32 | token id -> 6 expert ids, hash layers only |
 | `ffn_gate_exps.weight` | [4096, 2048, 160] | IQ2_XXS | per-expert gate, 4096 -> 2048 |
