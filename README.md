@@ -591,6 +591,10 @@ accumulator sets and order per token, so this is the same arithmetic with fewer
 reads, not a batched approximation. Anything `moe()` does that the batch path cannot
 reproduce exactly (dense FFN, per-expert bias, SOFTMAX_WEIGHT gating, bake, weight
 loops, a dump path) makes it decline, and the per-token loop runs instead.
+`test_gemv_nt` is the gate on those two kernels: it runs each one at 2, 3 and 4
+tokens and compares every token's row against the single-token kernel bit for bit,
+so a wrong per-token scale or a reordered add fails in 0.01 s, not only in the
+end-to-end fingerprints.
 `MOKSHA_PREFILL_EXPERT_GROUP` takes 1 to 4.
 
 Eight tokens per read was tried at the same `--ram-gb 4` and the same 2048 tokens,
