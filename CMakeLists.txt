@@ -111,11 +111,16 @@ endif()
 # the bounded ring, so paging is measured against ground truth, not just against
 # the resident run.
 # qwen35moe parity target: MiniCPM-V-4.7-35B-A3B, the first hybrid-recurrent MoE
-# gate in the tree. It is registered only when the 21 GB file is configured, and
-# it FAILS today: worst |dlogp| 4.3196 nats, and the 1-key row (position 0, where
-# rotary is the identity) already fails at 3.6372, so the gap is not the rope
-# pairing and not the key count. Keep it as the recorded target: the test asserts
-# nothing weaker than the shared tolerance.
+# gate in the tree. It passes today: worst |dlogp| 0.2481 nats against the shared
+# 0.750 tolerance, 8/8 top-8 overlap at every position, and the same numbers with
+# the grouped prefill off and on. It used to fail at 4.3196 nats (position 0 alone
+# at 3.6372, where rotary is the identity) until 22c037b: llama.cpp's build_moe_ffn
+# passes norm_w = true hard-coded for this arch, while the converters write no
+# qwen35moe.expert_weights_norm key, so trusting the metadata left the top-8
+# weights unnormalised at 0.247x and the routed part came out 4.4x low.
+# src/gguf/arch_registry.cpp now forces norm_topk_prob for qwen35moe.
+# This target only registers when the 21 GB file is configured, so pass
+# -DMOKSHA_MINICPM_MODEL=... once at configure time: plain ctest never runs it.
 set(MOKSHA_MINICPM_MODEL "" CACHE FILEPATH "MiniCPM-V-4_7-35B-A3B-Q4_K_M.gguf (qwen35moe)")
 if(MOKSHA_MINICPM_MODEL)
   add_test(NAME test_logits_minicpm
