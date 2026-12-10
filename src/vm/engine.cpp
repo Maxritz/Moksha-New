@@ -2912,7 +2912,7 @@ bool Engine::moe_batch(u32 layer, u32 nt) {
 // It declines what it cannot reproduce: a dense layer, a shared expert, per-expert
 // biases, SOFTMAX_WEIGHT gating, the hadamard rotation, a bake, a dump path and a
 // looped span all stay on moe().
-bool Engine::moe_layer_major(u32 layer, u32 n, const char** why, f32* out) {
+bool Engine::moe_layer_major(u32 layer, u32 n, const char** why, f32* out, const f32* in) {
     auto no = [&](const char* m) {
         if (why) *why = m;
         return false;
@@ -2931,7 +2931,13 @@ bool Engine::moe_layer_major(u32 layer, u32 n, const char** why, f32* out) {
     u32 k = cfg_.n_expert_used ? cfg_.n_expert_used : 1;
     if (k > ne) k = ne;
     if (k > kMaxRoute || k == 0) return no("top-k too large");
-    if (n > prefill_batch_max_) return no("prompt longer than one chunk");  // bxb_ holds this many rows
+    // The rows come from the caller: the layered prefill stages a whole prompt, and
+    // the scratch row arrays only hold one chunk.
+    if (!in) {
+        if (n > prefill_batch_max_) return no("prompt longer than one chunk");
+        in = bxb_;
+    }
+    if (!out && n > prefill_batch_max_) return no("no output rows for this prompt");
     const GgufTensor* tg_ = experts_.tensor(layer, 0);
     const GgufTensor* tu_ = experts_.tensor(layer, 1);
     const GgufTensor* td_ = experts_.tensor(layer, 2);
@@ -2959,7 +2965,7 @@ bool Engine::moe_layer_major(u32 layer, u32 n, const char** why, f32* out) {
     // Route every token with moe()'s code, then sort its picks by expert id.
     const u32 gating = cfg_.expert_gating;
     for (u32 t = 0; t < n; ++t) {
-        const f32* xin = bxb_ + static_cast<u64>(t) * eN;
+        const f32* xin = in + static_cast<u64>(t) * eN;
         gemv(L.gate_inp.t, L.gate_inp.p, xin, router_, ne, eN);
         if (L.gate_inp_bias) kern::vec_add(router_, L.gate_inp_bias, ne);
         for (u32 d = 0; d < ne; ++d) {
@@ -3008,6 +3014,10 @@ bool Engine::moe_layer_major(u32 layer, u32 n, const char** why, f32* out) {
         if (cfg_.expert_weights_scale != 0.0f && cfg_.expert_weights_scale != 1.0f) {
             for (u32 i = 0; i < k; ++i) w[i] *= cfg_.expert_weights_scale;
         }
+        if (!expert_hits_.empty()) {
+            for (u32 i = 0; i < k; ++i)
+                ++expert_hits_[static_cast<u64>(layer) * ne + sel[i]];
+        }
         LogicalCache::order_ascending(sel, w, k);
         for (u32 i = 0; i < k; ++i) {
             lm_sel_[static_cast<u64>(t) * k + i] = sel[i];
@@ -3036,7 +3046,7 @@ bool Engine::moe_layer_major(u32 layer, u32 n, const char** why, f32* out) {
             const u32 flat = lm_tok_[q];
             const u32 t = flat / k;
             const u32 i = flat % k;
-            const f32* xin = bxb_ + static_cast<u64>(t) * eN;
+            const f32* xin = in + static_cast<u64>(t) * eN;
             gemv(tg, wg, xin, lm_gu_.data(), ff, eN);
             gemv(tu, wu, xin, lm_uu_.data(), ff, eN);
             kern::swiglu(lm_act_.data(), lm_gu_.data(), lm_uu_.data(), ff);
@@ -3051,7 +3061,7 @@ bool Engine::moe_layer_major(u32 layer, u32 n, const char** why, f32* out) {
     // routed sum. Same order here: every routed term is already in the row.
     if (L.has_shexp) {
         for (u32 t = 0; t < n; ++t) {
-            const f32* xin = bxb_ + static_cast<u64>(t) * eN;
+            const f32* xin = in + static_cast<u64>(t) * eN;
             f32 sw = 1.0f;
             if (L.shexp_router.ok()) {
                 f32 r = 0.0f;
@@ -3078,6 +3088,35 @@ bool Engine::moe_layer_major(u32 layer, u32 n, const char** why, f32* out) {
     for (u32 t = 0; t < n; ++t) {
         kern::vec_add(xout + static_cast<u64>(t) * eN,
                       lm_contrib_.data() + static_cast<u64>(t) * eN, eN);
+    }
+
+    // Same bookkeeping moe() and moe_batch() do after their expert step. This path
+    // is the default prefill, so without it the logical cache, the route tables,
+    // the post-prefill warm map and the expert-count file would all stay empty on
+    // a prefill that never reaches moe().
+    for (u32 t = 0; t < n; ++t) {
+        const u32* sel = lm_sel_.data() + static_cast<u64>(t) * k;
+        logical_.record(layer, sel, k);
+        route_counts_[layer] = k;
+        if (route_lists_[layer]) std::memcpy(route_lists_[layer], sel, k * sizeof(u32));
+        if (prefilling_ && warm_map_) {
+            u8* wm = warm_map_ + static_cast<u64>(layer) * ne;
+            for (u32 i = 0; i < k; ++i) {
+                if (!wm[sel[i]]) {
+                    wm[sel[i]] = 1;
+                    ++warm_count_;
+                }
+            }
+        }
+        if (decoding_ && dec_map_) {
+            u8* dm = dec_map_ + static_cast<u64>(layer) * ne;
+            for (u32 i = 0; i < k; ++i) {
+                if (!dm[sel[i]]) {
+                    dm[sel[i]] = 1;
+                    ++dec_count_;
+                }
+            }
+        }
     }
     return true;
 }
@@ -5408,7 +5447,8 @@ bool Engine::forward_qwen35_batch(const u32* ids, u32 nt, u32 pos0) {
 // `rows`. `rows` is the residual stream for the chunk, not a fixed buffer: the same
 // code serves the per-chunk prefill today and a layer-major pass later, where the
 // whole prompt's rows live in one array.
-bool Engine::run_layer_chunk(u32 l, u32 kv_slot, f32* rows, u32 nt, u32 pos0, bool exact) {
+bool Engine::run_layer_chunk(u32 l, u32 kv_slot, f32* rows, u32 nt, u32 pos0, bool exact,
+                             f32* ffn_out) {
     const u32 hd = cfg_.n_head_dim;
     Layer& L = layers_[l];
     if (l + 1 < cfg_.n_layer) prefetch_layer(l + 1);  // stream next layer's weights
@@ -5462,10 +5502,13 @@ bool Engine::run_layer_chunk(u32 l, u32 kv_slot, f32* rows, u32 nt, u32 pos0, bo
         if (L.bo) kern::vec_add(p, L.bo, cfg_.n_embd);
         f32* xt = rows + static_cast<u64>(t) * cfg_.n_embd;
         kern::vec_add(xt, p, cfg_.n_embd);
-        kern::rmsnorm(bxb_ + static_cast<u64>(t) * cfg_.n_embd, xt, L.ffn_norm,
-                      cfg_.n_embd, cfg_.rms_eps);
+        f32* ffn = (ffn_out ? ffn_out : bxb_) + static_cast<u64>(t) * cfg_.n_embd;
+        kern::rmsnorm(ffn, xt, L.ffn_norm, cfg_.n_embd, cfg_.rms_eps);
     }, nt, pool_);
-    if (cfg_.n_expert && !L.has_dense_ffn) return false;  // MoE batch not yet
+    // A routed layer stops here, and the caller runs one expert pass over the
+    // whole layer. The dense FFN below reads its input straight from bxb_, so a
+    // routed layer must not reach it.
+    if (cfg_.n_expert && !L.has_dense_ffn) return false;
     return forward_batch_dense_ffn(L, l, nt, pos0, rows, exact);
 }
 
@@ -5540,34 +5583,46 @@ bool Engine::prefill_layered_eligible(u32 n, const char** why) const {
         if (L.gate_exps_bias.p || L.up_exps_bias.p || L.down_exps_bias.p)
             return no("per-expert bias");
     }
-    // One f32 residual row per prompt token, staged for the whole pass. The cap
-    // keeps a long prompt from taking memory the decode path needs: above it,
-    // chunked prefill is used instead.
-    const u64 row = static_cast<u64>(cfg_.n_embd) * sizeof(f32);
-    const u64 cap = std::min<u64>(512ull << 20, stats_.budget_bytes / 4);
-    if (static_cast<u64>(n) * row > cap) return no("prompt staging over the 512 MiB cap");
+    // The pass stages three f32 row buffers for the whole prompt: the residual
+    // rows, that layer's ffn inputs, and the routed contribution (lm_contrib_).
+    // The cap is what is actually left in the budget after the load spent it on
+    // the dense mapping, the KV ring and the expert ring, capped at 512 MiB. Using
+    // budget/4 instead would let a pinned ring leave no room for the staging and
+    // still run, which is how a 16 GiB box goes over its own budget.
+    const u64 row = static_cast<u64>(cfg_.n_embd) * sizeof(f32) * 3;
+    const u64 spent = stats_.dense_bytes + stats_.kv_bytes + stats_.arena_bytes;
+    const u64 headroom = stats_.budget_bytes > spent ? stats_.budget_bytes - spent : 0;
+    const u64 cap = std::min<u64>(512ull << 20, headroom);
+    if (static_cast<u64>(n) * row > cap)
+        return no("prompt staging over the RAM budget left after the rings");
     return true;
 }
 
 // Layer-major prefill. The layer loop is outside and the chunk loop inside, so
 // every chunk of a layer runs before the next layer starts. Chunks keep position
 // order, so a chunk's attention reads the keys the earlier chunks of this layer
-// wrote. The attention + norm part is run_layer_chunk()'s; it stops at a routed
-// layer with the chunk's ffn inputs already in bxb_, which is exactly what
-// moe_layer_major() reads. The result is added to this chunk's staged rows.
+// wrote. The attention + norm part is run_layer_chunk()'s; it writes each chunk's
+// ffn inputs into that chunk's slice of lay_in_ and stops at a routed layer. When
+// the layer's every chunk has run, one moe_layer_major() pass covers the whole
+// prompt, so an expert is read once per layer and not once per chunk. A last chunk
+// of one token is fine now: the pass needs two tokens in total, not per chunk.
 bool Engine::prefill_layered(const u32* ids, u32 n, char* err, u64 err_len) {
     const u32 eN = cfg_.n_embd;
     const u32 B = prefill_batch_max_;
     // The rows are only needed for this pass. Swap them out instead of clearing,
     // so the capacity goes back too and a long prompt does not hold its staging
     // buffer through decode.
-    auto release_rows = [&]() { std::vector<f32>().swap(lay_rows_); };
+    auto release_rows = [&]() {
+        std::vector<f32>().swap(lay_rows_);
+        std::vector<f32>().swap(lay_in_);
+    };
     auto fail = [&](const char* msg) {
         release_rows();
         if (err && err_len) std::snprintf(err, err_len, "engine: %s", msg);
         return false;
     };
     lay_rows_.assign(static_cast<u64>(n) * eN, 0.0f);
+    lay_in_.assign(static_cast<u64>(n) * eN, 0.0f);
     for (u32 t = 0; t < n; ++t) {
         const u8* row = static_cast<const u8*>(tok_embd_.p) +
                         static_cast<u64>(ids[t]) * tok_embd_.row_bytes();
@@ -5576,27 +5631,33 @@ bool Engine::prefill_layered(const u32* ids, u32 n, char* err, u64 err_len) {
     for (u32 l = 0; l < cfg_.n_layer; ++l) {
         const bool routed = !layers_[l].has_dense_ffn;
         for (u32 done = 0; done < n;) {
-            u32 nt = std::min<u32>(B, n - done);
-            // Never leave a one-token chunk last: the expert pass needs two.
-            if (n - done - nt == 1 && nt > 1) --nt;
+            const u32 nt = std::min<u32>(B, n - done);
             f32* rows = lay_rows_.data() + static_cast<u64>(done) * eN;
+            // A routed layer stages its ffn inputs into this chunk's slice; a dense
+            // layer's FFN reads bxb_ directly, so it takes no outside base.
+            f32* ffin = routed ? lay_in_.data() + static_cast<u64>(done) * eN : nullptr;
             // exact = one gemv per token, so every number matches the per-token path.
-            const bool dense_done = run_layer_chunk(l, l, rows, nt, pos_ + done, true);
+            const bool dense_done = run_layer_chunk(l, l, rows, nt, pos_ + done, true, ffin);
             if (!routed) {
                 if (!dense_done) return fail("a dense layer did not finish");
             } else if (dense_done) {
                 return fail("a routed layer ran a dense FFN");
-            } else {
-                const char* why = nullptr;
-                if (!moe_layer_major(l, nt, &why, rows)) {
-                    if (err && err_len) {
-                        std::snprintf(err, err_len, "engine: layered prefill, layer %u: %s", l,
-                                      why ? why : "expert step declined");
-                    }
-                    return false;
-                }
             }
             done += nt;
+        }
+        // One expert pass for the layer, over every token of the prompt. This is
+        // the read the chunked loop cannot share: the ring may evict an expert
+        // between chunks, but not inside one pass.
+        if (routed) {
+            const char* why = nullptr;
+            if (!moe_layer_major(l, n, &why, lay_rows_.data(), lay_in_.data())) {
+                if (err && err_len) {
+                    std::snprintf(err, err_len, "engine: layered prefill, layer %u: %s", l,
+                                  why ? why : "expert step declined");
+                }
+                release_rows();
+                return false;
+            }
         }
     }
     // Row 0 of bxb_, not row n-1: bxb_ holds one chunk, and the prompt can be

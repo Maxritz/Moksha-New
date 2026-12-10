@@ -3,13 +3,14 @@
 // prefill_layered() runs the layer loop outside and the chunk loop inside, reads
 // each expert once per chunk instead of once per token, and must not move a
 // digit. The gate for that path is a bit-identical prefill. This test runs one
-// prompt through two fresh engines, one with MOKSHA_PREFILL_LAYER=0 (chunked
-// path) and one with MOKSHA_PREFILL_LAYER=1 (layered path), and requires every
-// logit to match bit for bit.
+// prompt with MOKSHA_PREFILL_LAYER=0 (chunked path), =1 (layered path), and
+// unset (default path), and requires every logit to match bit for bit. The
+// default-path run also repeats the prompt after reset() and checks those logits.
 //
-// Two engines, not two prefills of one engine, so each run starts from a clean
-// KV ring and a clean routing cache; the equality then comes from the arithmetic
-// and not from a leftover state.
+// One run narrows the chunk with MOKSHA_PREFILL_BATCH=13, so the 40-token prompt
+// becomes 13 + 13 + 12 + 2 tokens. That exercises the rule that never leaves a
+// one-token chunk last and the per-chunk attention of a routed layer, which a
+// single-chunk prompt cannot reach.
 //
 // The test also reads layered_prefills(): without that count, a model the path
 // declines would compare the chunked path against itself and pass, which is the
@@ -41,35 +42,47 @@ const u32 kN = sizeof(kIds) / sizeof(kIds[0]);
 
 struct Run {
     std::vector<f32> logits;
-    u64 layered = 0;  // prefills the layered path ran
+    std::vector<f32> repeat;
+    u64 layered = 0;         // prefills the layered path ran
+    u64 repeat_layered = 0;  // layered prefill count after the repeat
 };
 
-void set_layer_env(const char* value) {
+// An empty value is how this unset spells "no value": the engine reads an empty
+// MOKSHA_PREFILL_LAYER as the default, which is what the unset run needs.
+void set_env(const char* name, const char* value) {
 #ifdef _WIN32
-    _putenv_s("MOKSHA_PREFILL_LAYER", value);
+    _putenv_s(name, value ? value : "");
 #else
     if (value)
-        setenv("MOKSHA_PREFILL_LAYER", value, 1);
+        setenv(name, value, 1);
     else
-        unsetenv("MOKSHA_PREFILL_LAYER");
+        unsetenv(name);
 #endif
 }
 
-// One fresh engine, the prompt prefilled once with the switch at `value`.
-bool run(const char* model, const char* value, Run& out) {
+// One fresh engine, the prompt prefilled with the switch at `layer` (null = unset)
+// and the chunk width at `batch` (0 = the build's default). If repeat is true, run
+// the same prompt again after reset().
+bool run(const char* model, const char* layer, u32 batch, bool repeat, Run& out) {
     EngineOpts opts;
     opts.n_threads = 4;
     opts.n_ctx = 64;
     opts.ram_gb = 4;  // a slot ring, where the repeated reads are the problem
+    // The chunk width is read at load, so it has to be set before the engine
+    // sizes its panels.
+    char batch_s[16] = {0};
+    std::snprintf(batch_s, sizeof batch_s, "%u", batch);
+    set_env("MOKSHA_PREFILL_LAYER", layer);
+    set_env("MOKSHA_PREFILL_BATCH", batch ? batch_s : nullptr);
     Engine eng;
     char err[512] = {0};
     if (!eng.load(model, opts, err, sizeof(err))) {
         std::printf("load failed: %s\n", err);
         return false;
     }
-    set_layer_env(value);
     if (!eng.prefill(kIds, kN, err, sizeof(err))) {
-        std::printf("prefill failed with MOKSHA_PREFILL_LAYER=%s: %s\n", value, err);
+        std::printf("prefill failed with MOKSHA_PREFILL_LAYER=%s, batch %u: %s\n",
+                    layer ? layer : "<unset>", batch, err);
         return false;
     }
     const f32* lg = eng.logits();
@@ -79,6 +92,22 @@ bool run(const char* model, const char* value, Run& out) {
     }
     out.logits.assign(lg, lg + eng.vocab());
     out.layered = eng.layered_prefills();
+
+    if (repeat) {
+        eng.reset();
+        if (!eng.prefill(kIds, kN, err, sizeof(err))) {
+            std::printf("prefill failed after reset() with MOKSHA_PREFILL_LAYER=%s: %s\n",
+                        layer ? layer : "<unset>", err);
+            return false;
+        }
+        const f32* lg2 = eng.logits();
+        if (!lg2) {
+            std::printf("no logits after the prefill following reset()\n");
+            return false;
+        }
+        out.repeat.assign(lg2, lg2 + eng.vocab());
+        out.repeat_layered = eng.layered_prefills();
+    }
     return true;
 }
 
@@ -110,7 +139,7 @@ int main(int argc, char** argv) {
 
     // Switch off: the chunked path, which is the reference here.
     Run off;
-    if (!run(model, "0", off)) return 1;
+    if (!run(model, "0", 0, false, off)) return 1;
     if (off.layered != 0) {
         std::printf("FAILED: the layered path ran with MOKSHA_PREFILL_LAYER=0 (%llu prefills)\n",
                     static_cast<unsigned long long>(off.layered));
@@ -119,7 +148,7 @@ int main(int argc, char** argv) {
 
     // Switch on: the layer-major path.
     Run on;
-    if (!run(model, "1", on)) return 1;
+    if (!run(model, "1", 0, false, on)) return 1;
     if (on.layered == 0) {
         // The equality below would then be the chunked path against itself. The
         // engine prints the decline reason on stderr.
@@ -127,9 +156,38 @@ int main(int argc, char** argv) {
         return 77;
     }
 
-    if (!same(off.logits, on.logits, "chunked against layered prefill")) return 1;
-    std::printf("PASSED: %u tokens, %u logits bit-identical, %llu layered prefill\n",
-                static_cast<unsigned>(kN), static_cast<unsigned>(on.logits.size()),
-                static_cast<unsigned long long>(on.layered));
+    if (!same(off.logits, on.logits, "switch-off against layered prefill")) return 1;
+
+    // The same path over several chunks (13 + 13 + 12 + 2 tokens): attention runs
+    // per chunk and the expert pass still has to land on the same logits.
+    Run chunks;
+    if (!run(model, "1", 13, false, chunks)) return 1;
+    if (chunks.layered == 0) {
+        std::printf("FAILED: the layered path did not run at chunk width 13\n");
+        return 1;
+    }
+    if (!same(off.logits, chunks.logits, "switch-off against layered prefill over four chunks"))
+        return 1;
+
+    // Unset is the default: it must take the layered path and match the same
+    // switch-off reference, both before and after reset().
+    Run defaults;
+    if (!run(model, nullptr, 0, true, defaults)) return 1;
+    if (defaults.layered == 0) {
+        std::printf("FAILED: the layered path did not run with MOKSHA_PREFILL_LAYER unset\n");
+        return 1;
+    }
+    if (defaults.repeat_layered != defaults.layered + 1) {
+        std::printf("FAILED: reset prefill did not run the layered path (count %llu to %llu)\n",
+                    static_cast<unsigned long long>(defaults.layered),
+                    static_cast<unsigned long long>(defaults.repeat_layered));
+        return 1;
+    }
+    if (!same(off.logits, defaults.logits, "switch-off against default prefill")) return 1;
+    if (!same(off.logits, defaults.repeat, "switch-off against default prefill after reset()"))
+        return 1;
+    std::printf("PASSED: %u tokens, %u logits bit-identical across switch-off, layered, layered "
+                "over four chunks, default, and default after reset()\n",
+                static_cast<unsigned>(kN), static_cast<unsigned>(off.logits.size()));
     return 0;
 }

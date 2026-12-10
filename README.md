@@ -29,7 +29,7 @@ at 1.42 tok/s, which is the cost of a model that cannot stay resident.
 2. **Bit-Identical Deterministic Routing & Paging (`PSR` `2610.34721`, `2607.28097`):**
    Splits the MoE cache into a pure mathematical **Logical Cache `L`** (driven by `Fate` adjacent-gate lookahead and `Pre-Attention` predictors) and a timing-only **Physical Store `P`**, paired with canonical ascending-`expert_id` FP32 reductions. Paged runs at 25% RAM produce **0-byte logit difference** vs. 100% RAM-resident runs (**Gate B**).
 3. **Phase-Bifurcated Execution + `MTP` / Suffix-Lookup Amortization (`PDScope`, `MoE-CORE`, `Strata`):**
-   - **Prefill (`N > 1`):** **Layer-Major Expert Sweep** buckets all prompt tokens by expert per layer — loading each active expert from flash **at most once for the entire prompt** and executing tiled AVX2 batch GEMMs.
+   - **Prefill (`N > 1`):** **Layer-Major Expert Sweep** buckets all prompt tokens by expert per layer — loading each active expert from flash **at most once for the entire prompt** (one expert pass per layer, not per chunk, since the whole-prompt pass; dense projections run as batched GEMMs, the routed step as the exact per-token GEMV chain).
    - **Decode (`N = 1..4`):** Flattens all `top_k` expert row blocks into one lock-free `(expert, 64-row)` work queue across all physical P+E cores, streams cold misses via `PREFETCHNTA`, and verifies 3–5 draft tokens per pass (**MTP head + context suffix lookup**) for a **1.6×–2.2× tok/s boost**. The neural half of this now exists (see [Speculative decoding](#speculative-decoding-dspark-drafter)) and measured **0.9×** here, because verification still costs one target forward per token; the multiplier above is the design target, not a measurement.
 4. **Demoscene In-Register SIMD Microkernels (`Vec-LUT`, `T-MAC`, `PolyQ`, `BITCOS`):**
    Quantizes input activations once per sub-layer (`Q8_0` + pre-summed zero-point offsets) and evaluates compressed GGUF weights directly in registers via **AVX2 integer dot** (`vpmaddubsw` + `vpmaddwd`, no VNNI required) on x86 and **`sdot`/`smmla` + `vqtbl1q` LUTs** on ARM64, with single-pass fused `Gate + Up + SwiGLU`. The activation is quantized **once per GEMV** and shared across all thread tasks and all `k` experts (`box::quantize_q8_0_sums` + `box::gemv_q`), so parallel decode never re-quantizes the same vector.
@@ -61,7 +61,7 @@ at 1.42 tok/s, which is the cost of a model that cannot stay resident.
 ## Where this stands, and what is left
 
 This section is a full read of the tree at `810352a` against every claim in this
-file, plus one build and one `ctest` run (**21 / 21 pass, 56.8 s**). The engine
+file, plus one build and one `ctest` run (**27 / 27 pass**). The engine
 half of the plan is real and gated; the platform half is not written. Each row
 names the code that answers it, so a row can be checked instead of believed.
 
@@ -71,10 +71,10 @@ names the code that answers it, so a row can be checked instead of believed.
 | Expert store | slot ring, LFU and next-use victims, pinning, `--bake 4/8`, chunked copy on an overlapped handle | `src/moe/physical_store.cpp` |
 | Quantised GEMV | AVX2 integer-dot for the K-quant set and IQ2/IQ1 part, PTQ1_0 with an AVX-512F row-2 form | `src/kernels/dispatch.cpp` |
 | KV cache | FP32, or Q4_0 blocks at 7.1x less (`--kvq4`), per-slot geometry and window rings | `src/kv/kv_cache.cpp`, `tests/test_kvcompress.cpp` |
-| Prefill | batched dense projections, per-token routed experts | the batched-prefill table below |
+| Prefill | batched dense projections, one routed expert pass per layer over the whole prompt (default; `MOKSHA_PREFILL_LAYER=0` keeps per-chunk) | the batched-prefill table below |
 | Speculative decode | DSpark drafter, token-identical output, 0.82x wall | `src/vm/dflash.cpp` |
 | I/O | `pread` batches, plus one `FILE_FLAG_OVERLAPPED` handle for expert chunks | `src/pal/pal_windows.cpp` |
-| Gates | 21 ctest cases, 6 of them model-gated; Gate B on two real checkpoints and a looped run | `CMakeLists.txt`, `tests/` |
+| Gates | 27 ctest cases, several of them model-gated; Gate B on two real checkpoints and a looped run | `CMakeLists.txt`, `tests/` |
 
 ### What the trace says is left
 
@@ -636,6 +636,22 @@ more elsewhere than the shorter read saves. The width is not raised further
 because the panels are reserved at 256; `MOKSHA_PREFILL_BATCH` clamps it for the
 A/B, 1 to 256.
 
+**Measured: the layered pass now covers the whole prompt, so chunk width no longer
+changes the reads.** The chunked path above still reads an expert once per (layer,
+chunk). The layer-major path stages each chunk's ffn inputs and runs one expert
+pass for the layer over every prompt token. On Qwen3-4B-MoE8 (36 layers, 8 experts,
+all selected), 16-slot ring, `--paged --copy`, 8 threads, 600 tokens, `--steps 0`:
+
+| chunk width | expert loads | expert bytes | prefill |
+| --- | --- | --- | --- |
+| 256 | 288 | 5 130.0 MiB | 33.7 s |
+| 64 | 288 | 5 130.0 MiB | 32.2 s |
+
+288 is 36 x 8 experts: one read per (layer, expert) for the whole prompt. Before the
+whole-prompt pass the same two runs read 832 and 2 736 loads (14 820.0 and 48 735.0
+MiB), i.e. once per (layer, chunk), at 49.1 s and 59.4 s. The logits fingerprint is
+`4d4289cd200a22cd` in all four runs. At 4K on the 30B Q2_K at a 512-slot ring the
+layered prefill falls from 564.1 s to 370.8 s and from 599 704 loads to 2 858.
 **The shared expert gets the same treatment.** It still ran once per token inside
 the batch path, and a timer around that loop put it at 4.01 / 4.08 s of the 39-40%
 expert step: one seventh of the step and 5.6% of the whole prefill. Its gate/up

@@ -205,20 +205,28 @@ Above the cap, fall back to chunked prefill for that prompt.
    `moe_layer_major()` routes every token once, inverts the picks into a token list per expert,
    acquires each expert once and runs the per-token `gemv`/`swiglu` chain over its list; the
    shared expert (`qwen35moe`) is built per token after the routed sum, as `moe()` does. It
-   reads the ffn inputs from `bxb_` rows and adds into `x_` rows, so step 3 can call it per
-   chunk. It declines what it cannot reproduce: dense layer, hadamard rotation, gating 3,
-   per-expert bias, bake, dump path, looped span, and `n` above one chunk. Gate passed:
+   reads the ffn inputs from the rows the caller passes (`bxb_`, one chunk, when the self-check
+   calls it) and adds the routed sum into the given rows. It declines what it cannot reproduce: dense layer, hadamard rotation, gating 3,
+   per-expert bias, bake, dump path, looped span, and a prompt with no supplied rows that is
+   longer than one chunk (the self-check hook's case). The pass itself takes the whole prompt:
+   `prefill_layered()` stages the inputs and calls it once per layer.
    `test_moe_layer_major` compares one routed layer over 14 tokens with attention from the
    real weights and needs every activation bit-identical; it passes on MiniCPM-V-4.7-35B-A3B
    Q4_K_M (shared expert) and Qwen3-30B-A3B Q2_K, and `ctest` passes.
 3. ~~`prefill_layered(ids, n)`: chunk loop per layer, budget check, env switch
    `MOKSHA_PREFILL_LAYER=1`, default off until gates 1 to 3 pass.~~ **Done, 2026-12-10; on by
 default after gate 3.**
-   `prefill_layered()` stages the whole prompt's residual rows in `lay_rows_` (capped at
-   `min(512 MiB, budget/4)`; above it the path declines), then runs the layer loop outside and the
-   chunk loop inside. Each chunk calls `run_layer_chunk()`, which stops at a routed layer with the
-   chunk's ffn inputs in `bxb_`, and then `moe_layer_major(l, nt, &why, rows)`. Chunk sizes never
-   leave a one-token tail, because the expert pass needs two. It declines dense models, qwen35,
+   `prefill_layered()` stages the whole prompt's residual rows in `lay_rows_` and that layer's
+   ffn inputs in `lay_in_`: three f32 row buffers, counting the routed contribution. The cap is
+   what is left of the RAM budget after the dense mapping, the KV ring and the expert ring
+   (`min(512 MiB, budget - dense - kv - arena)`), so a pinned ring cannot leave the staging with no
+   room; above it the path declines and the reason is printed. It then runs the layer loop outside
+   and the chunk loop inside. Each chunk calls `run_layer_chunk()`, which writes its ffn inputs
+   into that chunk's slice of `lay_in_` and stops at a routed layer. When every chunk of the layer
+   has run, one `moe_layer_major(l, n, rows, inputs)` pass covers the whole prompt, so an expert is
+   read once per layer and not once per chunk. A last chunk of one token is fine now, because the
+   pass needs two tokens in total, not per chunk; the per-chunk rule that avoided such a tail is
+   gone. It declines dense models, qwen35,
    MLA, gemma4, nemotron_h, inkling, qwen4exp, a looped span, hadamard, a bake, the dump path,
    softmax-weight gating and per-expert bias; `moe_layer_major()` declines anything else, and
    `prefill()` then takes the chunked path with the reason printed.
@@ -234,9 +242,16 @@ default after gate 3.**
    Gate 1 passed. Qwen3-4B-MoE8-exact-f16, 8 threads, `--paged --copy`, two decode steps, switch
    off then on: 34 tokens and 300 tokens (two chunks) give the same `fingerprint`, `fp_pre`,
    `fpnum`, `fpnum_pre`, `fpout` and emitted tokens. Prefill time fell from 51.2 s to 16.3 s at
-   300 tokens, and from 6.3 s to 2.4 s at 34. `ctest` 26/26. Since then `test_prefill_layer` keeps
+   300 tokens, and from 6.3 s to 2.4 s at 34. `ctest` 27/27. Since then `test_prefill_layer` keeps
    this gate in `ctest`: two engines, one prefill each, switch off and on, every logit compared bit
-   for bit; it skips when the model is missing or declines the path.
+   for bit; it skips when the model is missing or declines the path. It now also runs the layered
+   side at `MOKSHA_PREFILL_BATCH=13`, so 40 tokens become 13 + 13 + 13 + 1 and four chunks of
+   per-chunk attention are covered, and repeats the default path after `reset()`.
+
+   That case is a real gate, not just a wider prompt: dropping the per-chunk offset when the ffn
+   inputs are staged (`lay_in_.data()` for every chunk instead of `+ done * n_embd`) fails it at
+   logit 0 (`2.63210297` against `2.5452137`), while the single-chunk cases still pass. So the
+   many-chunk path is what catches a wrong staging offset.
 
 **Gate 2, measured 2026-12-10: what the layered pass saves.**
 `Qwen3-30B-A3B-abliterated-erotic.i1-Q2_K.gguf` (11.2 GiB, 48 layers, 128 experts, top 8, 1.93 MiB
@@ -268,7 +283,8 @@ out. Why a small ring misses so much is the routing spread: measured in `ARCHITE
 prompt, 32 MiB at 4K, 128 MiB at 16K, and capped at 512 MiB (the path declines above it). It is
 held only for the pass: the vector is swapped out, capacity included, when `prefill_layered()`
 returns, so decode does not carry it. The
-contribution row is one chunk (`lm_contrib_`). Against a 0.97 GiB ring that saves 83.5 GiB of reads
+contribution row is now the whole prompt as well (`lm_contrib_` is `n x n_embd`), so the pass
+holds three row buffers at peak, not one. Against a 0.97 GiB ring that saves 83.5 GiB of reads
 and 122 s of prefill, the staging is small; against a ring that already holds the model it is pure
 cost. Note the timing win above is with `exact` on, so it comes from the reads, not from
 batched GEMM.
@@ -286,15 +302,62 @@ the time and nothing else.
 | 8192 | 6144 | 1979.777 s | 1472.127 s | 1.34x | `5402aaca590c2ac3` |
 | 8192 | 512 | 2102.887 s | 1391.761 s | 1.51x | `5402aaca590c2ac3` |
 
-The 4K and 8K fingerprints differ because they are different prompt lengths, not because of the
-switch. Expert reads at 8K on the 512 ring: off 1,173,863 loads / 1,912,722 MiB, on 21,544 loads /
+That table is the per-chunk pass. The whole-prompt pass below it reads less at both lengths and is
+now the default. The 4K and 8K fingerprints differ because they are different prompt lengths, not
+because of the switch. Expert reads at 8K on the 512 ring: off 1,173,863 loads / 1,912,722 MiB, on 21,544 loads /
 35,093 MiB.
 
 **Decision: the layered path is now the default.** It is faster in all four cases, never slower,
 and exact in all of them; the small ring gains most, which is the case this work exists for.
 `MOKSHA_PREFILL_LAYER=0` keeps the chunked path, and a model or prompt the path cannot reproduce
-falls back to it by itself with the reason printed. The cost is the staged rows (32 MiB at 4K,
-128 MiB at 16K) held only during the pass.
+falls back to it by itself with the reason printed. The cost is the staged rows: three buffers
+of `n x n_embd`, about 96 MiB at 4K and 384 MiB at 16K on this model, held only during the pass.
+
+**Whole-prompt expert pass, 2026-12-11: the read is now per layer, not per chunk.**
+The pass used to run once per chunk, because `bxb_` holds one chunk of rows and
+`moe_layer_major()` took its inputs from there. `run_layer_chunk()` now writes each
+chunk's ffn inputs into a whole-prompt buffer (`lay_in_`), and the layer's chunks all
+run before one expert pass over every token. Two checks:
+
+1. Chunk width must no longer change the reads. Qwen3-4B-MoE8 (36 layers, 8 experts,
+   all selected), 16-slot ring, `--paged --copy`, 8 threads, 600 tokens, `--steps 0`:
+
+   | chunk width | expert loads | expert bytes | prefill |
+   | --- | --- | --- | --- |
+   | 256 | 288 | 5 130.0 MiB | 33.7 s |
+   | 64 | 288 | 5 130.0 MiB | 32.2 s |
+
+   288 = 36 x 8, one read per (layer, expert) for the whole prompt. Before the change
+   the same pair read 832 and 2 736 loads (14 820.0 and 48 735.0 MiB), i.e. once per
+   (layer, chunk), at 49.1 s and 59.4 s. The logits fingerprint is
+   `4d4289cd200a22cd` in all four runs.
+2. The Gate 3 case, 30B Q2_K, 8 threads, `--paged --copy --slots 512`, `--steps 0`,
+   prefill only:
+
+   | prompt | per token (off) | layered (on) | speedup | fingerprint (both) |
+   | --- | --- | --- | --- | --- |
+   | 4096 | 657.907 s, 599 704 loads / 977 470.8 MiB | 370.836 s, 2 858 loads / 4 655.4 MiB | 1.77x | `770a9e9c56de6218` |
+   | 8192 | 2 056.899 s, 1 173 863 loads / 1 912 722.0 MiB | 1 459.852 s, 2 894 loads / 4 714.1 MiB | 1.41x | `5402aaca590c2ac3` |
+
+   At most one read per (layer, expert) is now arithmetic, not a target: 2 858 and
+   2 894 loads against 48 x 128 = 6 144 pairs. The per-chunk pass read 21 544 at
+   8K, so the reads fell 7.4x there, yet the prefill time only went 1 391.8 s to
+   1 459.9 s: at 8K the reads were no longer what the pass waits on, and the box
+   read about 4% slower today on the same off path (1 979.8 s to 2 056.9 s). Read
+   the ratios, not the seconds. The 6144-slot rows of the Gate 3 table were not
+   re-run.
+
+The staged rows cost more, and the cap moved to match: three buffers of `n x n_embd`
+(32 MiB each at 4K on this model) instead of one, capped by what the load left of the
+RAM budget rather than by `budget/4`. A prompt that would overrun declines with
+`prompt staging over the RAM budget left after the rings` and the chunked path runs.
+
+One regression this fixed: the layered pass used to skip the bookkeeping that `moe()`
+and `moe_batch()` do after their expert step, so on the default path `--expert-count`
+wrote an empty file, `--warm` settled 0 experts, and `last_routes()` stayed 0.
+`moe_layer_major()` now records the logical cache, the route tables, the warm map and
+the expert counts. Measured on Qwen3-4B-MoE8, 40 tokens: 289 count lines on both
+paths: `[warm] experts=288` on both; identical `fingerprint`.
 
 Checked again after the flip, on models that decline the path: `Opus4.7-GODs.Ghost.Codex.Distill.4B-Q8_0`
 (qwen35, dense) prints `declined: dense model`, and MiniCPM-V-4.7-35B-A3B (qwen35moe) prints

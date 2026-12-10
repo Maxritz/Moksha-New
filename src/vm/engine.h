@@ -303,6 +303,7 @@ class Engine {
     bool prefill_layered_eligible(u32 n, const char** why) const;
     bool prefill_layered(const u32* ids, u32 n, char* err, u64 err_len);
     std::vector<f32> lay_rows_;  // [n * n_embd] whole-prompt residual rows
+    std::vector<f32> lay_in_;    // [n * n_embd] that layer's ffn inputs, staged per chunk
     u64 lay_runs_ = 0;           // prefills prefill_layered() completed
     bool forward_qwen35_batch(const u32* ids, u32 nt, u32 pos0);
     bool forward_gemma4(u32 token, u32 pos);
@@ -376,7 +377,11 @@ class Engine {
     // One layer of a batched chunk over `nt` rows starting at `rows` (the chunk's
     // residual stream). Splitting it out is what lets a caller run every chunk of a
     // layer before moving to the next layer.
-    bool run_layer_chunk(u32 l, u32 kv_slot, f32* rows, u32 nt, u32 pos0, bool exact = false);
+    // `ffn_out` is where this chunk's ffn_norm rows go (null = bxb_, one chunk of
+    // scratch). The layered prefill passes a whole-prompt base and an offset, so
+    // every chunk of a layer stages its expert inputs before the one expert pass.
+    bool run_layer_chunk(u32 l, u32 kv_slot, f32* rows, u32 nt, u32 pos0, bool exact = false,
+                         f32* ffn_out = nullptr);
     void probe_dense_down(u32 layer, u32 position, TensorType type, const void* weights,
                           const f32* input, const f32* dense_output, u32 rows, u32 cols);
     void attention_gemma4(u32 kv_slot, u32 pos, u32 hd, u32 nkv, u32 swa);
@@ -393,7 +398,8 @@ class Engine {
     // from bxb_ rows and adds the result to `out` rows (x_ when null), like
     // moe_batch(). Declines anything it cannot reproduce exactly, so the caller
     // can fall back.
-    bool moe_layer_major(u32 layer, u32 n, const char** why = nullptr, f32* out = nullptr);
+    bool moe_layer_major(u32 layer, u32 n, const char** why = nullptr, f32* out = nullptr,
+                         const f32* in = nullptr);
     // Scratch for moe_layer_major(). Separate from moe_batch()'s, which is sized
     // to its token group.
     std::vector<u32> lm_sel_, lm_tok_, lm_start_;
