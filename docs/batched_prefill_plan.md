@@ -259,7 +259,9 @@ the budget is pinned low, which is the case the ring measurement in `AUDIT_AND_R
 out.
 
 **What it costs in memory.** `lay_rows_` is `n * n_embd * 4` bytes: 2.4 MiB for this 300-token
-prompt, 32 MiB at 4K, 128 MiB at 16K, and capped at 512 MiB (the path declines above it). The
+prompt, 32 MiB at 4K, 128 MiB at 16K, and capped at 512 MiB (the path declines above it). It is
+held only for the pass: the vector is swapped out, capacity included, when `prefill_layered()`
+returns, so decode does not carry it. The
 contribution row is one chunk (`lm_contrib_`). Against a 0.97 GiB ring that saves 83.5 GiB of reads
 and 122 s of prefill, the staging is small; against a ring that already holds the model it is pure
 cost. Note the timing win above is with `exact_gemm_` on, so it comes from the reads, not from

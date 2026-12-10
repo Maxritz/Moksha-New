@@ -5551,8 +5551,13 @@ bool Engine::prefill_layered_eligible(u32 n, const char** why) const {
 bool Engine::prefill_layered(const u32* ids, u32 n, char* err, u64 err_len) {
     const u32 eN = cfg_.n_embd;
     const u32 B = prefill_batch_max_;
+    // The rows are only needed for this pass. Swap them out instead of clearing,
+    // so the capacity goes back too and a long prompt does not hold its staging
+    // buffer through decode.
+    auto release_rows = [&]() { std::vector<f32>().swap(lay_rows_); };
     auto fail = [&](const char* msg) {
         exact_gemm_ = false;
+        release_rows();
         if (err && err_len) std::snprintf(err, err_len, "engine: %s", msg);
         return false;
     };
@@ -5595,6 +5600,7 @@ bool Engine::prefill_layered(const u32* ids, u32 n, char* err, u64 err_len) {
                   cfg_.rms_eps);
     if (want_logits_) gemv(out_w_.t, out_w_.p, bxb_, logits_, cfg_.n_vocab, eN);
     exact_gemm_ = false;
+    release_rows();
     stats_.tokens += n;
     pos_ += n;
     return true;
