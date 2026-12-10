@@ -1095,6 +1095,16 @@ llama.cpp; E4B Q8_0 logits match at cos 0.99996; the 12B top-1 matches the
 reference for each quant (Q4_K 496, Q6_K 9079), with logit drift that grows
 with depth on the 48-layer Q4_K file.
 
+## Weight policy
+
+Every weight runs in the quantisation the file carries. Nothing is dequantised
+to f32 at load, and no tensor is re-packed on the default path. The one
+exception is opt-in: `--bake 4|8` dequantises an expert row and re-packs it at a
+wider width, and it is refused when `MOKSHA_NO_DEQUANT=1` is set. Activations
+are f32; an embedding row is dequantised one row at a time, which is a read,
+not a rewrite. This is why the logits fingerprints stay stable across kernel
+work.
+
 ## Quantisation support
 
 | Format | Path |
