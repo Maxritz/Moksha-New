@@ -270,29 +270,29 @@ Priority is impact on the *low-RAM / large-model* goal; confidence is separate.
   *Impact:* Regime A cold reads + low-RAM phones. *Fix:* `PrefetchVirtualMemory` +
   `DiscardVirtualMemory`/arena shrink.
 
-- **F10b — Deeper read queues are not the lever; the model file's own read rate is.**
-  `physical_store.cpp:308-320` splits an expert copy into 128 KiB chunks and runs one
-  `pread_exact_async` per chunk over the pool, so each chunk costs one submit and one wait.
-  Every number below opens the file with `FILE_FLAG_NO_BUFFERING`, so it bypasses the page
-  cache, and reads random 2 MiB extents in 128 KiB chunks, 512 MiB per run, on G: (XPG
-  GAMMIX S70, NVMe):
-  - the 53.5 GiB V4 model file, 4 threads: 0.37, 0.39, 0.40 GB/s, then 0.37, 0.39, 0.40 in
-    three more runs 7 minutes later; one thread 0.25-0.30;
-  - a fresh 2 GiB copy on the same drive, 4 threads: 1.90, 2.57, 2.70 just after the write,
-    and 1.52, 1.64, 1.63 after 7 minutes; one thread 0.58;
-  - sequential 1 MiB requests on the model file, one thread: 1.39 and 1.83 GB/s;
-  - `fsutil file queryextents` gives one extent for the model file, so it is not fragmented.
+- **F10b — Deeper read queues are not the lever; the file's age is.** A run reads faster from a
+  freshly written copy of the same bytes than from the model file as shipped. `physical_store.cpp:308-320`
+  splits an expert copy into 128 KiB chunks and runs one `pread_exact_async` per chunk over the
+  pool, so each chunk costs one submit and one wait. Every number below opens the file with
+  `FILE_FLAG_NO_BUFFERING`, reads random 2 MiB extents in 128 KiB chunks, 4 threads, 512 MiB per
+  run, on G: (XPG GAMMIX S70, NVMe):
+  - the 53.5 GiB V4 model file: 0.37, 0.39, 0.40; 0.37, 0.39, 0.40 seven minutes later; 0.34,
+    0.40, 0.39 in a third session. One thread 0.25-0.30. Sequential 1 MiB requests 1.49-1.88.
+    `fsutil file queryextents` reports **one** extent.
+  - a fresh 50 GiB copy of the same bytes on the same volume: 1.95, 1.94, 1.92 straight after the
+    write; 1.79, 1.77, 1.73 after 10 minutes idle; 1.82, 1.81, 1.76 in a third session.
+    Sequential 1 MiB requests 2.18-2.90. `fsutil` reports **102** extents.
 
-  *Impact:* a deeper queue only helps up to the file's own rate. On the model file as it sits
-  today, four reads in flight already reach it (0.37 against 0.25 for one), and posting 32 or
-  128 before waiting does not beat that (0.38 and 0.33). On the fresh copy the same queue is
-  worth 2.8x (0.58 to 1.63) because that file reads four times faster. The 12.12x in uGDS
-  (2610.30868) is a small-request, many-queue result and does not transfer here.
-  *Fix:* none in the engine. Copy the GGUF to a new file and repeat this test before trusting
-  either figure; the engine already asks the file for what it can deliver. Why the aged file
-  is slower is **inferred** to be the drive serving recently written blocks from its own
-  cache; 7 minutes of idle did not settle it either way, so it stays open. The engine is not
-  the bottleneck in that gap.
+  *Impact:* a paged run on the file as stored today should expect about **0.4 GB/s**, and one
+  reading a rewritten copy about **1.8 GB/s**. Fragmentation is ruled out as the cause, since the
+  slow file is the contiguous one. The cause is **inferred** to be block age: the model was
+  written in August and the copy a few minutes before the test, so the copy's blocks were still
+  in the drive's fast write path. Whether a copy keeps that rate for days is untested.
+  *Fix:* none in the engine. Rewrite the GGUF (copy, delete, rename), re-measure, and measure
+  again a day later. Queue depth still cannot beat a file's own rate: on the model file four
+  reads in flight reach it (0.37 against 0.25 for one), and posting 32 or 128 before waiting does
+  not beat that (0.38 and 0.33).
+
 
 
 Three Windows routes to get model bytes from NVMe towards a device, if a GPU path is ever
