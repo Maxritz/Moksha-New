@@ -310,6 +310,23 @@ not device reads. Do not use them as a cold-read target. No storage API lifts th
 of the file it reads (F10b); DirectStorage removes the copy and the per-read CPU cost, which
 is a different saving.
 
+**Paged decode, measured 2026-12-10.** The V4 file cannot be run: `arch: 'deepseek4' needs
+the DeepSeek V4 sparse-attention block layout` is the clean refusal. The run below uses
+`Qwen3-30B-A3B-abliterated-erotic.i1-Q2_K.gguf` (11.2 GiB, 48 layers, 128 experts, top 8),
+`--paged --copy`, 10-token prompt, 8 threads, 96 GiB box.
+
+| ring | decode | bytes read | per token | misses/loads |
+|---|---|---|---|---|
+| 128 slots | 6.11 tok/s, 164 ms | 10.48 GiB over 16 extra tokens | 655 MiB | 13023/13023 |
+| 1024 slots | 10.55 tok/s, 95 ms | 7.97 GiB total | 348 MiB | 4140/13023 acquires |
+
+At ring 128 the arithmetic against the 0.39 GB/s file rate would be 1.68 s per token, and the
+run took 0.164 s. That gap is the page cache, not the engine: an 11.2 GiB model on a 96 GiB box
+is resident after the first pass, so the 655 MiB a token counts as read costs RAM bandwidth
+(655 MiB / 164 ms is 4.0 GB/s, above the drive's own rate). No supported file here is larger
+than RAM, so a real "how much of a token is disk" figure needs a file bigger than 96 GiB, and
+the only two that size are the V4 and V4.1 files this build refuses.
+
 The same document set does support one thing Moksha already has. PSR (2610.34721, section
 32.1) routes against a deterministic logical cache so that transfer timing can move only the
 clock, never the selection. That is the `L`/`P` split in this engine, and it is what makes
