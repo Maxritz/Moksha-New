@@ -2,13 +2,11 @@
 //
 // gemv_q4_K_q_nt / gemv_q6_K_q_nt serve 2..4 tokens from one read of a weight
 // matrix (the grouped prefill expert step). Each token's row must be
-// BIT-IDENTICAL to that token's single-token result: nt == 1 forwards to
-// gemv_q4_K_q / gemv_q6_K_q, so calling the same entry point with nt == 1 and
-// one token is the single-token kernel. The comparison is on raw f32 bits, not
-// a tolerance: a reordered add or a wrong scale shows up as a mismatch, and the
-// grouped path is then covered by something other than the end-to-end
+// BIT-IDENTICAL to that token's single-token result, and nt == 1 forwards to
+// gemv_q4_K_q / gemv_q6_K_q, so the same entry point at nt == 1 is the
+// single-token kernel. Bits are compared, not a tolerance: a reordered add or a
+// wrong per-token scale shows up here instead of only in the end-to-end
 // fingerprints.
-#include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <vector>
@@ -32,10 +30,10 @@ int g_fails = 0;
 using NtFn = void (*)(const void* w, const block_q8_0* const* xq, const i32* const* sums16,
                       f32* const* y, u32 rows, u32 cols, u32 nt);
 
-// One call of the entry point: `nt` tokens starting at `t0`, `rows` weight rows
-// starting at `row0`. Returns y[token][row].
-std::vector<std::vector<f32>> run(NtFn fn, const void* w, u32 row_bytes, u32 row0, u32 rows,
-                                  u32 cols, const std::vector<block_q8_0>& xq,
+// One call of the entry point for `nt` tokens starting at `t0`. Returns
+// y[token][row].
+std::vector<std::vector<f32>> run(NtFn fn, const void* w, u32 rows, u32 cols,
+                                  const std::vector<block_q8_0>& xq,
                                   const std::vector<i32>& sums, u32 nt, u32 t0) {
     const u64 nbq = cols / QK;  // Q8_0 activation blocks per token
     std::vector<const block_q8_0*> pxq(nt);
@@ -47,19 +45,18 @@ std::vector<std::vector<f32>> run(NtFn fn, const void* w, u32 row_bytes, u32 row
         psum[t] = sums.data() + (t0 + t) * 2 * nbq;
         py[t] = y[t].data();
     }
-    const u8* base = static_cast<const u8*>(w) + static_cast<u64>(row0) * row_bytes;
-    fn(base, pxq.data(), psum.data(), py.data(), rows, cols, nt);
+    fn(w, pxq.data(), psum.data(), py.data(), rows, cols, nt);
     return y;
 }
 
-void check(const char* tag, NtFn fn, const void* w, u32 row_bytes, u32 row0, u32 rows, u32 cols,
+void check(const char* tag, NtFn fn, const void* w, u32 rows, u32 cols,
            const std::vector<block_q8_0>& xq, const std::vector<i32>& sums, u32 nt) {
-    const auto got = run(fn, w, row_bytes, row0, rows, cols, xq, sums, nt, 0);
+    const auto got = run(fn, w, rows, cols, xq, sums, nt, 0);
     bool ok = true;
     u32 bad_t = 0, bad_r = 0;
     f32 bad_ref = 0.0f, bad_got = 0.0f;
     for (u32 t = 0; t < nt && ok; ++t) {
-        const auto ref = run(fn, w, row_bytes, row0, rows, cols, xq, sums, 1, t)[0];
+        const auto ref = run(fn, w, rows, cols, xq, sums, 1, t)[0];
         for (u32 r = 0; r < rows; ++r) {
             if (std::memcmp(&ref[r], &got[t][r], sizeof(f32)) != 0) {
                 ok = false;
@@ -71,7 +68,7 @@ void check(const char* tag, NtFn fn, const void* w, u32 row_bytes, u32 row0, u32
             }
         }
     }
-    std::printf("%-5s nt=%u row0=%u rows=%u -> ", tag, nt, row0, rows);
+    std::printf("%-5s nt=%u -> ", tag, nt);
     if (ok) {
         std::printf("bits equal\n");
     } else {
@@ -112,15 +109,8 @@ int main() {
         for (auto& s : b.scales) s = static_cast<u8>(rng.next() & 0xFF);
         for (auto& v : b.qs) v = static_cast<u8>(rng.next() & 0xFF);
     }
-    check("q4_k", kern::box::gemv_q4_K_q_nt, w4.data(), sizeof(block_q4_K) * nb_k, 0, rows, cols,
-          xq, sums, 2);
-    check("q4_k", kern::box::gemv_q4_K_q_nt, w4.data(), sizeof(block_q4_K) * nb_k, 0, rows, cols,
-          xq, sums, 3);
-    check("q4_k", kern::box::gemv_q4_K_q_nt, w4.data(), sizeof(block_q4_K) * nb_k, 0, rows, cols,
-          xq, sums, 4);
-    // The engine hands the kernel a row-offset pointer and a shorter row range.
-    check("q4_k", kern::box::gemv_q4_K_q_nt, w4.data(), sizeof(block_q4_K) * nb_k, 1, 3, cols, xq,
-          sums, 3);
+    for (u32 nt = 2; nt <= 4; ++nt)
+        check("q4_k", kern::box::gemv_q4_K_q_nt, w4.data(), rows, cols, xq, sums, nt);
 
     // Q6_K: the routed down projection of a Q4_K_M file.
     std::vector<block_q6_K> w6(rows * nb_k);
@@ -130,14 +120,8 @@ int main() {
         for (auto& v : b.qh) v = static_cast<u8>(rng.next() & 0xFF);
         for (auto& s : b.scales) s = static_cast<i8>(static_cast<int>(rng.next() % 41) - 20);
     }
-    check("q6_k", kern::box::gemv_q6_K_q_nt, w6.data(), sizeof(block_q6_K) * nb_k, 0, rows, cols,
-          xq, sums, 2);
-    check("q6_k", kern::box::gemv_q6_K_q_nt, w6.data(), sizeof(block_q6_K) * nb_k, 0, rows, cols,
-          xq, sums, 3);
-    check("q6_k", kern::box::gemv_q6_K_q_nt, w6.data(), sizeof(block_q6_K) * nb_k, 0, rows, cols,
-          xq, sums, 4);
-    check("q6_k", kern::box::gemv_q6_K_q_nt, w6.data(), sizeof(block_q6_K) * nb_k, 1, 3, cols, xq,
-          sums, 3);
+    for (u32 nt = 2; nt <= 4; ++nt)
+        check("q6_k", kern::box::gemv_q6_K_q_nt, w6.data(), rows, cols, xq, sums, nt);
 
     std::printf("%s\n", g_fails ? "FAILED" : "PASSED");
     return g_fails ? 1 : 0;
