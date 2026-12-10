@@ -92,20 +92,46 @@ layers, so it routes by token id and carries no router bias.
 ## 4. V4 Flash: the tensors of `blk.2`
 
 `blk.2` is the first layer with a compressor, and it is an indexer source layer.
-It carries the 24 tensors of `blk.0` plus these 10, 34 in all:
+It has 34 tensors: the same 24 as `blk.0` plus 10 for the compressor and the
+indexer. They are listed below in file order, which puts the expert tensors
+first.
 
 | tensor | shape | type | role |
 | --- | --- | --- | --- |
-| `attn_compressor_kv.weight` | [4096, 1024] | F16 | 4096 -> 1024 compressed kv |
-| `attn_compressor_gate.weight` | [4096, 1024] | F16 | 4096 -> 1024 compressor gate |
-| `attn_compressor_norm.weight` | [512] | F32 | norm on the compressed kv |
+| `ffn_gate_tid2eid.weight` | [6, 129280] | I32 | token id -> 6 expert ids, hash layers only |
+| `ffn_gate_exps.weight` | [4096, 2048, 160] | IQ2_XXS | per-expert gate, 4096 -> 2048 |
+| `ffn_down_exps.weight` | [2048, 4096, 160] | Q2_K | per-expert down, 2048 -> 4096 |
+| `ffn_up_exps.weight` | [4096, 2048, 160] | IQ2_XXS | per-expert up, 4096 -> 2048 |
+| `attn_sinks.weight` | [64] | F32 | one attention sink logit per head |
 | `attn_compressor_ape.weight` | [1024, 4] | F16 | 4 absolute position rows of 1024 |
-| `indexer_compressor_kv.weight` | [4096, 256] | F16 | 4096 -> 256 indexer key |
-| `indexer_compressor_gate.weight` | [4096, 256] | F16 | 4096 -> 256 indexer gate |
-| `indexer_compressor_norm.weight` | [128] | F32 | norm on the indexer key |
+| `attn_compressor_norm.weight` | [512] | F32 | norm on the compressed kv |
+| `attn_compressor_gate.weight` | [4096, 1024] | F16 | 4096 -> 1024 compressor gate |
+| `attn_compressor_kv.weight` | [4096, 1024] | F16 | 4096 -> 1024 compressed kv |
 | `indexer_compressor_ape.weight` | [256, 4] | F16 | 4 position rows of 256 |
+| `indexer_compressor_norm.weight` | [128] | F32 | norm on the indexer key |
+| `indexer_compressor_gate.weight` | [4096, 256] | F16 | 4096 -> 256 indexer gate |
+| `indexer_compressor_kv.weight` | [4096, 256] | F16 | 4096 -> 256 indexer key |
 | `indexer.proj.weight` | [4096, 64] | F16 | 4096 -> 64 indexer query |
 | `indexer.attn_q_b.weight` | [1024, 8192] | F16 | 1024 -> 8192 = 64 heads x 128 |
+| `attn_kv_a_norm.weight` | [512] | F32 | RMS norm on the kv latent |
+| `attn_q_a_norm.weight` | [1024] | F32 | RMS norm on the query latent |
+| `attn_kv.weight` | [4096, 512] | Q8_0 | 4096 -> 512 shared key/value latent |
+| `attn_output_a.weight` | [4096, 8192] | Q8_0 | 4096 -> 8192 = 8 groups x 1024 |
+| `attn_output_b.weight` | [8192, 4096] | Q8_0 | 8192 -> 4096 output |
+| `attn_q_a.weight` | [4096, 1024] | Q8_0 | 4096 -> 1024 query down-projection |
+| `attn_q_b.weight` | [1024, 32768] | Q8_0 | 1024 -> 32768 = 64 heads x 512 |
+| `attn_norm.weight` | [4096] | F32 | RMS norm before attention |
+| `ffn_gate_inp.weight` | [4096, 160] | F16 | router, 4096 -> 160 kept experts |
+| `ffn_gate_shexp.weight` | [4096, 2048] | Q8_0 | shared expert gate |
+| `ffn_down_shexp.weight` | [2048, 4096] | Q8_0 | shared expert down |
+| `ffn_up_shexp.weight` | [4096, 2048] | Q8_0 | shared expert up |
+| `ffn_norm.weight` | [4096] | F32 | RMS norm before the FFN |
+| `hc_attn_base.weight` | [24] | F32 | hyper-connection mixer bias |
+| `hc_attn_fn.weight` | [16384, 24] | F16 | hyper-connection mixer for attention |
+| `hc_attn_scale.weight` | [3] | F32 | hyper-connection mixer scale |
+| `hc_ffn_base.weight` | [24] | F32 | hyper-connection mixer bias |
+| `hc_ffn_fn.weight` | [16384, 24] | F16 | hyper-connection mixer for the FFN |
+| `hc_ffn_scale.weight` | [3] | F32 | hyper-connection mixer scale |
 
 ## 5. V4 Flash: which layer has what
 
