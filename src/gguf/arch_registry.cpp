@@ -43,9 +43,9 @@ const ArchRequirement kNeeds[] = {
     {"nemotron_h_moe", "the Nemotron-H MoE block layout (gate-less routed experts)"},
     {"gemma4-assistant", "the Gemma 4 assistant block layout"},
     {"gemma3", "the Gemma 3 block layout"},
-    {"granite", "the Granite block layout"},
     {"phi3", "the Phi-3 block layout (needs the qwen4 pre-tokenizer with ignore_merges)"},
     {"starcoder2", "the StarCoder2 block layout"},
+    {"granite", "the Granite block layout (four scales and scaled residual implemented; still incoherent, needs the reference graph)"},
     {"laguna", "the Laguna block layout"},
     {"spark2_5", "the Spark 2.5 block layout"},
     {"dflash", "the DFlash block layout"},
@@ -119,7 +119,7 @@ bool arch_rope_norm(const char* arch) {
     // the q/k rows for the NORM archs: half-split on a permuted file rotates the
     // wrong pairs (Llama-3.2-1B read 6.58 nats wrong, 0.09 after the fix), while
     // consecutive pairs on an unpermuted one does the same to Qwen3.
-    static const char* kNorm[] = {"llama", "mistral", "mixtral", "mistral3", "deepseek2"};
+    static const char* kNorm[] = {"llama", "mistral", "mixtral", "mistral3", "deepseek2", "granite"};
     for (const char* n : kNorm) {
         if (std::strcmp(arch, n) == 0) return true;
     }
@@ -227,6 +227,29 @@ bool arch_resolve(const GgufFile& g, ModelConfig* cfg, char* err, u64 err_len) {
 
     // RoPE pairing per architecture; see arch_rope_norm.
     cfg->rope_norm = arch_rope_norm(a);
+
+    // granite applies four scales outside the weights: the embedding is
+    // multiplied by 12, every residual branch by 0.22, the attention logits
+    // by 1/64 (instead of 1/sqrt(head_dim)) and the output logits by 10.
+    // Without them the file loads and answers with garbage.
+    if (std::strcmp(a, "granite") == 0) {
+        cfg->is_granite = true;
+        if (!arch_f32(g, a, "attention.scale", &cfg->granite_attn_scale))
+            cfg->granite_attn_scale = 0.0f;
+        if (!arch_f32(g, a, "embedding_scale", &cfg->granite_embed_scale))
+            cfg->granite_embed_scale = 1.0f;
+        if (!arch_f32(g, a, "residual_scale", &cfg->granite_residual_scale))
+            cfg->granite_residual_scale = 1.0f;
+        if (!arch_f32(g, a, "logit_scale", &cfg->granite_logit_scale))
+            cfg->granite_logit_scale = 1.0f;
+        std::fprintf(stderr,
+                     "moksha: granite scales: attention %.6g, embedding %.4g, residual %.4g, "
+                     "logits %.4g\n",
+                     static_cast<double>(cfg->granite_attn_scale),
+                     static_cast<double>(cfg->granite_embed_scale),
+                     static_cast<double>(cfg->granite_residual_scale),
+                     static_cast<double>(cfg->granite_logit_scale));
+    }
 
     bool norm_topk = false;
     char key[160];

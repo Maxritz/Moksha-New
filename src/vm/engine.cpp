@@ -2585,6 +2585,21 @@ void Engine::gemv_down(TensorType td, const u8* const* wd, const f32* const* x, 
     }
 }
 
+// Granite scales every residual branch by a constant. For every other family
+// the scale is 1.0 and this is the plain vector add it replaced.
+void Engine::residual_add(f32* branch, u32 n) {
+    const f32 s = cfg_.granite_residual_scale;
+    if (s == 1.0f) {
+        kern::vec_add(x_, branch, n);
+        return;
+    }
+    for (u32 i = 0; i < n; ++i) x_[i] += s * branch[i];
+}
+
+void Engine::logit_scale_apply() {
+    const f32 s = cfg_.granite_logit_scale;
+    if (s != 1.0f) kern::vec_scale(logits_, s, cfg_.n_vocab);
+}
 void Engine::attention(u32 kv_slot, u32 pos, const f32* sinks) {
     AttnCtx c;
     c.q = q_;
@@ -2601,7 +2616,9 @@ void Engine::attention(u32 kv_slot, u32 pos, const f32* sinks) {
     c.pos = pos;
     c.swa = cfg_.n_swa;
     c.sinks = sinks;
-    c.scale = 1.0f / std::sqrt(static_cast<f32>(cfg_.n_head_dim));
+    c.scale = cfg_.granite_attn_scale > 0.0f
+                  ? cfg_.granite_attn_scale
+                  : 1.0f / std::sqrt(static_cast<f32>(cfg_.n_head_dim));
     pool_.run(attn_task, &c, cfg_.n_head);
 }
 
@@ -3287,7 +3304,7 @@ bool Engine::moe(u32 layer, const f32* xin) {
         }
         if (trace) trace->ffn_down += now_s() - phase_t;
         probe_dense_down(layer, pos_, L.ffn_down.t, L.ffn_down.p, act_, down_, cfg_.n_embd, ff);
-        kern::vec_add(x_, down_, cfg_.n_embd);
+        residual_add(down_, cfg_.n_embd);
         route_counts_[layer] = 0;
         return true;
     }
@@ -3566,7 +3583,7 @@ bool Engine::moe(u32 layer, const f32* xin) {
     }
     dump_node(pos_, layer, "moe_out", moe_out_, cfg_.n_embd);
 
-    kern::vec_add(x_, moe_out_, cfg_.n_embd);
+    residual_add(moe_out_, cfg_.n_embd);
 
     logical_.record(layer, sel, k);
     route_counts_[layer] = k;
@@ -3647,7 +3664,7 @@ bool Engine::forward_mla(u32 token, u32 pos) {
         std::memcpy(dst, mla_kvc_, (u64)(kl + kr) * sizeof(f32));
         mla_attention(kv_slot, pos, L);
         gemv(L.wo.t, L.wo.p, attn_, proj_, cfg_.n_embd, cfg_.n_head * hvv);
-        kern::vec_add(x_, proj_, cfg_.n_embd);
+        residual_add(proj_, cfg_.n_embd);
         kern::rmsnorm(xb_, x_, L.ffn_norm, cfg_.n_embd, cfg_.rms_eps);
         return moe(l, xb_);
     };
@@ -3661,7 +3678,10 @@ bool Engine::forward_mla(u32 token, u32 pos) {
         if (!run_layer(l, loop_begin_ + span * loops_ + (l - loop_end_))) return false;
 
     kern::rmsnorm(xb_, x_, out_norm_, cfg_.n_embd, cfg_.rms_eps);
-    if (want_logits_) gemv(out_w_.t, out_w_.p, xb_, logits_, cfg_.n_vocab, cfg_.n_embd);
+    if (want_logits_) {
+        gemv(out_w_.t, out_w_.p, xb_, logits_, cfg_.n_vocab, cfg_.n_embd);
+        logit_scale_apply();
+    }
     ++stats_.tokens;
     ++pos_;
     return true;
@@ -4057,6 +4077,7 @@ bool Engine::forward_qwen35(u32 token, u32 pos) {
     const u8* row =
         static_cast<const u8*>(tok_embd_.p) + static_cast<u64>(token) * tok_embd_.row_bytes();
     kern::dequant_row(tok_embd_.t, row, x_, cfg_.n_embd);
+    if (cfg_.granite_embed_scale != 1.0f) kern::vec_scale(x_, cfg_.granite_embed_scale, cfg_.n_embd);
     if (has_hadamard_) fwht_inverse(x_, cfg_.n_embd);  // tied embedding: restore primal basis
     if (trace_on()) { trace_stage(prefilling_).embedding += now_s() - embed_t; ++trace_stage(prefilling_).embedded_tokens; }
     dump_node(pos, 0, "embd", x_, cfg_.n_embd);
@@ -4074,7 +4095,7 @@ bool Engine::forward_qwen35(u32 token, u32 pos) {
             qwen35_full_attn(l, l, pos);
         if (trace) phase_t = now_s();
         dump_node(pos, l, "attn_out", proj_, cfg_.n_embd);
-        kern::vec_add(x_, proj_, cfg_.n_embd);
+        residual_add(proj_, cfg_.n_embd);
         if (trace) { trace->residual += now_s() - phase_t; phase_t = now_s(); }
         dump_node(pos, l, "attn_res", x_, cfg_.n_embd);
         kern::rmsnorm(xb_, x_, L.ffn_norm, cfg_.n_embd, cfg_.rms_eps);
@@ -4178,7 +4199,7 @@ bool Engine::forward_nemotron_h(u32 token, u32 pos) {
         std::snprintf(nm, sizeof(nm), "blk.%u.ssm_in.weight", l);
         if (gguf_.tensor(nm)) {
             mamba2_layer(l);
-            kern::vec_add(x_, proj_, cfg_.n_embd);
+            residual_add(proj_, cfg_.n_embd);
         } else if (L.wq.p) {
             // standard GQA attention
             gemv(L.wq.t, L.wq.p, xb_, q_, cfg_.n_head * hd, cfg_.n_embd);
@@ -4189,7 +4210,7 @@ bool Engine::forward_nemotron_h(u32 token, u32 pos) {
             kv_.store(l, pos, k_, v_);
             attention(l, pos, nullptr);
             gemv(L.wo.t, L.wo.p, attn_, proj_, cfg_.n_embd, cfg_.n_head * hd);
-            kern::vec_add(x_, proj_, cfg_.n_embd);
+            residual_add(proj_, cfg_.n_embd);
         } else {
             if (!moe(l, xb_)) return false;  // dense FFN
         }
@@ -4327,7 +4348,7 @@ bool Engine::forward_gemma4(u32 token, u32 pos) {
 
         gemv(L.wo.t, L.wo.p, attn_, proj_, n_embd, q_dim);
         kern::rmsnorm(proj_, proj_, L.attn_post_norm, n_embd, cfg_.rms_eps);
-        kern::vec_add(x_, proj_, n_embd);
+        residual_add(proj_, n_embd);
 
         if (L.gate_inp.ok()) {
             if (!gemma4_moe(l, x_, down_)) return false;
@@ -4340,7 +4361,7 @@ bool Engine::forward_gemma4(u32 token, u32 pos) {
             gemv(L.ffn_down.t, L.ffn_down.p, act_, down_, n_embd, ff);
         }
         kern::rmsnorm(down_, down_, L.ffn_post_norm, n_embd, cfg_.rms_eps);
-        kern::vec_add(x_, down_, n_embd);
+        residual_add(down_, n_embd);
 
         if (pl) {
             std::memcpy(g_pe_in_, x_, static_cast<u64>(n_embd) * sizeof(f32));
@@ -5359,7 +5380,7 @@ bool Engine::forward_qwen35_batch(const u32* ids, u32 nt, u32 pos0) {
                 qwen35_linear_post(l);
                 dump_node(pos0 + t, l, "attn_out", proj_, cfg_.n_embd);
                 const f64 residual_t = trace ? now_s() : 0.0;
-                kern::vec_add(x_, proj_, cfg_.n_embd);
+                residual_add(proj_, cfg_.n_embd);
                 if (trace) trace->residual += now_s() - residual_t;
                 dump_node(pos0 + t, l, "attn_res", x_, cfg_.n_embd);
                 std::memcpy(xt, x_, static_cast<size_t>(cfg_.n_embd) * sizeof(f32));
@@ -5384,7 +5405,7 @@ bool Engine::forward_qwen35_batch(const u32* ids, u32 nt, u32 pos0) {
                 qwen35_full_attn(l, l, pos0 + t);
                 if (trace) phase_t = now_s();
                 dump_node(pos0 + t, l, "attn_out", proj_, cfg_.n_embd);
-                kern::vec_add(x_, proj_, cfg_.n_embd);
+                residual_add(proj_, cfg_.n_embd);
                 if (trace) { trace->residual += now_s() - phase_t; phase_t = now_s(); }
                 dump_node(pos0 + t, l, "attn_res", x_, cfg_.n_embd);
                 std::memcpy(xt, x_, static_cast<size_t>(cfg_.n_embd) * sizeof(f32));
@@ -5762,7 +5783,7 @@ bool Engine::forward(u32 token, u32 pos) {
             kern::rmsnorm(attn_, attn_, L.attn_sub_norm, q_dim_, cfg_.rms_eps);
         gemv(L.wo.t, L.wo.p, attn_, proj_, cfg_.n_embd, q_dim_);
         if (L.bo) kern::vec_add(proj_, L.bo, cfg_.n_embd);  // gpt-oss attn_output bias
-        kern::vec_add(x_, proj_, cfg_.n_embd);
+        residual_add(proj_, cfg_.n_embd);
 
         kern::rmsnorm(xb_, x_, L.ffn_norm, cfg_.n_embd, cfg_.rms_eps);
         return moe(l, xb_);

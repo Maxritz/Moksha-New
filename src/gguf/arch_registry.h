@@ -95,6 +95,12 @@ struct ModelConfig {
     u8 layer_has_kv[kMaxLayers] = {};      // 1 = writes its own KV
     u8 layer_is_swa[kMaxLayers] = {};      // 1 = sliding-window attention
     bool is_gemma4 = false;
+    // granite: four scalars the graph applies outside the weights.
+    bool is_granite = false;
+    f32 granite_attn_scale = 0.0f;  // 0 = 1/sqrt(head_dim)
+    f32 granite_embed_scale = 1.0f;
+    f32 granite_residual_scale = 1.0f;
+    f32 granite_logit_scale = 1.0f;
     u32 n_embd_per_layer = 0;   // per-layer embedding width (PLE)
     u32 n_layer_kv_from_start = 0;
     u32 n_head_dim_swa = 0;     // sliding-window head dim

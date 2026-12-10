@@ -144,9 +144,13 @@ build: TQ1_0, TQ2_0, IQ3_S, IQ3_XXS, ROCMFP6 and ROCMFP2.
 dense decoders but the registry refuses them. **Tested, not assumed:** adding all
 three to the binding table gives `missing attn_q` (phi3, fused `attn_qkv`),
 `missing dense FFN tensors` (starcoder2, non-gated MLP) and a *load* plus fluent
-garbage at 9.76 tok/s (granite, four unapplied scales). All three went back to
-the refusal table: a named refusal beats wrong text. Each now names the exact
-missing part. |
+garbage at 9.76 tok/s (granite). Granite then got its four scales
+(`attention.scale` 0.015625, `embedding_scale` 12, `residual_scale` 0.22,
+`logit_scale` 10), a scaled residual add and NEOX-to-NORM RoPE: the glyph soup
+became mostly ASCII and EOS on some prompts, but the text is still not coherent
+at 9.9 tok/s. Three differences are ruled out, one remains; the file refuses
+again, and the scales stay in the tree for the next attempt. All three stayed
+refused: a named refusal beats wrong text. |
 | B2 | P1 | The largest refused classes are draft heads: dflash 7, dspark 2,
 dflash-draft 1, qwen35-dflash-draft 1, deepseek4-dspark 1. They are companions to
 a base model, so the base model matters more than the drafter. |
