@@ -327,7 +327,10 @@ misses land where; the result does not. So at 128 slots on this file a decode to
 device for about a second, and the quicker figure was RAM.
 
 **Paged decode, measured 2026-12-10.** The V4 file cannot be run: `arch: 'deepseek4' needs
-the DeepSeek V4 sparse-attention block layout` is the clean refusal. The run below uses
+the DeepSeek V4 sparse-attention block layout` is the clean refusal. `moksha_bench` now prints
+the store counters and one `stopped` line for that case, carrying the reason, the file, the
+mode, the ring and step counts, and the time the attempt took, so a refusal cannot read as if
+no run was made. The run below uses
 `Qwen3-30B-A3B-abliterated-erotic.i1-Q2_K.gguf` (11.2 GiB, 48 layers, 128 experts, top 8),
 `--paged --copy`, 10-token prompt, 8 threads, 96 GiB box.
 

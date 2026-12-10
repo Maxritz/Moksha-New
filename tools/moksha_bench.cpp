@@ -1,4 +1,5 @@
 // MOKSHA — roofline / throughput probe (Gate M0 helper).
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -281,8 +282,31 @@ int main(int argc, char** argv) {
     if (expert_count) e.set_expert_count_path(expert_count);
     if (expert_pin) e.set_expert_pin(expert_pin);
     char err[512];
+    err[0] = 0;
+    const auto load_t0 = std::chrono::steady_clock::now();
     if (!e.load(model, o, err, sizeof(err))) {
-        std::fprintf(stderr, "load failed: %s\n", err);
+        // One line, because a bare refusal hides that a run was attempted and
+        // with what. It carries the flags, how long the attempt took, the store
+        // counters (all zero, since no expert was ever asked for) and the reason.
+        const double sec =
+            std::chrono::duration<double>(std::chrono::steady_clock::now() - load_t0).count();
+        const moksha::StoreStats& st = e.store().stats();
+        // The counters a completed run would have printed. Every one is zero here:
+        // the run stopped before it asked for a single expert.
+        std::printf("experts    loads %llu | %.1f MiB | prefetched %llu | hits %llu | misses %llu | "
+                    "evictions %llu\n",
+                    (unsigned long long)st.loads.load(),
+                    static_cast<double>(st.bytes_read.load()) / (1024.0 * 1024.0),
+                    (unsigned long long)st.prefetched.load(), (unsigned long long)st.hits.load(),
+                    (unsigned long long)st.misses.load(),
+                    (unsigned long long)st.evictions.load());
+        // One line for the stop: what was attempted, with what, how long it took
+        // and why it ended, so a refusal cannot be mistaken for no attempt.
+        std::printf("stopped    %s | attempted %s | mode %s%s%s | slots %d | steps %d | "
+                    "threads %d | after %.2f s\n",
+                    err[0] ? err : "load failed without a reason", model,
+                    paged ? "paged" : "resident", zero_copy ? "+map" : "+copy",
+                    direct_io ? "+no-cache" : "", slots, steps, threads, sec);
         return 1;
     }
     const moksha::ModelConfig& c = e.config();
