@@ -361,19 +361,47 @@ paths: `[warm] experts=288` on both; identical `fingerprint`.
 
 **Grouping does not replace the layered pass.** The grouped step (`moe_batch()`,
 `MOKSHA_PREFILL_EXPERT_GROUP`) only takes Q4_K gate/up with Q4_K or Q6_K down, and it is the
-fallback path: the default prefill is the layered one, so one file cannot show both.
+fallback path: the default prefill is the layered one.
 
 - **30B Q2_K**: the grouped step declines on the expert type, so group 4 and group 32 give
   the same run, the per-token loop. The group setting moves nothing on this file.
 - **Ornith**: a group of 64 cut device reads by only 1.9%. The reads this file waits on are
   not the ones grouping can merge, so a bigger group does not close the gap.
-- **No file here has both Q4_K experts and a layered-eligible arch.** That is the plain
-  reason the grouped and layered numbers never meet on one model. The Q4_K file of that 30B
-  model would answer it, but the copy here is incomplete (18.6 GB of the 21.1 GB file), so it
-  cannot be loaded.
 
-The expert-group results above are as measured on those two files. No run here put a Q4_K
-expert file on the layered path, because no such file here loads.
+**Gate 4, measured 2026-12-10: one Q4_K file, all three columns.**
+`Qwen3-30B-A3B-Q4_K_M.gguf` (18.6 GB, 48 layers, 128 experts, top 8, gate/up Q4_K 2048x768,
+down Q6_K). It is the file the earlier attempts did not have: its experts are the type the
+grouped step accepts, and its arch (`qwen3moe`) is eligible for the layered pass. The local
+copy is the whole file (18,556,685,824 bytes, the same length the host reports), so it loads.
+8 threads, `--paged --copy --no-cache` so every byte is a device read, `--steps 0` so the
+numbers are prefill only, 300-token prompt, ring pinned at 512 slots.
+
+| run | expert reads | MiB read | reads / token | MiB / token | prefill | fingerprint |
+|---|---|---|---|---|---|---|
+| group 4 | 57,653 | 157,882.8 | 192.2 | 526.3 | 119.8 s | `0f691a3508e257b7` |
+| group 64 | 57,653 | 157,882.8 | 192.2 | 526.3 | 113.4 s | `0f691a3508e257b7` |
+| layered | 2,694 | 7,339.1 | 9.0 | 24.5 | 22.7 s | `0f691a3508e257b7` |
+
+All three runs returned the same `fingerprint` and `fp_pre` `0f691a3508e257b7`, the same
+`fpnum` and `fpnum_pre` `8aaae0f0566a4dc5`, and the same `fpout` `14650fb0739d0383`. So the
+path moved the time and the bytes, not the logits.
+
+**Why group 4 and group 64 are the same row.** They are the same code path on this file. The
+chunked prefill reaches `moe_batch()` only through `forward_qwen35_batch()`, and this is a
+standard decoder, so the group value changes nothing: both runs read the same 57,653 experts
+and the same bytes. The 6 s between them is run-to-run noise, not a grouping effect. Against
+group 4, the layered pass reads 21.4x fewer experts, 21.5x fewer bytes, and finishes 5.3x
+sooner.
+
+**Why the group columns stay on the per-token loop.** The grouped step does accept this file.
+Wired into the chunk path as a local change, it cut reads from 25,259 to 2,542 and prefill from
+15.7 s to 5.0 s at 100 tokens and 512 slots. But `moe_batch()` is not bit-exact against `moe()`
+on this file, so the change is not committed: `test_moe_batch` fails at logit 0, 6.53825998
+from the grouped step against 6.56308746 from the per-token loop, with `MOKSHA_PREFILL_LAYER=0`.
+On this file layer 0 routes the same 8 experts with the same weights in both paths, and the two
+layer-0 routed sums agree, so the first difference is further down. Until that is fixed the
+group setting is not a column that can be trusted on this model, and the table above shows the
+code as it stands.
 
 Checked again after the flip, on models that decline the path: `Opus4.7-GODs.Ghost.Codex.Distill.4B-Q8_0`
 (qwen35, dense) prints `declined: dense model`, and MiniCPM-V-4.7-35B-A3B (qwen35moe) prints
