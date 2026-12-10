@@ -102,13 +102,17 @@ int main() {
 
     // Q4_K: random nibbles and random 6-bit scales, as in test_kquant.
     const u32 nb_k = cols / QK_K;
-    std::vector<block_q4_K> w4(rows * nb_k);
-    for (auto& b : w4) {
-        b.d = float_to_half(0.01f);
-        b.dmin = float_to_half(0.005f);
-        for (auto& s : b.scales) s = static_cast<u8>(rng.next() & 0xFF);
-        for (auto& v : b.qs) v = static_cast<u8>(rng.next() & 0xFF);
-    }
+    auto make_q4 = [&](u32 nrows, u32 nb) {
+        std::vector<block_q4_K> w(nrows * nb);
+        for (auto& b : w) {
+            b.d = float_to_half(0.01f);
+            b.dmin = float_to_half(0.005f);
+            for (auto& s : b.scales) s = static_cast<u8>(rng.next() & 0xFF);
+            for (auto& v : b.qs) v = static_cast<u8>(rng.next() & 0xFF);
+        }
+        return w;
+    };
+    const std::vector<block_q4_K> w4 = make_q4(rows, nb_k);
     for (u32 nt = 2; nt <= 4; ++nt)
         check("q4_k", kern::box::gemv_q4_K_q_nt, w4.data(), rows, cols, xq, sums, nt);
 
@@ -141,6 +145,10 @@ int main() {
     }
     const std::vector<block_q6_K> w6s = make_q6(rows, cols2 / QK_K);
     check("q6_k", kern::box::gemv_q6_K_q_nt, w6s.data(), rows, cols2, xq2, sums2, 4);
+    // Q4_K serves the down projection too when a file keeps it in Q4_K, so both
+    // grouped kernels get the two-block width.
+    const std::vector<block_q4_K> w4s = make_q4(rows, cols2 / QK_K);
+    check("q4_k", kern::box::gemv_q4_K_q_nt, w4s.data(), rows, cols2, xq2, sums2, 4);
 
     std::printf("%s\n", g_fails ? "FAILED" : "PASSED");
     return g_fails ? 1 : 0;
