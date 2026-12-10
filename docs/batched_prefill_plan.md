@@ -1,5 +1,10 @@
 # Batched Prefill — Design & Implementation Plan
 
+> **Status, 2026-12-10.** Stages A to D are built: `forward_batch()` runs batched QKV/wo GEMM,
+> batched attention and the dense FFN, and `moe_batch()` runs the expert step expert-major for
+> Q4_K/Q6_K experts. The plan below is kept as written; section "Layer-major prefill" at the end
+> covers what is still missing for MoE models.
+
 Goal: replace the token-by-token `prefill()` (currently `forward()` called n times,
 ~9 tok/s) with a **batched** path that processes all n prompt tokens together
 (target 400+ tok/s on Llama-3.2-1B, per the 2-core SFM reference).
@@ -105,3 +110,99 @@ once per token, then FMA GEMM) — the 0.5→8 tok/s fix. Separate change, separ
 - `prefill_batch_max` default 256 (chunk larger prompts). OK?
 - First target model to validate end-to-end: **Llama-3.2-1B Q8_0** (your master
   target) — then gpt-oss MoE, then K-quants (Spark/Qwen3-8B).
+
+---
+
+## Layer-major prefill: one expert pass per layer for the whole prompt
+
+### The gap, in code
+
+- `forward_batch()` declines every routed layer: `if (cfg_.n_expert && !L.has_dense_ffn) return false;`
+  (`engine.cpp:5186`). A MoE prompt therefore falls back to `forward()`, one token at a time.
+- `moe_batch()` (`engine.cpp:2629`) is the expert-major step, but it takes `nt` tokens at a time and
+  declines unless the experts are Q4_K gate/up and Q4_K or Q6_K down. The V4 file is IQ2XXS, so it
+  declines there.
+- `prefill()` cuts the prompt into `prefill_batch_max_` (256) token chunks (`engine.cpp:5331`).
+
+So today an expert is read once per (layer, chunk) at best. A 64K prompt is 256 chunks, which is
+the 11.7 TB figure in the report against 47 GB for a layer-major pass.
+
+### The move
+
+Invert the two loops for the expert step only. For each layer L:
+
+1. Run attention for every chunk of the prompt, in position order, and keep each token's
+   `ffn_norm` input. Chunk c needs the keys of positions before it, and those were written at
+   this same layer by chunks before c, so the order is fine.
+2. Run one expert pass over all `n` tokens of the layer.
+3. Add the routed sum back to the residual.
+
+Attention repeats per chunk as it does now. Only the expert step becomes layer-wide.
+
+### Two ways to run the expert pass
+
+**A. Whole-prompt staging, no new kernel.** Route all `n` tokens, take the union of their picks,
+pin it, then run the existing per-token `moe()` for all of them. This is `stage_chunk_experts()`
+(`engine.cpp:2556`) with `nt = n` instead of a chunk. It only works when the union fits the slot
+ring with room to spare; for V4 (256 experts, top 6) a long prompt uses nearly every expert, so
+this needs a ring of several hundred slots. Cheap to try, and it is the first measurement.
+
+**B. Expert-major over the prompt, any expert type.** New `moe_layer_major(layer, n)`:
+route every token once, invert the routing to a token list per expert, then for each expert
+acquire it once and run `gemv` gate/up, `swiglu`, `gemv` down for each token on its list, and
+accumulate `w * down` into that token's contribution row. Accumulate in the same order `moe()`
+uses (expert ids ascending, `LogicalCache::order_ascending`), and add the row to the residual once
+at the end. This reuses `moe()`'s arithmetic exactly and does not care about the expert type,
+which is what makes it work on IQ2 files where `moe_batch()` declines.
+
+B is the one that moves the number. A is the cheap check that the theory holds on this box.
+
+### Memory it costs
+
+The expert pass needs the layer's inputs and one contribution row per token, both in f32, plus
+the residual rows. That is three buffers of `n x n_embd`:
+
+| prompt | @ n_embd 4096 | @ n_embd 5120 |
+|---|---|---|
+| 4K | 192 MiB | 240 MiB |
+| 8K | 384 MiB | 480 MiB |
+| 16K | 768 MiB | 960 MiB |
+| 64K | 3.0 GiB | 3.75 GiB |
+
+Per token that is 48 KiB at 4096 and 60 KiB at 5120. Routing tables add `n x k x 8` bytes, which
+is 3 MB at 64K and does not matter. KV cache and every other buffer stay as they are.
+
+The contribution row cannot be skipped by adding straight into the residual: `moe()` sums each
+token's experts into a temporary and adds once, so adding per expert would change the rounding
+and break bit-exactness.
+
+Cap: `n_max = budget / (3 * n_embd * 4)`. With a 512 MiB default that is 10.9K tokens at 4096.
+Above the cap, fall back to chunked prefill for that prompt.
+
+### The gate
+
+1. **Exact logits.** Same prompt, layered on and off, raw logits identical (not just the same
+   greedy token). Reuse `moksha_logits` and the `test_logits_moe8_*` harness. This is the hard
+   gate; anything that moves a digit kills the change.
+2. **Traffic.** `StoreStats.bytes_read` per prompt token must fall by roughly the number of
+   chunks. Report the ratio, not just "faster". At 4K that is up to 16x, at 64K up to 256x; the
+   real figure is lower because the ring already keeps hot experts (mark **inferred** until run).
+3. **TTFT.** `moksha_bench` at 4K and 8K, before and after. Accept only if 1 holds and TTFT does
+   not rise.
+4. **Decode unchanged.** Same tokens and same decode rate after the prompt; the decode path is
+   not touched, and `moe_batch()`'s own gate stays as it is.
+
+### Order of work
+
+1. Lift `forward_batch()`'s layer body into `run_layer_chunk(l, kv_slot, rows, nt)` that reads and
+   writes a passed activation base. No behaviour change; the dense-model logits gate it.
+2. `moe_layer_major(layer, n)` with a parity test against per-token `moe()` on a small MoE file,
+   the way `test_moe_batch` already checks `moe_batch()`.
+3. `prefill_layered(ids, n)`: chunk loop per layer, budget check, env switch
+   `MOKSHA_PREFILL_LAYER=1`, default off until gates 1 to 3 pass.
+4. Measure, then decide whether the default changes.
+
+### What it does not fix
+
+Attention cost, KV size, decode, and the bytes per expert. It only removes the repeat reads of
+the same expert inside one prompt.
