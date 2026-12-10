@@ -381,16 +381,28 @@ unpinned ring as `(budget - dense - kv - scratch) / slot_bytes`, capped at one s
 whole model for both files above (6144 and 10752 slots, peak RSS 13.3 and 42.3 GiB, against 82.9
 GiB free). The formula earns its keep only when the budget is pinned: at `--ram-gb 16` on the 53B
 it picks 3687 slots and 474 ms/token, where the 2048 ring it replaces gives 1505 ms. So the rule
-should keep its shape. Two guards are worth adding, and neither changes the arithmetic:
+should keep its shape. Two guards are now in (`engine.cpp:1001`, built 2026-12-10), and neither
+changes the arithmetic when the model cap binds:
 
 - Leave the page cache something. At `--ram-gb 16` on the 53B the rule spends 15.0 of 16.0 GiB
   (RSS 16.2 GiB with the mapping) on the arena, and the dense weights are mapped, not resident, so
-  every dense read on every token wants page cache the budget no longer has. Hold back
-  `min(2 GiB, 10%)` of the budget before the division. *Inferred:* the cost of the squeezed cache is
-  not measured here, because no file on this box is larger than RAM with `--no-cache` off.
-- Say the target out loud: ring >= working set. The rule cannot know the working set at load, but a
-  log line at load reporting `slots`, `slot_bytes` and the model's (layer, expert) count would make
-  a ring below the model visible, which is the case the user is paying for.
+  every dense read on every token wants page cache the budget no longer has. The rule now holds back
+  `min(2 GiB, 10%)` of the budget before the division. On the 35B Q4_K_M (2.46 MiB slots) a pinned
+  `--ram-gb 8` ring now comes out at 2096 slots (5.04 GiB); the hold-back there is 0.8 GiB, about
+  330 slots. A default run is unchanged, because the whole-model cap binds first (10240 slots,
+  24.61 GiB). *Inferred:* the cost of the
+  squeezed cache is not measured here, because no file on this box is larger than RAM with
+  `--no-cache` off.
+- Say the target out loud: ring >= working set. The rule cannot know the working set at load, but the
+  engine now prints the ring at load, so a ring below the model is visible:
+
+  ```
+  moksha: ring: 10240 slots x 2.46 MiB = 24.61 GiB; model has 10240 (layer, expert) pairs
+  moksha: ring: 2096 slots x 2.46 MiB = 5.04 GiB; model has 10240 (layer, expert) pairs (ring below the whole model)
+  ```
+
+  Same 35B file, default budget then `--ram-gb 8`. The line prints whenever a slot ring exists, so
+  a user-pinned `--slots` shows too.
 
 The `avail / 10`, cap-4096 rule in `physical_store.cpp:99-105` is a second, disagreeing formula. It
 only runs when the engine passes `n_slots == 0`, and the engine floors its own choice at 4, so it is

@@ -1000,7 +1000,12 @@ bool Engine::load(const char* path, const EngineOpts& opts, char* err, u64 err_l
     // free RAM, so the load either fits the budget or the ring shrinks to fit it.
     slots = opts.slots;
     if (!dense && paged && !zero_copy && slots == 0) {
-        u64 left = reserve > need ? reserve - need : 0;
+        // Leave the page cache something. The dense weights are mapped, not
+        // resident, so every dense read on every token wants cache. Without
+        // this hold-back a pinned budget would hand all of it to the ring.
+        const u64 hold = std::min<u64>(2ull << 30, reserve / 10);
+        const u64 usable = reserve > hold ? reserve - hold : 0;
+        u64 left = usable > need ? usable - need : 0;
         if (opts.warm && opts.warm_gb) {
             const u64 cap = static_cast<u64>(opts.warm_gb) << 30;
             if (left > cap) left = cap;
@@ -1014,6 +1019,18 @@ bool Engine::load(const char* path, const EngineOpts& opts, char* err, u64 err_l
         slots = static_cast<u32>(s < 4 ? 4 : s);
     }
     if (slots == 0) slots = 4;
+    if (!dense && paged && !zero_copy) {
+        // Say the ring out loud: a ring below the model is the case the user
+        // pays for, and it is invisible from the stats line alone.
+        const u64 model_slots = static_cast<u64>(cfg_.n_layer) * cfg_.n_expert;
+        const double ring_gib = static_cast<double>((u64)slots * slot_bytes) / kGiB;
+        std::fprintf(stderr,
+                     "moksha: ring: %u slots x %.2f MiB = %.2f GiB; model has %llu "
+                     "(layer, expert) pairs%s\n",
+                     slots, static_cast<double>(slot_bytes) / (1024.0 * 1024.0), ring_gib,
+                     static_cast<unsigned long long>(model_slots),
+                     slots < model_slots ? " (ring below the whole model)" : "");
+    }
     need += align64((u64)slots * slot_bytes) + (u64)slots * 128ull;
     if (!arena_.init(need)) return fail("cannot reserve engine arena");
 
