@@ -691,6 +691,48 @@ MOKSHA_AVX2 void gemm_q1_0(const void* w, const f32* x, f32* y, u32 rows, u32 co
     }
 }
 
+// Q4_0 GEMM: four tokens share one dequantised weight block, so the nibble
+// unpack, the int-to-float convert and the block scale multiply are done once
+// per four tokens instead of once per token. Same arithmetic as gemv_q4_0,
+// same order of accumulation per token.
+MOKSHA_AVX2 void gemm_q4_0(const void* w, const f32* x, f32* y, u32 rows, u32 cols,
+                           u32 n_tokens, u32 row0, u32 y_rows) {
+    const block_q4_0* W = static_cast<const block_q4_0*>(w);
+    const u32 nb = cols / QK;
+    const __m128i mask = _mm_set1_epi8(0x0F);
+    for (u32 r = 0; r < rows; ++r) {
+        const block_q4_0* row = W + static_cast<u64>(r) * nb;
+        for (u32 t0 = 0; t0 < n_tokens; t0 += 4) {
+            const u32 tn = std::min<u32>(4, n_tokens - t0);
+            __m256 acc[4] = {_mm256_setzero_ps(), _mm256_setzero_ps(), _mm256_setzero_ps(),
+                             _mm256_setzero_ps()};
+            for (u32 b = 0; b < nb; ++b) {
+                const f32 d = half_to_float(row[b].d);
+                const __m256 dv = _mm256_set1_ps(d);
+                const __m256 offset = _mm256_set1_ps(8.0f * d);
+                const f32* xb = x + static_cast<u64>(t0) * cols + static_cast<u64>(b) * QK;
+                for (u32 g = 0; g < 2; ++g) {
+                    const __m128i raw =
+                        _mm_loadl_epi64(reinterpret_cast<const __m128i*>(row[b].qs + g * 8));
+                    const __m128i lo = _mm_and_si128(raw, mask);
+                    const __m128i hi = _mm_and_si128(_mm_srli_epi16(raw, 4), mask);
+                    const __m256 lof = _mm256_sub_ps(
+                        _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(lo)), dv), offset);
+                    const __m256 hif = _mm256_sub_ps(
+                        _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(hi)), dv), offset);
+                    for (u32 q = 0; q < tn; ++q) {
+                        const f32* xj = xb + static_cast<u64>(q) * cols;
+                        acc[q] = _mm256_fmadd_ps(lof, _mm256_loadu_ps(xj + g * 8), acc[q]);
+                        acc[q] = _mm256_fmadd_ps(hif, _mm256_loadu_ps(xj + 16 + g * 8), acc[q]);
+                    }
+                }
+            }
+            for (u32 q = 0; q < tn; ++q)
+                y[static_cast<u64>(t0 + q) * y_rows + row0 + r] = hsum256(acc[q]);
+        }
+    }
+}
+
 // PQ2_0: the Q2_0 codec at group 128. One byte holds four 2-bit codes; a
 // 256-entry table turns a byte into its four (code - 1) values, so the weight
 // vector is a table load, a convert and one multiply by the block scale.
