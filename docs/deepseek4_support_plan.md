@@ -38,7 +38,7 @@ has no engram. V4.1 needs the vq decoder and 203 GB of engram tables on top.
 | `attention.indexer.head_count` | 64 |
 | `attention.indexer.key_length` | 128 |
 | `attention.indexer.top_k` | 512 |
-| `attention.compress_ratios` | 43 values: `0, 0, 4, 128, 4, 128, ... , 4, 0` |
+| `attention.compress_ratios` | 44 values for 43 layers: `0, 0, 4, 128, 4, 128, ... , 4, 0`, the last one the MTP block (7.4) |
 | `attention.compress_rope_freq_base` | 160000 |
 | `expert_count` | 256 |
 | `expert_used_count` | 6 |
@@ -109,15 +109,15 @@ column is inferred.
 | `ffn_down_exps.weight` | [2048, 4096, 160] | Q2_K | per-expert down, 2048 -> 4096 |
 | `ffn_up_exps.weight` | [4096, 2048, 160] | IQ2_XXS | per-expert up, 4096 -> 2048 |
 | `attn_sinks.weight` | [64] | F32 | one attention sink logit per head |
-| `attn_compressor_ape.weight` | [1024, 4] | F16 | 4 absolute position rows of 1024 |
-| `attn_compressor_norm.weight` | [512] | F32 | norm on the compressed kv |
-| `attn_compressor_gate.weight` | [4096, 1024] | F16 | 4096 -> 1024 compressor gate |
-| `attn_compressor_kv.weight` | [4096, 1024] | F16 | 4096 -> 1024 compressed kv |
-| `indexer_compressor_ape.weight` | [256, 4] | F16 | 4 position rows of 256 |
-| `indexer_compressor_norm.weight` | [128] | F32 | norm on the indexer key |
-| `indexer_compressor_gate.weight` | [4096, 256] | F16 | 4096 -> 256 indexer gate |
-| `indexer_compressor_kv.weight` | [4096, 256] | F16 | 4096 -> 256 indexer key |
-| `indexer.proj.weight` | [4096, 64] | F16 | 4096 -> 64 indexer query |
+| `attn_compressor_ape.weight` | [1024, 4] | F16 | slot bias on the gate scores: 4 slots x 1024 |
+| `attn_compressor_norm.weight` | [512] | F32 | norm on the 512-wide pooled entry |
+| `attn_compressor_gate.weight` | [4096, 1024] | F16 | 4096 -> 1024, gate scores for two series |
+| `attn_compressor_kv.weight` | [4096, 1024] | F16 | 4096 -> 1024, two series of 512 (previous, current) |
+| `indexer_compressor_ape.weight` | [256, 4] | F16 | slot bias on the gate scores: 4 slots x 256 |
+| `indexer_compressor_norm.weight` | [128] | F32 | norm on the 128-wide index key |
+| `indexer_compressor_gate.weight` | [4096, 256] | F16 | 4096 -> 256, gate scores for two series |
+| `indexer_compressor_kv.weight` | [4096, 256] | F16 | 4096 -> 256, two series of 128 |
+| `indexer.proj.weight` | [4096, 64] | F16 | 4096 -> 64 per-head score weights |
 | `indexer.attn_q_b.weight` | [1024, 8192] | F16 | 1024 -> 8192 = 64 heads x 128 |
 | `attn_kv_a_norm.weight` | [512] | F32 | RMS norm on the kv latent |
 | `attn_q_a_norm.weight` | [1024] | F32 | RMS norm on the query latent |
@@ -165,29 +165,34 @@ one 512-wide latent from `attn_kv`. The output is 4096 -> 8192 (8 groups of
 path.
 
 **Hyper-connections replace the plain residual.** Four streams of 4096 are
-carried, so the mixer input is 16384 wide. `hc_*_fn` maps 16384 -> 24, then
-`hc_*_base` is added and `hc_*_scale` applied, and a sinkhorn pass turns the 24
-numbers into the mixing weights. Measured from the runtime: 24 = 2 x 4 + 4 x 4,
-which is four `pre` values, four `post` values and a 4 x 4 `comb` matrix (7.1).
-The head has only the 4 `pre` outputs.
+carried, so the mixer input is 16384 wide. A weightless RMS factor scales that
+row, `hc_*_fn` maps 16384 -> 24, and each of the three groups then gets its own
+`hc_*_scale` and `hc_*_base`. Measured from the runtime: 24 = 2 x 4 + 4 x 4,
+which is four `pre` values, four `post` values and a 4 x 4 `comb` matrix, and a
+sinkhorn pass makes `comb` doubly stochastic (7.1). The head has only the 4
+`pre` outputs.
 
 **Routing has two modes.** Layers 0 to 2 are hash layers: `ffn_gate_tid2eid`
-maps the token id to 6 expert ids directly, and there is no router bias. Layers
-3 to 42 use the router `ffn_gate_inp` plus the `exp_probs_b` bias, take the top
-6, apply `sqrtsoftplus` (gating func 4), normalise, and scale by 1.5.
+maps the token id to 6 expert ids directly, and the layer stores no router bias.
+Its weights still come from the router, read at those six ids (7.5). Layers 3 to
+42 use the router `ffn_gate_inp` plus the `exp_probs_b` bias, take the top 6,
+apply `sqrtsoftplus` (gating func 4), normalise, and scale by 1.5.
 
-**The expert FFN is SwiGLU with a clamp.** Gate and up are 4096 -> 2048, the
-activation is clamped at exp 10, and down is 2048 -> 4096. One shared expert of
-the same width runs beside the routed ones.
+**The expert FFN is SwiGLU with a clamp.** Gate and up are 4096 -> 2048. The
+gate is clamped above at 10 and the up is clamped to plus and minus 10, then
+`silu(gate) * up` forms the product (7.6). Down is 2048 -> 4096. One shared
+expert of the same width runs beside the routed ones and clamps the same way.
 
 **Sparse attention alternates two layer types.** Every layer keeps a 128-token
-window. Even layers 2 to 42 are CSA: `attn_compressor_*` folds four tokens into
-one 512-wide entry, reading the previous block as well, and `indexer_*` picks
-the best 512 of those entries with a 64-head, 128-wide score. Odd layers 3 to 41
-are HCA: their compressor folds 128 tokens into one entry, and the layer reads
-every entry, so it carries no indexer tensors at all. `compress_ratios` gives
-the ratio per layer, and 0 (layers 0 and 1) means window only. Sections 7.2 and
-7.3 give the arithmetic and the full layer map.
+window. Even layers 2 to 42 are CSA: the compressor projects each token to two
+512-wide series, one for the previous block and one for the current block, and
+pools four positions into a single 512-wide entry, so its projection is 1024
+wide but what it stores is 512. `indexer_*` then picks the best 512 of those
+entries with a 64-head, 128-wide score. Odd layers 3 to 41 are HCA: their
+compressor projects one series, folds 128 tokens into one 512-wide entry, and the
+layer reads every entry, so it carries no indexer tensors at all.
+`compress_ratios` gives the ratio per layer, and 0 (layers 0 and 1) means window
+only. Sections 7.2 and 7.3 give the arithmetic and the full layer map.
 
 ## 7. The six questions, answered from the runtime source
 
