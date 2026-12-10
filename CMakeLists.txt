@@ -172,6 +172,23 @@ else()
 endif()
 set_tests_properties(test_spec_identity PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 600)
 
+# test_cli_turns drives the shipped CLI through two interactive turns and requires
+# the second turn's logits to match a fresh single-turn run of the same prompt bit
+# for bit. That is what the per-turn Engine::reset() (e0bd7e0) is for: on a
+# hybrid-recurrent model the conv/SSM state carries into the next turn unless it is
+# cleared, and turn two then answers from a dirty state. Same shape as
+# test_spec_identity: the CLI path comes from this build, and the test prints SKIP
+# and exits 77 when no model is configured.
+add_executable(test_cli_turns tests/test_cli_turns.cpp)
+target_link_libraries(test_cli_turns PRIVATE moksha moksha_internal)
+set(MOKSHA_TURNS_MODEL "${MOKSHA_TEST_MODEL}" CACHE FILEPATH "GGUF model for the two-turn reset gate")
+if(MOKSHA_TURNS_MODEL)
+  add_test(NAME test_cli_turns COMMAND test_cli_turns $<TARGET_FILE:moksha_cli> ${MOKSHA_TURNS_MODEL})
+else()
+  add_test(NAME test_cli_turns COMMAND test_cli_turns $<TARGET_FILE:moksha_cli>)
+endif()
+set_tests_properties(test_cli_turns PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 900)
+
 # The pool stress is the regression gate for the dispatch deadlock: a lost
 # update used to underflow the completion counter so the caller waited forever.
 # Arm the pool watchdog so a recurrence exits 3 instead of hanging until ctest's

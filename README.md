@@ -174,6 +174,17 @@ Llama-3.2-1B Q8_0 measures a worst |dlogp| of **0.09 nats** against a tolerance 
 came from this box's own `llama-server`; §12 of `docs/AUDIT_AND_ROADMAP.md`
 records how the divergence was found.
 
+`test_cli_turns` drives the same CLI through two interactive turns (the prompts
+go in on stdin) and requires the second turn's logits to match a fresh
+single-turn run of the same prompt bit for bit. The number it compares is the
+`[logits]` line the CLI prints when `MOKSHA_DUMP_LOGITS` is set: an FNV-1a over
+the whole vocabulary at prefill and after every decoded step, so one turn is one
+hash and equal ids are not enough to pass. This is the gate for the per-turn
+`reset()`: on a hybrid-recurrent model the short-convolution and delta-rule state
+carries into the next turn unless it is cleared, and turn two then answers from
+state turn one left. It takes `-DMOKSHA_TURNS_MODEL=…` (default:
+`MOKSHA_TEST_MODEL`) and skips, with exit 77, when no model is configured.
+
 A second, fast case runs the same gate over a 3-token prompt
 (`tests/golden/llama32-1b-q8_0_short.logits`, `test_logits_ref_short`, about a
 second): three positions, so the key counts are 1, 2 and 3 — 0.033 nats at one

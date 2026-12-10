@@ -331,6 +331,22 @@ void dump_ids(const std::vector<moksha::u32>& ids) {
     std::printf("\n");
 }
 
+// Test hook: with MOKSHA_DUMP_LOGITS set, each generate run appends one
+// "[logits] <fnv1a> <steps>" line. The hash covers the raw bits of the prefill
+// logits and then of every decoded step, so one turn collapses to one number.
+// tests/test_cli_turns compares that number between the second turn of one
+// process and a fresh single-turn run, which is the whole point of the per-turn
+// reset; equal token ids alone would not show a moved logit bit.
+u64 logit_fingerprint(u64 h, const f32* logits, u32 n) {
+    const unsigned char* p = reinterpret_cast<const unsigned char*>(logits);
+    const size_t bytes = sizeof(f32) * static_cast<size_t>(n);
+    for (size_t i = 0; i < bytes; ++i) {
+        h ^= p[i];
+        h *= 1099511628211ull;  // FNV-1a, same curve as moksha_bench's fingerprint
+    }
+    return h;
+}
+
 bool generate(moksha::Engine& e, moksha::Sampler& s, const std::string& prompt, int max_tokens,
               bool stream, const std::string& id_arg) {
     const moksha::Tokenizer& tok = e.tokenizer();
@@ -362,6 +378,9 @@ bool generate(moksha::Engine& e, moksha::Sampler& s, const std::string& prompt, 
         std::fwrite(prompt.data(), 1, prompt.size(), stdout);
         std::fflush(stdout);
     }
+    const bool dump_logits = std::getenv("MOKSHA_DUMP_LOGITS") != nullptr;
+    u64 logit_fp = 14695981039346656037ull;
+    if (dump_logits) logit_fp = logit_fingerprint(logit_fp, e.logits(), e.vocab());
     const f64 t0 = moksha::now_s();
     int emitted = 0;
     char buf[256];
@@ -378,6 +397,7 @@ bool generate(moksha::Engine& e, moksha::Sampler& s, const std::string& prompt, 
         }
         ++emitted;
         if (!e.eval(next, e.position())) break;
+        if (dump_logits) logit_fp = logit_fingerprint(logit_fp, e.logits(), e.vocab());
     }
     const f64 dt = moksha::now_s() - t0;
     if (stream) std::printf("\n");
@@ -387,6 +407,7 @@ bool generate(moksha::Engine& e, moksha::Sampler& s, const std::string& prompt, 
                     1000.0 * dt / static_cast<double>(emitted));
     }
     dump_ids(emitted_ids);
+    if (dump_logits) std::printf("[logits] %016llx %d\n", (unsigned long long)logit_fp, emitted);
     if (n > 0 && tp1 > tp0)
         std::printf("[prefill %u tok | %.2f tok/s | %.1f ms/token]\n", n,
                     static_cast<double>(n) / (tp1 - tp0),
@@ -399,6 +420,7 @@ bool generate(moksha::Engine& e, moksha::Sampler& s, const std::string& prompt, 
                      e.warm_seconds());
     return true;
 }
+
 
 // Speculative decode with a DSpark block drafter. Verification is greedy and
 // sequential: a candidate is committed only when the target's own next token is
