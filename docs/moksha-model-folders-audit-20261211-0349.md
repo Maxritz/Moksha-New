@@ -141,8 +141,12 @@ build: TQ1_0, TQ2_0, IQ3_S, IQ3_XXS, ROCMFP6 and ROCMFP2.
 | id | sev | finding |
 |---|---|---|
 | B1 | P1 | `phi3` (2 files), `starcoder2` (1), `granite` (2) and `gemma3` (1) are ordinary
-dense decoders but the registry refuses them, so 6 files that should be a small
-binding away cannot run. |
+dense decoders but the registry refuses them. **Tested, not assumed:** adding all
+three to the binding table gives `missing attn_q` (phi3, fused `attn_qkv`),
+`missing dense FFN tensors` (starcoder2, non-gated MLP) and a *load* plus fluent
+garbage at 9.76 tok/s (granite, four unapplied scales). All three went back to
+the refusal table: a named refusal beats wrong text. Each now names the exact
+missing part. |
 | B2 | P1 | The largest refused classes are draft heads: dflash 7, dspark 2,
 dflash-draft 1, qwen35-dflash-draft 1, deepseek4-dspark 1. They are companions to
 a base model, so the base model matters more than the drafter. |
@@ -169,8 +173,11 @@ they are broken or truncated containers, not models. |
 
 ## 6. Order of work
 
-1. `phi3`, `starcoder2`, `granite`, `gemma3`: the llama-style binding plus a
-   registry entry each. Six files, all dense, none of them exotic.
+1. `granite` first: four scalars (12, 0.22, 0.015625, 10) and one scaled residual
+   add; the file already binds and runs at 9.76 tok/s, so the work is the scale
+   arithmetic, and coherence is the gate. Then `phi3` (fused `attn_qkv` + bias),
+   then `starcoder2` (non-gated GELU MLP), then `gemma3` (per-layer sliding
+   window + softcap).
 2. Vector kernels for TQ1_0 and TQ2_0 (the BitNet files in G:/More-models use
    them), then IQ3_S and IQ3_XXS.
 3. The `gdn_v_grouped` permutation, so Bonsai 2 runs rather than refuses.
