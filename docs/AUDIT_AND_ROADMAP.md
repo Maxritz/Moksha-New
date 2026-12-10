@@ -270,22 +270,30 @@ Priority is impact on the *low-RAM / large-model* goal; confidence is separate.
   *Impact:* Regime A cold reads + low-RAM phones. *Fix:* `PrefetchVirtualMemory` +
   `DiscardVirtualMemory`/arena shrink.
 
-- **F10b — Deeper read queues are not a lever here; the pool already saturates the drive.**
+- **F10b — Deeper read queues are not the lever; the model file's own read rate is.**
   `physical_store.cpp:308-320` splits an expert copy into 128 KiB chunks and runs one
   `pread_exact_async` per chunk over the pool, so each chunk costs one submit and one wait.
-  The uGDS paper (2610.30868) reports 12.12x for posting many small reads before waiting
-  (4-8 KiB requests, batch 128). Measured on this box, G: (XPG GAMMIX S70, NVMe), 128 KiB
-  random reads over the 53.5 GiB V4 file, 512 MiB per run, fresh offsets per run, two
-  repeats: one thread 0.21 GB/s both times; 4 threads 0.37 and 0.39; 16 threads 0.32;
-  posting 32 reads then waiting 0.38 both times; batch 64 0.36; batch 128 0.33. A chunk
-  sweep at 4 threads is flat from 32 KiB to 1 MiB (0.33-0.40), and at one thread it rises
-  with request size (0.12 at 32 KiB to 0.37 at 1 MiB).
-  *Impact:* batching gains nothing over the four in-flight reads the pool already issues,
-  so the 12x figure does not transfer to 128 KiB expert reads. That the drive tops out near
-  0.4 GB/s for random reads is a separate problem and worth its own look. The GPU half of
-  uGDS (cuFile, P2P DMA) has no target: `src/` has no GPU code.
-  *Fix:* none. Keep the pool as the queue. Re-run this benchmark before trusting the 12x
-  number on other hardware.
+  Every number below opens the file with `FILE_FLAG_NO_BUFFERING`, so it bypasses the page
+  cache, and reads random 2 MiB extents in 128 KiB chunks, 512 MiB per run, on G: (XPG
+  GAMMIX S70, NVMe):
+  - the 53.5 GiB V4 model file, 4 threads: 0.37, 0.39, 0.40 GB/s, then 0.37, 0.39, 0.40 in
+    three more runs 7 minutes later; one thread 0.25-0.30;
+  - a fresh 2 GiB copy on the same drive, 4 threads: 1.90, 2.57, 2.70 just after the write,
+    and 1.52, 1.64, 1.63 after 7 minutes; one thread 0.58;
+  - sequential 1 MiB requests on the model file, one thread: 1.39 and 1.83 GB/s;
+  - `fsutil file queryextents` gives one extent for the model file, so it is not fragmented.
+
+  *Impact:* a deeper queue only helps up to the file's own rate. On the model file as it sits
+  today, four reads in flight already reach it (0.37 against 0.25 for one), and posting 32 or
+  128 before waiting does not beat that (0.38 and 0.33). On the fresh copy the same queue is
+  worth 2.8x (0.58 to 1.63) because that file reads four times faster. The 12.12x in uGDS
+  (2610.30868) is a small-request, many-queue result and does not transfer here.
+  *Fix:* none in the engine. Copy the GGUF to a new file and repeat this test before trusting
+  either figure; the engine already asks the file for what it can deliver. Why the aged file
+  is slower is **inferred** to be the drive serving recently written blocks from its own
+  cache; 7 minutes of idle did not settle it either way, so it stays open. The engine is not
+  the bottleneck in that gap.
+
 
 Three Windows routes to get model bytes from NVMe towards a device, if a GPU path is ever
 built. None has a target today: `src/` has no GPU code. Checked 2026-12-10.
@@ -298,9 +306,9 @@ built. None has a target today: `src/` has no GPU code. Checked 2026-12-10.
 
 The published DirectStorage figures (11.7 GB/s on an RTX 3060 over a PCIe 3.0 x4 drive) are
 above that link's ceiling, so they are cache-warm and **inferred** to be page-cache reads,
-not device reads. Do not use them as a cold-read target. A cold pass over 128 KiB blocks on
-this box reaches 0.21 GB/s on one thread and stops near 0.4 GB/s past four (table above), and
-DirectStorage cannot lift that figure; it removes the copy and the per-read CPU cost.
+not device reads. Do not use them as a cold-read target. No storage API lifts the read rate
+of the file it reads (F10b); DirectStorage removes the copy and the per-read CPU cost, which
+is a different saving.
 
 The same document set does support one thing Moksha already has. PSR (2610.34721, section
 32.1) routes against a deterministic logical cache so that transfer timing can move only the
