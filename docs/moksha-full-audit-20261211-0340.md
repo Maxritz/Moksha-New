@@ -85,6 +85,8 @@ No AVX-512, no AVX-VNNI. Build `build-cmake`, Release.
 | `smolcode-coder-cpp-1.5b-q4_k_m.gguf` | qwen2 | supported |  |
 | `smolcode-coder-cpp-3b-q4_k_m.gguf` | qwen2 | supported |  |
 
+Note: after the guard added with A5, `Ternary-Bonsai-2-27B-PQ2_0.gguf` refuses at load with a named reason instead of loading and answering with garbage.
+
 ## 2. Refusals by cause
 
 - 4x the DFlash block layout
@@ -170,9 +172,7 @@ TQ2_0 (210), IQ3_S (188), IQ3_XXS (108), ROCMFP6 (229), ROCMFP2 (214). |
 section 3 |
 | A4 | P2 | The loader accepts 32 types but 12 have no scalar path, so the
 non-AVX2 story in the docs is not true. | `dispatch.cpp` types[] |
-| A5 | P1 | Bonsai 2 folds a Hadamard rotation into attention, SSM and the LM
-head. The build transforms embeddings and FFN input only, so the PQ2_0 27B
-loads and emits garbage. | `The capital of France is` + 16 repeated glyphs |
+| A5 | P1 | Bonsai 2 declares its fold in `prism.hadamard.*` (version 1, block 1024, 401 named weights, explicit signs) and the engine already applies it to attention, SSM, FFN and the tied LM head. The declared `gdn_v_grouped = 1` value-head permutation is **not** implemented, so the model ran with permuted SSM inputs and emitted garbage. It now refuses at load with that reason. | `tools/gguf_keys.py` dump of the file; `The capital of France is` + 16 glyphs |
 | A6 | P2 | Legacy group-128 Q2_0 files (type 42) decode as group 64 with no
 refusal. | Prism issue #167; our Q2_0 is 18 B/64 |
 | A7 | P2 | No MTP head: a `*-mtp.gguf` file loads as a plain qwen35 and the
@@ -190,7 +190,7 @@ check that every tensor type has a kernel. | section 3 |
 - Prism MODEL-FORMATS: PQ2_0 is type 142, 34 B per 128 weights. Implemented
   this session, and the row size matches the file (322.07 MiB for 5120 x 248320).
 - Prism: legacy `*-Q2_0.gguf` must be refused with a named error. Not done (A6).
-- Prism README: Bonsai 2 needs the Hadamard and sign-flip integration. Partial (A5).
+- Prism README: Bonsai 2 needs the Hadamard and sign-flip integration. The rotation and the explicit signs are implemented; the `gdn_v_grouped` permutation is not (A5).
 - Prism README: every Bonsai 2.5 GGUF carries an MTP draft head. We have DSpark
   drafters, not MTP (A7).
 - Our `docs/ARCHITECTURE_PLAN.md` promises pshufb LUT kernels and an integer
