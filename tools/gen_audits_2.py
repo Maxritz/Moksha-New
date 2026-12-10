@@ -3,7 +3,7 @@ import time
 
 TS = time.strftime("%Y%m%d-%H%M")
 
-sherlock = """# Sherlock-IT audit, trace mode: MOKSHA %s
+sherlock = """# Sherlock-IT audit, trace mode: MOKSHA @TS@
 
 ## 1. Baseline
 
@@ -86,9 +86,9 @@ measured prefill gap worth chasing.
 - No perf counters (cache misses, IPC) on this box; no warm-cache isolation.
 - No repetition count for the 16-thread numbers (single run each).
 - No comparison against llama.cpp on the same files on this machine.
-""" % TS
+""".replace("@TS@", TS)
 
-goli = """# Goli-mat-de audit: MOKSHA %s
+goli = """# Goli-mat-de audit: MOKSHA @TS@
 
 Scope: the whole tree at HEAD, every model family and quant the folders hold,
 the loader, the kernels, the registry, the audits and the docs. The evidence
@@ -137,9 +137,9 @@ ledger is at the end; a claim without a command or a file is not a finding.
 4. `gemma3` norms + sliding window.
 5. Granite: layer-wise logits compare, position 0 first (RoPE-invariant).
 6. Engram: read `ple.*` from the GGUF; the sidecar container needs its own reader.
-""" % TS
+""".replace("@TS@", TS)
 
-prod = """# Production audit: MOKSHA %s
+prod = """# Production audit: MOKSHA @TS@
 
 Production audit: 61/100, risky. The engine loads 107 of 153 local files and
 refuses the rest by name, but one family accepts a file and answers with
@@ -181,7 +181,7 @@ being run end to end.
 
 Implement the `gdn_v_grouped` permutation, then run one prompt per loadable
 file and put the results in the ledger.
-""" % TS
+""".replace("@TS@", TS)
 
 open("docs/moksha-sherlock-it-audit-%s.md" % TS, "w", encoding="utf-8", newline="\n").write(sherlock)
 open("docs/moksha-goli-mat-de-audit-%s.md" % TS, "w", encoding="utf-8", newline="\n").write(goli)
