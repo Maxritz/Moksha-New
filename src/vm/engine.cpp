@@ -4859,7 +4859,8 @@ bool Engine::forward_inkling(u32 token, u32 pos) {
 
 // Batched dense FFN: X[nt x n_embd] -> swiglu -> down -> X. Mirrors the dense
 // branch of moe() but token-major. Returns false for non-dense layers.
-bool Engine::forward_batch_dense_ffn(const Layer& L, u32 layer, u32 nt, u32 pos0) {
+bool Engine::forward_batch_dense_ffn(const Layer& L, u32 layer, u32 nt, u32 pos0,
+                                     f32* rows) {
     const u32 ff = L.ffn_up.rows;
     const f64 _tg0 = prof_on() ? now_s() : 0.0;
     // Batched gate/up GEMM: bgu_[t] = Wgate * bxb_[t], buu_[t] = Wup * bxb_[t].
@@ -4890,7 +4891,7 @@ bool Engine::forward_batch_dense_ffn(const Layer& L, u32 layer, u32 nt, u32 pos0
     }
     for (u32 t = 0; t < nt; ++t) {
         f32* d = bdown_ + static_cast<u64>(t) * cfg_.n_embd;
-        f32* xt = x_ + static_cast<u64>(t) * cfg_.n_embd;
+        f32* xt = rows + static_cast<u64>(t) * cfg_.n_embd;
         kern::vec_add(xt, d, cfg_.n_embd);
     }
     return true;
@@ -5113,6 +5114,71 @@ bool Engine::forward_qwen35_batch(const u32* ids, u32 nt, u32 pos0) {
     return true;
 }
 
+// One layer of a batched prefill chunk, over the `nt` activation rows that start at
+// `rows`. `rows` is the residual stream for the chunk, not a fixed buffer: the same
+// code serves the per-chunk prefill today and a layer-major pass later, where the
+// whole prompt's rows live in one array.
+bool Engine::run_layer_chunk(u32 l, u32 kv_slot, f32* rows, u32 nt, u32 pos0) {
+    const u32 hd = cfg_.n_head_dim;
+    Layer& L = layers_[l];
+    if (l + 1 < cfg_.n_layer) prefetch_layer(l + 1);  // stream next layer's weights
+    // Norm + batched QKV (one GEMM over all nt tokens per projection).
+    parallel_tokens_impl([&](u32 t) {
+        const f32* xt = rows + static_cast<u64>(t) * cfg_.n_embd;
+        f32* xb = bxb_ + static_cast<u64>(t) * cfg_.n_embd;
+        kern::rmsnorm(xb, xt, L.attn_norm, cfg_.n_embd, cfg_.rms_eps);
+    }, nt, pool_);
+    const f64 _tg0 = prof_on() ? now_s() : 0.0;
+    gemm(L.wq.t, L.wq.p, bxb_, bq_, q_dim_, cfg_.n_embd, nt);
+    gemm(L.wk.t, L.wk.p, bxb_, bk_, kv_dim_, cfg_.n_embd, nt);
+    gemm(L.wv.t, L.wv.p, bxb_, bv_, kv_dim_, cfg_.n_embd, nt);
+    if (prof_on()) g_prof.b_gemm += now_s() - _tg0;
+    const f64 _tt0 = prof_on() ? now_s() : 0.0;
+    parallel_tokens_impl([&](u32 t) {
+        f32* q = bq_ + static_cast<u64>(t) * q_dim_;
+        f32* k = bk_ + static_cast<u64>(t) * kv_dim_;
+        f32* v = bv_ + static_cast<u64>(t) * kv_dim_;
+        if (L.bq) kern::vec_add(q, L.bq, q_dim_);
+        if (L.bk) kern::vec_add(k, L.bk, kv_dim_);
+        if (L.bv) kern::vec_add(v, L.bv, kv_dim_);
+        if (L.q_norm)
+            for (u32 h = 0; h < cfg_.n_head; ++h)
+                kern::rmsnorm(q + static_cast<u64>(h) * hd, q + static_cast<u64>(h) * hd,
+                              L.q_norm, hd, cfg_.rms_eps);
+        if (L.k_norm)
+            for (u32 h = 0; h < cfg_.n_head_kv; ++h)
+                kern::rmsnorm(k + static_cast<u64>(h) * hd, k + static_cast<u64>(h) * hd,
+                              L.k_norm, hd, cfg_.rms_eps);
+        const u32 pos = pos0 + t;
+        if (cfg_.rope_attn_mscale != 1.0f)
+            kern::rope_inplace_yarn(q, k, cfg_.n_head, cfg_.n_head_kv, hd, pos,
+                                    cfg_.rope_theta, cfg_.rope_yarn_freq_scale,
+                                    cfg_.rope_yarn_corr0, cfg_.rope_yarn_corr1,
+                                    cfg_.rope_yarn_ext_factor, cfg_.rope_attn_mscale);
+        else
+            kern::rope_inplace(q, k, cfg_.n_head, cfg_.n_head_kv, hd, pos, cfg_.rope_theta,
+                               cfg_.rope_norm);
+        kv_.store(kv_slot, pos, k, v);
+    }, nt, pool_);
+    if (prof_on()) g_prof.b_tok += now_s() - _tt0;
+    const f64 _ta0 = prof_on() ? now_s() : 0.0;
+    attention_batch(kv_slot, pos0, nt, L.attn_sinks);
+    if (prof_on()) g_prof.b_attn += now_s() - _ta0;
+    gemm(L.wo.t, L.wo.p, battn_, bproj_, cfg_.n_embd, q_dim_, nt);
+    parallel_tokens_impl([&](u32 t) {
+        f32* at = battn_ + static_cast<u64>(t) * q_dim_;
+        if (L.attn_sub_norm) kern::rmsnorm(at, at, L.attn_sub_norm, q_dim_, cfg_.rms_eps);
+        f32* p = bproj_ + static_cast<u64>(t) * cfg_.n_embd;
+        if (L.bo) kern::vec_add(p, L.bo, cfg_.n_embd);
+        f32* xt = rows + static_cast<u64>(t) * cfg_.n_embd;
+        kern::vec_add(xt, p, cfg_.n_embd);
+        kern::rmsnorm(bxb_ + static_cast<u64>(t) * cfg_.n_embd, xt, L.ffn_norm,
+                      cfg_.n_embd, cfg_.rms_eps);
+    }, nt, pool_);
+    if (cfg_.n_expert && !L.has_dense_ffn) return false;  // MoE batch not yet
+    return forward_batch_dense_ffn(L, l, nt, pos0, rows);
+}
+
 // Batched prefill for the standard dense decoder. Processes nt tokens together:
 // batched QKV/wo GEMM, per-token rope+store, batched attention, dense FFN.
 // Returns false for archs/layers without a batch path (caller falls back).
@@ -5134,63 +5200,7 @@ bool Engine::forward_batch(const u32* ids, u32 nt, u32 pos0) {
     }
 
     auto run_layer = [&](u32 l, u32 kv_slot) -> bool {
-        Layer& L = layers_[l];
-        if (l + 1 < cfg_.n_layer) prefetch_layer(l + 1);  // stream next layer's weights
-        // Norm + batched QKV (one GEMM over all nt tokens per projection).
-        parallel_tokens_impl([&](u32 t) {
-            const f32* xt = x_ + static_cast<u64>(t) * cfg_.n_embd;
-            f32* xb = bxb_ + static_cast<u64>(t) * cfg_.n_embd;
-            kern::rmsnorm(xb, xt, L.attn_norm, cfg_.n_embd, cfg_.rms_eps);
-        }, nt, pool_);
-        const f64 _tg0 = prof_on() ? now_s() : 0.0;
-        gemm(L.wq.t, L.wq.p, bxb_, bq_, q_dim_, cfg_.n_embd, nt);
-        gemm(L.wk.t, L.wk.p, bxb_, bk_, kv_dim_, cfg_.n_embd, nt);
-        gemm(L.wv.t, L.wv.p, bxb_, bv_, kv_dim_, cfg_.n_embd, nt);
-        if (prof_on()) g_prof.b_gemm += now_s() - _tg0;
-        const f64 _tt0 = prof_on() ? now_s() : 0.0;
-        parallel_tokens_impl([&](u32 t) {
-            f32* q = bq_ + static_cast<u64>(t) * q_dim_;
-            f32* k = bk_ + static_cast<u64>(t) * kv_dim_;
-            f32* v = bv_ + static_cast<u64>(t) * kv_dim_;
-            if (L.bq) kern::vec_add(q, L.bq, q_dim_);
-            if (L.bk) kern::vec_add(k, L.bk, kv_dim_);
-            if (L.bv) kern::vec_add(v, L.bv, kv_dim_);
-            if (L.q_norm)
-                for (u32 h = 0; h < cfg_.n_head; ++h)
-                    kern::rmsnorm(q + static_cast<u64>(h) * hd, q + static_cast<u64>(h) * hd,
-                                  L.q_norm, hd, cfg_.rms_eps);
-            if (L.k_norm)
-                for (u32 h = 0; h < cfg_.n_head_kv; ++h)
-                    kern::rmsnorm(k + static_cast<u64>(h) * hd, k + static_cast<u64>(h) * hd,
-                                  L.k_norm, hd, cfg_.rms_eps);
-            const u32 pos = pos0 + t;
-            if (cfg_.rope_attn_mscale != 1.0f)
-                kern::rope_inplace_yarn(q, k, cfg_.n_head, cfg_.n_head_kv, hd, pos,
-                                        cfg_.rope_theta, cfg_.rope_yarn_freq_scale,
-                                        cfg_.rope_yarn_corr0, cfg_.rope_yarn_corr1,
-                                        cfg_.rope_yarn_ext_factor, cfg_.rope_attn_mscale);
-            else
-                kern::rope_inplace(q, k, cfg_.n_head, cfg_.n_head_kv, hd, pos, cfg_.rope_theta,
-                                   cfg_.rope_norm);
-            kv_.store(kv_slot, pos, k, v);
-        }, nt, pool_);
-        if (prof_on()) g_prof.b_tok += now_s() - _tt0;
-        const f64 _ta0 = prof_on() ? now_s() : 0.0;
-        attention_batch(kv_slot, pos0, nt, L.attn_sinks);
-        if (prof_on()) g_prof.b_attn += now_s() - _ta0;
-        gemm(L.wo.t, L.wo.p, battn_, bproj_, cfg_.n_embd, q_dim_, nt);
-        parallel_tokens_impl([&](u32 t) {
-            f32* at = battn_ + static_cast<u64>(t) * q_dim_;
-            if (L.attn_sub_norm) kern::rmsnorm(at, at, L.attn_sub_norm, q_dim_, cfg_.rms_eps);
-            f32* p = bproj_ + static_cast<u64>(t) * cfg_.n_embd;
-            if (L.bo) kern::vec_add(p, L.bo, cfg_.n_embd);
-            f32* xt = x_ + static_cast<u64>(t) * cfg_.n_embd;
-            kern::vec_add(xt, p, cfg_.n_embd);
-            kern::rmsnorm(bxb_ + static_cast<u64>(t) * cfg_.n_embd, xt, L.ffn_norm,
-                          cfg_.n_embd, cfg_.rms_eps);
-        }, nt, pool_);
-        if (cfg_.n_expert && !L.has_dense_ffn) return false;  // MoE batch not yet
-        return forward_batch_dense_ffn(L, l, nt, pos0);
+        return run_layer_chunk(l, kv_slot, x_, nt, pos0);
     };
 
     const u32 span = loop_end_ - loop_begin_;

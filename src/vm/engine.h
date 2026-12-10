@@ -348,7 +348,11 @@ class Engine {
                    u32 rows, u32 cols);
     void attention(u32 kv_slot, u32 pos, const f32* sinks);
     void attention_batch(u32 kv_slot, u32 pos0, u32 nt, const f32* sinks);
-    bool forward_batch_dense_ffn(const Layer& L, u32 layer, u32 nt, u32 pos0);
+    bool forward_batch_dense_ffn(const Layer& L, u32 layer, u32 nt, u32 pos0, f32* rows);
+    // One layer of a batched chunk over `nt` rows starting at `rows` (the chunk's
+    // residual stream). Splitting it out is what lets a caller run every chunk of a
+    // layer before moving to the next layer.
+    bool run_layer_chunk(u32 l, u32 kv_slot, f32* rows, u32 nt, u32 pos0);
     void probe_dense_down(u32 layer, u32 position, TensorType type, const void* weights,
                           const f32* input, const f32* dense_output, u32 rows, u32 cols);
     void attention_gemma4(u32 kv_slot, u32 pos, u32 hd, u32 nkv, u32 swa);

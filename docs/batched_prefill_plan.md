@@ -194,8 +194,12 @@ Above the cap, fall back to chunked prefill for that prompt.
 
 ### Order of work
 
-1. Lift `forward_batch()`'s layer body into `run_layer_chunk(l, kv_slot, rows, nt)` that reads and
-   writes a passed activation base. No behaviour change; the dense-model logits gate it.
+1. ~~Lift `forward_batch()`'s layer body into `run_layer_chunk(l, kv_slot, rows, nt)` that reads and
+   writes a passed activation base.~~ **Done, 2026-12-10.** `run_layer_chunk()` and
+   `forward_batch_dense_ffn(..., f32* rows)` take the activation base; `forward_batch()` passes
+   `x_` and keeps its old loop order. Gate passed: Qwen3-8B Q4_K_M (64-token prompt) and
+   qwen35 4B Q8_0 (300 tokens, two chunks) give the same `fingerprint`, `fp_pre`, `fpnum` and
+   emitted tokens as the build before the change, and all 25 tests pass.
 2. `moe_layer_major(layer, n)` with a parity test against per-token `moe()` on a small MoE file,
    the way `test_moe_batch` already checks `moe_batch()`.
 3. `prefill_layered(ids, n)`: chunk loop per layer, budget check, env switch
