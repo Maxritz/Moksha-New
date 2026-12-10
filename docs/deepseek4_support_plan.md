@@ -258,8 +258,15 @@ output.
   latent: `k = rms_norm(indexer.wk @ latent)` (512 -> 128), RoPE at the same
   position and scale, then fp4.
 
-The V4 file adds one twist: it overlaps the pooling at ratio 4. Measured per
-layer, in GGUF order:
+The V4 file adds one twist: at ratio 4 the pooling reads two blocks. Three
+published implementations settle both of this section's questions, and the file's
+shapes match them tensor for tensor: HuggingFace `DeepseekV4Compressor` in
+`modular_deepseek_v4.py`, vLLM `models/deepseek_v4/compressor.py`, and llama.cpp
+`src/models/deepseek4.cpp`.
+
+**The two halves are a series pair, not key and value.** The projection is
+`(1 + overlap) * head_dim` wide, and `overlap` is 1 only at ratio 4. Its first
+half is series `a`, its second half is series `b`:
 
 | layer kind | ratio | kv / gate | `ape` | norm |
 | --- | --- | --- | --- | --- |
@@ -267,23 +274,30 @@ layer, in GGUF order:
 | HCA, odd 3 to 41 | 128 | 4096 -> 512 | [512, 128] | 512 |
 | indexer compressor, even only | 4 | 4096 -> 256 | [256, 4] | 128 |
 
-The widths follow one rule from the published V4 code: the projection is
-`coff * head_dim` wide with `coff = 1 + overlap` and `overlap = (ratio == 4)`, so
-1024 at ratio 4 and 512 at ratio 128. `ape` is the learned slot bias,
-`[compress_ratio, coff * head_dim]`. The norm covers the 512 output dims only,
-which is why it is half the projection on a CSA layer.
+At ratio 4 an entry pools eight slots: slots 0 to 3 take series `a`, which is dims
+0 to 511, of the **previous** block; slots 4 to 7 take series `b`, dims 512 to
+1023, of the **current** block. The pooled entry is 512 wide, and that is the
+whole reason the norm is 512: it normalises the entry after the pooling, and 512
+is the model's `head_dim`. It does not sit on half of the projection, and there is
+no separate key and value series anywhere here.
 
-So the second half is not a second latent. A ratio-4 entry reads two blocks: dims
-0 to 511 through the first half of the projection and dims 512 to 1023 through
-the second half. The published code puts the **previous** block in the first
-half and the **current** block in the second, and the slot bias goes on before
-that split, so slots 0 to 3 carry `ape[:, 0:512]` and slots 4 to 7 carry
-`ape[:, 512:1024]`. The softmax then runs over the 8 slots. A ratio-128 layer has
-no overlap: one series, `coff` 1, 128 slots, each entry its own 128 tokens.
+The order is fixed, not guessed. HuggingFace reads it as
+`kv.chunk(2, dim=-1)` and keeps `kv_a` for the earlier slots and `kv_b` for the
+later ones. llama.cpp builds the same [1024] width from `coff = ratio == 4 ? 2 : 1`
+and creates `attn_comp_wkv` as `{n_embd, coff * n_embd_head}`. The V4 file's
+[4096, 1024] matches that shape, so the converted rows are in this order.
 
-**One point stays unverified for this build:** that the converted `wkv` rows use
-the same [previous | current] order. The code builds the split itself, so it says
-nothing about the file, and a swap would be silent.
+**How `ape` is used.** It is a learned bias on the **gate scores**, never on the
+values: the score gets `+ ape[slot]` before the split, and only then does the
+softmax run. At ratio 4 each row of the table is 1024 wide because the same row
+biases both sides: its first half goes to that slot of the previous block, its
+second half to that slot of the current block. At ratio 128 the table is
+[128, 512] and each row applies as it is. A block with no predecessor has its `a`
+slots masked to minus infinity, so they take no weight. llama.cpp's loader asks
+for `{coff * n_embd_head, ratio}`, which is the file's [1024, 4] in its own order.
+
+The order after the pooling is measurably the same in both references: pool, then
+`RMSNorm(512)`, then RoPE on the 64 rotary dims at the block's first position.
 
 ### 7.3 The indexer  (answered)
 
