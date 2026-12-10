@@ -58,6 +58,48 @@ Every component in Moksha traces directly to mechanisms validated across the 3,0
 | **2:4 Structured Sparsity & Dynamic `k` Skipping** | `2610.28947`, `2610.28369` | **REJECTED (per corpus negative results).** Lower bit-width beats 2:4 sparsity at equal bits (`2610.28947`); static `k` beats complex dynamic skipping (`2610.28369`). |
 | **MCU / ESP32 Execution** | `ENGINE_MASTER_SPEC.md` §20 (`D9`) | **EXCLUDED PERMANENTLY.** Arithmetic floor: minimum target is ≥4 GB RAM (`Gate F0`). |
 
+### 2.1 Measured: how spread out the routing is
+
+Before spending work on a smarter expert cache, measure whether one can pay off. Method: one
+build, one fixed mixed-topic prompt of 1,024 tokens (prose, code, arithmetic, foreign words, SQL
+and so on) plus 32 decoded tokens, `--paged --copy --threads 8`, the whole-model ring, and
+`--expert-count` so the engine dumps its per-(layer, expert) selection counters. Counts are
+selections, one per token that picks the expert, so a 1,024-token prompt gives 1,056 tokens of
+routing in total (prompt plus the 32 decoded).
+
+| file | layers x experts | pairs used | experts per layer | effective experts per layer | hottest 8 of a layer |
+|---|---|---|---|---|---|
+| Qwen3-30B-A3B Q2_K | 48 x 128 | 5,603 (91.2%) | 105 to 127 | 42.2 to 105.2, mean 59.5 | 37.8% |
+| Ornith-1.5-35B-A3B Q4_K_XL | 40 x 256 | 9,904 (96.7%) | 228 to 256 | 102.9 to 210.2, mean 146.4 | 21.2% |
+
+"Effective experts" is `exp(entropy)` of one layer's counts: the number of evenly used experts
+that would give the same spread. "Hottest 8" is the share of that layer's picks held by its eight
+most-picked experts.
+
+What a perfect cache would do: sort every pair by count and ask what share of all picks the top
+S pairs hold. This is an upper bound, because a real cache cannot look ahead at the whole run.
+
+| slots | 30B Q2_K | Ornith 35B Q4_K_XL |
+|---|---|---|
+| 512 | 44.0% | 27.7% |
+| 1,024 | 60.1% | 39.9% |
+| 2,048 | 79.7% | 56.9% |
+| 4,096 | 97.6% | 78.5% |
+
+So on these files a cache below a few thousand slots cannot hold most of the routing: a 512-slot
+ring, which is what a 4 GB budget buys on the 30B file, would miss 56% of picks even if it held
+the 512 best pairs in advance. Pinning the hottest 8 experts of every layer (what `--expert-pin`
+does by default) covers 37.8% on the 30B file and 21.2% on Ornith, so a small pin is not a fix
+either. The measurement says the win for a cache comes from holding most of the model, which is
+exactly what the gate 2 traffic numbers in `batched_prefill_plan.md` show: the layered pass buys
+its 15x fewer reads at a 512-slot ring by reading each expert once per chunk, not by keeping it
+resident.
+
+Caveat: the second file is 4-bit, not 8-bit. The only 8-bit MoE file here
+(`Mellum2.1-12B-A2.5B-Thinking-Q8_0.gguf`) does not load in this build ("arch 'mellum' needs the
+Mellum block layout"). Routing spread is a property of the model, not of its quant, so the 4-bit
+file still answers the question, but the 8-bit case is not measured.
+
 ---
 
 ## 3. Target Hardware Microarchitecture & Hybrid Threading Design

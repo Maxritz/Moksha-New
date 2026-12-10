@@ -259,7 +259,8 @@ At a whole-model ring both paths read roughly the same (the per-token path reads
 because prefetch counts as a load), and the times match. So the layered pass buys nothing when the
 ring already holds the model, which is what the default budget picks on this box; it buys a lot when
 the budget is pinned low, which is the case the ring measurement in `AUDIT_AND_ROADMAP.md` calls
-out.
+out. Why a small ring misses so much is the routing spread: measured in `ARCHITECTURE_PLAN.md`
+§2.1, the hottest 512 pairs hold 44% of the picks on this file.
 
 **What it costs in memory.** `lay_rows_` is `n * n_embd * 4` bytes: 2.4 MiB for this 300-token
 prompt, 32 MiB at 4K, 128 MiB at 16K, and capped at 512 MiB (the path declines above it). It is
