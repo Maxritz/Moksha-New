@@ -68,7 +68,7 @@ void check(const char* tag, NtFn fn, const void* w, u32 rows, u32 cols,
             }
         }
     }
-    std::printf("%-5s nt=%u -> ", tag, nt);
+    std::printf("%-5s cols=%u nt=%u -> ", tag, cols, nt);
     if (ok) {
         std::printf("bits equal\n");
     } else {
@@ -113,15 +113,34 @@ int main() {
         check("q4_k", kern::box::gemv_q4_K_q_nt, w4.data(), rows, cols, xq, sums, nt);
 
     // Q6_K: the routed down projection of a Q4_K_M file.
-    std::vector<block_q6_K> w6(rows * nb_k);
-    for (auto& b : w6) {
-        b.d = float_to_half(0.01f);
-        for (auto& v : b.ql) v = static_cast<u8>(rng.next() & 0xFF);
-        for (auto& v : b.qh) v = static_cast<u8>(rng.next() & 0xFF);
-        for (auto& s : b.scales) s = static_cast<i8>(static_cast<int>(rng.next() % 41) - 20);
-    }
+    auto make_q6 = [&](u32 nrows, u32 nb) {
+        std::vector<block_q6_K> w(nrows * nb);
+        for (auto& b : w) {
+            b.d = float_to_half(0.01f);
+            for (auto& v : b.ql) v = static_cast<u8>(rng.next() & 0xFF);
+            for (auto& v : b.qh) v = static_cast<u8>(rng.next() & 0xFF);
+            for (auto& s : b.scales) s = static_cast<i8>(static_cast<int>(rng.next() % 41) - 20);
+        }
+        return w;
+    };
+    const std::vector<block_q6_K> w6 = make_q6(rows, nb_k);
     for (u32 nt = 2; nt <= 4; ++nt)
         check("q6_k", kern::box::gemv_q6_K_q_nt, w6.data(), rows, cols, xq, sums, nt);
+
+    // The down projection of this model is 512 columns wide: two super-blocks per
+    // row, not sixteen. A per-block loop that assumes a long row still agrees at
+    // 4096, so the real width gets its own case. The activations are quantized
+    // again for the shorter width, as the engine does per matrix.
+    const u32 cols2 = 512;
+    const u32 nbq2 = cols2 / QK;
+    std::vector<block_q8_0> xq2(ntokens * nbq2);
+    std::vector<i32> sums2(ntokens * 2 * nbq2);
+    for (u32 t = 0; t < ntokens; ++t) {
+        kern::box::quantize_q8_0_sums(x.data() + static_cast<u64>(t) * cols, xq2.data() + t * nbq2,
+                                      sums2.data() + t * 2 * nbq2, cols2);
+    }
+    const std::vector<block_q6_K> w6s = make_q6(rows, cols2 / QK_K);
+    check("q6_k", kern::box::gemv_q6_K_q_nt, w6s.data(), rows, cols2, xq2, sums2, 4);
 
     std::printf("%s\n", g_fails ? "FAILED" : "PASSED");
     return g_fails ? 1 : 0;
