@@ -231,9 +231,41 @@ Above the cap, fall back to chunked prefill for that prompt.
    Gate 1 passed. Qwen3-4B-MoE8-exact-f16, 8 threads, `--paged --copy`, two decode steps, switch
    off then on: 34 tokens and 300 tokens (two chunks) give the same `fingerprint`, `fp_pre`,
    `fpnum`, `fpnum_pre`, `fpout` and emitted tokens. Prefill time fell from 51.2 s to 16.3 s at
-   300 tokens, and from 6.3 s to 2.4 s at 34. `ctest` 26/26. Gates 2 (expert traffic) and 3 (TTFT
-   at 4K/8K) are still open, so the switch stays off by default and the ring still reads one expert
-   pass per (layer, chunk): the traffic win needs `bxb_` sized for the whole prompt, not one chunk.
+   300 tokens, and from 6.3 s to 2.4 s at 34. `ctest` 26/26.
+
+**Gate 2, measured 2026-12-10: what the layered pass saves.**
+`Qwen3-30B-A3B-abliterated-erotic.i1-Q2_K.gguf` (11.2 GiB, 48 layers, 128 experts, top 8, 1.93 MiB
+per slot), 8 threads, `--no-cache` so every byte is a device read, 300-token prompt (two chunks),
+`--steps 0` so the numbers are prefill only. Switch off = per-token prefill, on = `prefill_layered()`.
+Every run returned the same `fingerprint` `dcb8c98f79f449f4` and `fp_pre` `dcb8c98f79f449f4`.
+
+| ring | path | expert reads | bytes read | reads / prompt token | MiB / prompt token | prefill |
+|---|---|---|---|---|---|---|
+| 512 (0.97 GiB) | per token | 55,660 | 91,254.6 MiB | 185.5 | 304.2 | 157.4 s |
+| 512 | layered | 3,560 | 5,794.0 MiB | 11.9 | 19.3 | 35.4 s |
+| 2048 (3.87 GiB) | per token | 4,981 | 9,319.0 MiB | 16.6 | 31.1 | 42.6 s |
+| 2048 | layered | 2,719 | 4,424.1 MiB | 9.1 | 14.7 | 32.7 s |
+| 6144 (whole model) | per token | 2,211 | 4,824.8 MiB | 7.4 | 16.1 | 34.7 s |
+| 6144 | layered | 2,719 | 4,424.1 MiB | 9.1 | 14.7 | 33.0 s |
+
+The saving depends on the ring, not on the prompt. At 512 slots the ring holds less than one
+chunk's working set, so the per-token path re-reads an expert for almost every token that picks it:
+15.6x the reads and 15.7x the bytes of the layered pass, for 4.4x the prefill time. At 2048 slots
+the ring already covers most of a chunk and the gap narrows to 1.8x the reads and 2.1x the bytes.
+At a whole-model ring both paths read roughly the same (the per-token path reads slightly less
+because prefetch counts as a load), and the times match. So the layered pass buys nothing when the
+ring already holds the model, which is what the default budget picks on this box; it buys a lot when
+the budget is pinned low, which is the case the ring measurement in `AUDIT_AND_ROADMAP.md` calls
+out.
+
+**What it costs in memory.** `lay_rows_` is `n * n_embd * 4` bytes: 2.4 MiB for this 300-token
+prompt, 32 MiB at 4K, 128 MiB at 16K, and capped at 512 MiB (the path declines above it). The
+contribution row is one chunk (`lm_contrib_`). Against a 0.97 GiB ring that saves 83.5 GiB of reads
+and 122 s of prefill, the staging is small; against a ring that already holds the model it is pure
+cost. Note the timing win above is with `exact_gemm_` on, so it comes from the reads, not from
+batched GEMM.
+
+Gate 3 (TTFT at 4K/8K) is still open, so the switch stays off by default.
 4. Measure, then decide whether the default changes.
 
 ### What it does not fix
