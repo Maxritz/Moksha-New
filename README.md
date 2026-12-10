@@ -616,6 +616,25 @@ fingerprints are identical. It is not the 4x of the read count: the router GEMV,
 the SwiGLU and the weighted add still run per token, and only the matrix reads
 became shared.
 
+**Where the 4 GiB prefill goes.** The same trace, 2048 tokens at `--ram-gb 4`
+with 16 threads, one run of 72.46 s:
+
+| component | share | time |
+| --- | --- | --- |
+| `ffn-gate-up` (the whole routed expert step) | 38.4% | 27.84 s |
+| `linear-projections` (DeltaNet qkv, gate, alpha, beta) | 18.2% | 13.16 s |
+| `full-attn-body` (the full-attention layers) | 17.3% | 12.57 s |
+| `linear-output` | 7.8% | 5.67 s |
+| `full-attn-projections` | 7.5% | 5.47 s |
+| `linear-conv` | 5.7% | 4.12 s |
+| `linear-state` | 3.9% | 2.84 s |
+| everything else | 1.1% | 0.80 s |
+
+The expert step is the largest single cost and the attention body is second. A
+second run of the same trace put them at 39.2% and 18.3%, so read the shares as
+one point either way. Inside the expert step the gate/up and down GEMVs are 63%
+of it, at about 7 multiply-adds per byte of expert weight.
+
 `--loops N` (optionally bounded by `--loop-begin`/`--loop-end`) applies
 weight-tied looping: every layer in the span is executed N times over the same
 weights, which is how looped / Universal-Transformer-style checkpoints are
