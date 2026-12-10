@@ -106,6 +106,38 @@ rows per token and ms/token, and diff the ids against plain greedy. Kill the ide
 if rows per token stays above 1.6 on all three, or if no prompt beats plain
 decode.
 
+## 7. Expert prediction: what a drafter can and cannot add
+
+The store already predicts experts, and it does it from the routing that just
+happened rather than from tokens. `LogicalCache::predict()` in
+`src/moe/logical_cache.cpp` scores candidate experts for layer L+1 from the
+co-selection counts of the experts layer L actually chose. `Engine` then hands
+that list to `PhysicalStore::prefetch()` and `hint()` before the layer runs, and
+the Kraken sidecar adds a per-layer popularity list on top. So the question is
+only whether a drafter carries information this path does not have.
+
+- **On a state-routed layer it adds nothing.** Every MoE this build runs
+  (`qwen3moe`, `qwen2moe`, `mixtral`, `olmoe`, `gptoss_moe`, `deepseek2`) picks
+  experts from the hidden state. Knowing the next token id does not tell you
+  which experts that token will need.
+- **On a hash-routed layer it adds exact ids.** In DeepSeek V4, layers 0 to 2
+  choose experts with `ffn_gate_tid2eid[token]`, so one predicted token id is six
+  correct expert ids with no error at all. That is 3 of 43 layers, and this build
+  cannot run that family yet (section 7 of the deepseek4 plan).
+- **A model-based drafter adds a hint, not an answer.** Its rows are its own, not
+  the target's, so its own routing only guesses at the target's. Nothing in the
+  tree measures how good that guess is.
+
+Where a drafter does help the expert path is through a verify pass over several
+known tokens: what shrinks is the number of expert passes, not the prediction
+problem. Seven positions touch 25.1 distinct experts instead of 7 x 6, which is
+2.2x fewer bytes per pass ([SPEC_DECODE_PLAN](SPEC_DECODE_PLAN.md), section 2).
+
+If token-to-expert prediction is still worth trying, the instrument is already
+there: `StoreStats` counts `hits`, `misses`, `loads` and `prefetched`. Judge the
+change on loads per token at the same acceptance, and drop it if they do not
+fall.
+
 ## Verdict
 
 Worth one experiment. It is small, it needs no new weights, it cannot change the
