@@ -142,6 +142,18 @@ else()
 endif()
 set_tests_properties(test_moe_batch PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 900)
 
+# Parity check for the layer-major expert pass: one routed layer over a 14-token
+# prompt, run through moe() per token and through moe_layer_major(), compared bit
+# for bit. Same model requirement as test_moe_batch.
+add_executable(test_moe_layer_major tests/test_moe_layer_major.cpp)
+target_link_libraries(test_moe_layer_major PRIVATE moksha moksha_internal)
+if(MOKSHA_MINICPM_MODEL)
+  add_test(NAME test_moe_layer_major COMMAND test_moe_layer_major ${MOKSHA_MINICPM_MODEL})
+else()
+  add_test(NAME test_moe_layer_major COMMAND test_moe_layer_major)
+endif()
+set_tests_properties(test_moe_layer_major PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 900)
+
 set(MOKSHA_MOE8_MODEL "" CACHE FILEPATH "Qwen3-4B-MoE8-exact-f16.gguf (exact dense-FFN reformat)")
 if(MOKSHA_MOE8_MODEL)
   set(_moe8_golden "${CMAKE_CURRENT_SOURCE_DIR}/tests/golden/qwen3-4b-instruct-2507-q4km-dense.logits")

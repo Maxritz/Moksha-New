@@ -200,8 +200,17 @@ Above the cap, fall back to chunked prefill for that prompt.
    `x_` and keeps its old loop order. Gate passed: Qwen3-8B Q4_K_M (64-token prompt) and
    qwen35 4B Q8_0 (300 tokens, two chunks) give the same `fingerprint`, `fp_pre`, `fpnum` and
    emitted tokens as the build before the change, and all 25 tests pass.
-2. `moe_layer_major(layer, n)` with a parity test against per-token `moe()` on a small MoE file,
-   the way `test_moe_batch` already checks `moe_batch()`.
+2. ~~`moe_layer_major(layer, n)` with a parity test against per-token `moe()` on a small MoE
+   file, the way `test_moe_batch` already checks `moe_batch()`.~~ **Done, 2026-12-10.**
+   `moe_layer_major()` routes every token once, inverts the picks into a token list per expert,
+   acquires each expert once and runs the per-token `gemv`/`swiglu` chain over its list; the
+   shared expert (`qwen35moe`) is built per token after the routed sum, as `moe()` does. It
+   reads the ffn inputs from `bxb_` rows and adds into `x_` rows, so step 3 can call it per
+   chunk. It declines what it cannot reproduce: dense layer, hadamard rotation, gating 3,
+   per-expert bias, bake, dump path, looped span, and `n` above one chunk. Gate passed:
+   `test_moe_layer_major` compares one routed layer over 14 tokens with attention from the
+   real weights and needs every activation bit-identical; it passes on MiniCPM-V-4.7-35B-A3B
+   Q4_K_M (shared expert) and Qwen3-30B-A3B Q2_K, and `ctest` passes.
 3. `prefill_layered(ids, n)`: chunk loop per layer, budget check, env switch
    `MOKSHA_PREFILL_LAYER=1`, default off until gates 1 to 3 pass.
 4. Measure, then decide whether the default changes.

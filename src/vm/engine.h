@@ -162,6 +162,9 @@ class Engine {
     // per-token loop). The grouped-path test asserts on this, so a decline cannot
     // pass an equality check by comparing the fallback against itself.
     u64 moe_batch_runs() const { return bx_runs_; }
+    // Test hook: run one routed layer's expert step both ways over the same real
+    // activations (bxb_ from the attention path) and compare the rows bit for bit.
+    bool self_check_moe_layer_major(const u32* ids, u32 n, char* err, u64 err_len);
 
     const ModelConfig& config() const { return cfg_; }
     const Tokenizer& tokenizer() const { return tok_; }
@@ -364,6 +367,15 @@ class Engine {
     // Routing, accumulation order and the per-token arithmetic are moe()'s, so
     // the result is bit-identical; only the weight traffic changes.
     bool moe_batch(u32 layer, u32 nt);
+    // One layer's expert step over n prompt tokens: route them all first, then
+    // read each expert once for the tokens that picked it. Reads the ffn inputs
+    // from bxb_ rows and adds the result to x_ rows, like moe_batch(). Declines
+    // anything it cannot reproduce exactly, so the caller can fall back.
+    bool moe_layer_major(u32 layer, u32 n, const char** why = nullptr);
+    // Scratch for moe_layer_major(). Separate from moe_batch()'s, which is sized
+    // to its token group.
+    std::vector<u32> lm_sel_, lm_tok_, lm_start_;
+    std::vector<f32> lm_w_, lm_contrib_, lm_gu_, lm_uu_, lm_act_, lm_down_;
     // Prefill expert grouping. Before a chunk's per-token expert step, route the
     // chunk and load every expert it selects once, pinning each for the length of
     // the layer, so the token step hits resident slots instead of reading the

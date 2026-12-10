@@ -2867,6 +2867,263 @@ bool Engine::moe_batch(u32 layer, u32 nt) {
     return true;
 }
 
+// Layer-major expert pass: one read per (layer, expert) for a whole prompt.
+//
+// moe() routes and computes one token at a time, so an expert picked by many
+// tokens is streamed once per token. Here the routing runs over all n tokens
+// first, the picks are inverted into a token list per expert, and each expert is
+// acquired once for its list. The arithmetic is moe()'s: gemv gate/up, swiglu,
+// gemv down, and w * down added into that token's row. A token's picks were
+// sorted by expert id (order_ascending, as moe() does) and this visits experts in
+// ascending id order, so a token's sum is built in the same sequence and lands on
+// the same bits.
+//
+// It declines what it cannot reproduce: a dense layer, a shared expert, per-expert
+// biases, SOFTMAX_WEIGHT gating, the hadamard rotation, a bake, a dump path and a
+// looped span all stay on moe().
+bool Engine::moe_layer_major(u32 layer, u32 n, const char** why) {
+    auto no = [&](const char* m) {
+        if (why) *why = m;
+        return false;
+    };
+    if (!ready_ || layer >= cfg_.n_layer || !cfg_.n_expert || n < 2)
+        return no("no such layer, or fewer than 2 tokens");
+    Layer& L = layers_[layer];
+    if (L.has_dense_ffn) return no("dense layer");
+    if (bake_.active()) return no("baked experts");
+    if (!dump_path_.empty()) return no("layer dump active");
+    if (loops_ != 1) return no("looped span");
+    if (has_hadamard_) return no("hadamard rotation");
+    if (cfg_.expert_gating == 3) return no("softmax-weight gating");
+    if (L.gate_exps_bias.p || L.up_exps_bias.p || L.down_exps_bias.p) return no("per-expert bias");
+    const u32 ne = cfg_.n_expert;
+    u32 k = cfg_.n_expert_used ? cfg_.n_expert_used : 1;
+    if (k > ne) k = ne;
+    if (k > kMaxRoute || k == 0) return no("top-k too large");
+    if (n > prefill_batch_max_) return no("prompt longer than one chunk");  // bxb_ holds this many rows
+    const GgufTensor* tg_ = experts_.tensor(layer, 0);
+    const GgufTensor* tu_ = experts_.tensor(layer, 1);
+    const GgufTensor* td_ = experts_.tensor(layer, 2);
+    if (!tg_ || !tu_ || !td_) return no("expert tensors missing");
+    const TensorType tg = tg_->type;
+    const TensorType tu = tu_->type;
+    const TensorType td = td_->type;
+    const u32 eN = cfg_.n_embd;
+    const u32 ff = experts_.n_ff_layer(layer);
+    if (ff == 0) return no("no expert width");
+
+    lm_sel_.assign(static_cast<u64>(n) * k, 0);
+    lm_w_.assign(static_cast<u64>(n) * k, 0.0f);
+    lm_contrib_.assign(static_cast<u64>(n) * eN, 0.0f);
+    // The shared expert can be narrower or wider than a routed one; both use these.
+    const u32 sff = L.has_shexp ? L.shexp_up.rows : 0;
+    const u32 wff = std::max(ff, sff);
+    lm_gu_.resize(wff);
+    lm_uu_.resize(wff);
+    lm_act_.resize(wff);
+    lm_down_.resize(eN);
+    lm_start_.assign(ne + 1, 0);
+    lm_tok_.assign(static_cast<u64>(n) * k, 0);
+
+    // Route every token with moe()'s code, then sort its picks by expert id.
+    const u32 gating = cfg_.expert_gating;
+    for (u32 t = 0; t < n; ++t) {
+        const f32* xin = bxb_ + static_cast<u64>(t) * eN;
+        gemv(L.gate_inp.t, L.gate_inp.p, xin, router_, ne, eN);
+        if (L.gate_inp_bias) kern::vec_add(router_, L.gate_inp_bias, ne);
+        for (u32 d = 0; d < ne; ++d) {
+            if (!std::isfinite(router_[d])) router_[d] = 0.0f;
+        }
+        switch (gating) {
+            case 2:
+                for (u32 d = 0; d < ne; ++d)
+                    router_[d] = 1.0f / (1.0f + std::exp(-router_[d]));
+                break;
+            case 4:
+                for (u32 d = 0; d < ne; ++d) {
+                    const f32 v = router_[d];
+                    router_[d] = std::sqrt(v > 20.0f ? v : std::log1p(std::exp(v)));
+                }
+                break;
+            default:
+                kern::softmax_inplace(router_, ne);
+                break;
+        }
+        std::memset(used_, 0, ne);
+        u32 sel[kMaxRoute];
+        f32 w[kMaxRoute];
+        for (u32 i = 0; i < k; ++i) {
+            f32 best = -1.0f;
+            u32 best_id = ne;
+            for (u32 e = 0; e < ne; ++e) {
+                if (used_[e]) continue;
+                if (router_[e] > best) {
+                    best = router_[e];
+                    best_id = e;
+                }
+            }
+            if (best_id >= ne) best_id = 0;
+            used_[best_id] = 1;
+            sel[i] = best_id;
+            w[i] = best;
+        }
+        if (cfg_.norm_topk_prob) {
+            f32 sum = 0.0f;
+            for (u32 i = 0; i < k; ++i) sum += w[i];
+            if (sum > 0.0f) {
+                for (u32 i = 0; i < k; ++i) w[i] /= sum;
+            }
+        }
+        if (cfg_.expert_weights_scale != 0.0f && cfg_.expert_weights_scale != 1.0f) {
+            for (u32 i = 0; i < k; ++i) w[i] *= cfg_.expert_weights_scale;
+        }
+        LogicalCache::order_ascending(sel, w, k);
+        for (u32 i = 0; i < k; ++i) {
+            lm_sel_[static_cast<u64>(t) * k + i] = sel[i];
+            lm_w_[static_cast<u64>(t) * k + i] = w[i];
+        }
+    }
+
+    // Counting sort by expert id. Tokens are appended in ascending order, so one
+    // expert's list reads its tokens in the order they were routed.
+    for (u32 q = 0; q < n * k; ++q) ++lm_start_[lm_sel_[q] + 1];
+    for (u32 e = 0; e < ne; ++e) lm_start_[e + 1] += lm_start_[e];
+    {
+        std::vector<u32> fill(lm_start_.begin(), lm_start_.end() - 1);
+        for (u32 q = 0; q < n * k; ++q) lm_tok_[fill[lm_sel_[q]]++] = q;
+    }
+
+    // One acquire per expert, then its whole token list.
+    for (u32 e = 0; e < ne; ++e) {
+        const u32 b0 = lm_start_[e], b1 = lm_start_[e + 1];
+        if (b0 == b1) continue;
+        const u8* wg = store_.acquire(layer, e, 0);
+        const u8* wu = store_.acquire(layer, e, 1);
+        const u8* wd = store_.acquire(layer, e, 2);
+        if (!wg || !wu || !wd) return no("an expert failed to load");
+        for (u32 q = b0; q < b1; ++q) {
+            const u32 flat = lm_tok_[q];
+            const u32 t = flat / k;
+            const u32 i = flat % k;
+            const f32* xin = bxb_ + static_cast<u64>(t) * eN;
+            gemv(tg, wg, xin, lm_gu_.data(), ff, eN);
+            gemv(tu, wu, xin, lm_uu_.data(), ff, eN);
+            kern::swiglu(lm_act_.data(), lm_gu_.data(), lm_uu_.data(), ff);
+            gemv(td, wd, lm_act_.data(), lm_down_.data(), eN, ff);
+            const f32 weight = lm_w_[static_cast<u64>(t) * k + i];
+            f32* c = lm_contrib_.data() + static_cast<u64>(t) * eN;
+            for (u32 d = 0; d < eN; ++d) c[d] += weight * lm_down_[d];
+        }
+    }
+
+    // The shared expert is per token, not per expert, and moe() adds it after the
+    // routed sum. Same order here: every routed term is already in the row.
+    if (L.has_shexp) {
+        for (u32 t = 0; t < n; ++t) {
+            const f32* xin = bxb_ + static_cast<u64>(t) * eN;
+            f32 sw = 1.0f;
+            if (L.shexp_router.ok()) {
+                f32 r = 0.0f;
+                gemv(L.shexp_router.t, L.shexp_router.p, xin, &r, 1, eN);
+                sw = 1.0f / (1.0f + std::exp(-r));
+            }
+            gemv(L.shexp_up.t, L.shexp_up.p, xin, lm_uu_.data(), sff, eN);
+            if (L.shexp_gate.p) {
+                gemv(L.shexp_gate.t, L.shexp_gate.p, xin, lm_gu_.data(), sff, eN);
+                kern::swiglu(lm_act_.data(), lm_gu_.data(), lm_uu_.data(), sff);
+            } else {
+                for (u32 i = 0; i < sff; ++i) {
+                    const f32 v = lm_uu_[i];
+                    lm_act_[i] = v / (1.0f + std::exp(-v));
+                }
+            }
+            gemv(L.shexp_down.t, L.shexp_down.p, lm_act_.data(), lm_down_.data(), eN, sff);
+            f32* c = lm_contrib_.data() + static_cast<u64>(t) * eN;
+            for (u32 d = 0; d < eN; ++d) c[d] += sw * lm_down_[d];
+        }
+    }
+
+    for (u32 t = 0; t < n; ++t) {
+        kern::vec_add(x_ + static_cast<u64>(t) * eN,
+                      lm_contrib_.data() + static_cast<u64>(t) * eN, eN);
+    }
+    return true;
+}
+
+// Test hook for the layer-major expert pass. It embeds the prompt, runs the real
+// attention path up to the first routed layer (run_layer_chunk returns false
+// there, after writing that layer's ffn inputs into bxb_), then runs the expert
+// step twice: once through moe() for each token and once through
+// moe_layer_major(). The two must agree bit for bit.
+bool Engine::self_check_moe_layer_major(const u32* ids, u32 n, char* err, u64 err_len) {
+    auto fail = [&](const char* m) {
+        if (err && err_len) std::snprintf(err, err_len, "%s", m);
+        return false;
+    };
+    if (!ready_) return fail("not loaded");
+    if (!ids || n < 2 || n > prefill_batch_max_) return fail("need 2 to prefill_batch_max tokens");
+    if (cfg_.n_expert == 0) return fail("not a MoE model");
+
+    u32 first = cfg_.n_layer;
+    for (u32 l = 0; l < cfg_.n_layer; ++l) {
+        if (!layers_[l].has_dense_ffn) {
+            first = l;
+            break;
+        }
+    }
+    if (first >= cfg_.n_layer) return fail("no routed layer");
+
+    const u32 eN = cfg_.n_embd;
+    for (u32 t = 0; t < n; ++t) {
+        const u8* row = static_cast<const u8*>(tok_embd_.p) +
+                        static_cast<u64>(ids[t]) * tok_embd_.row_bytes();
+        kern::dequant_row(tok_embd_.t, row, x_ + static_cast<u64>(t) * eN, eN);
+    }
+    for (u32 l = 0; l < first; ++l) {
+        if (!run_layer_chunk(l, l, x_, n, 0)) return fail("a leading dense layer declined");
+    }
+    if (run_layer_chunk(first, first, x_, n, 0)) return fail("the first routed layer did not decline");
+
+    const u64 rows = static_cast<u64>(n) * eN;
+    std::vector<f32> base(x_, x_ + rows);   // residual before the expert step
+    std::vector<f32> xin(bxb_, bxb_ + rows);  // that layer's ffn inputs
+    std::vector<f32> per_token(base);
+
+    // Path A: moe() once per token, exactly as the decode path runs it.
+    for (u32 t = 0; t < n; ++t) {
+        const f32* xin_t = xin.data() + static_cast<u64>(t) * eN;
+        f32* dst = per_token.data() + static_cast<u64>(t) * eN;
+        for (u32 d = 0; d < eN; ++d) x_[d] = dst[d];
+        if (!moe(first, xin_t)) return fail("moe() failed");
+        for (u32 d = 0; d < eN; ++d) dst[d] = x_[d];
+    }
+
+    // Path B: one pass over the prompt.
+    for (u64 i = 0; i < rows; ++i) x_[i] = base[i];
+    std::memcpy(bxb_, xin.data(), static_cast<size_t>(rows) * sizeof(f32));
+    const char* why = "no reason given";
+    if (!moe_layer_major(first, n, &why)) {
+        if (err && err_len) std::snprintf(err, err_len, "moe_layer_major declined: %s", why);
+        return false;
+    }
+
+    for (u32 t = 0; t < n; ++t) {
+        for (u32 d = 0; d < eN; ++d) {
+            const u32 idx = t * eN + d;
+            if (std::memcmp(&x_[idx], &per_token[idx], sizeof(f32)) != 0) {
+                if (err && err_len) {
+                    std::snprintf(err, err_len,
+                                  "token %u dim %u: %.9g against %.9g", t, d,
+                                  static_cast<double>(x_[idx]),
+                                  static_cast<double>(per_token[idx]));
+                }
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
 bool Engine::moe(u32 layer, const f32* xin) {
     Layer& L = layers_[layer];
 
