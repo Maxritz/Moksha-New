@@ -303,7 +303,8 @@ int inspect_file(const char* path) {
     } else if (moksha::arch_supported(std::string(arch.view()).c_str())) {
         std::printf("execution: supported (llama-style dense or routed-expert decoder)\n");
     } else {
-        std::printf("execution: unlisted family, binding attempted with llama-style names\n");
+        std::printf("execution: unlisted family, refused at load "
+                    "(set MOKSHA_ALLOW_UNLISTED_ARCH=1 to bind llama-style names)\n");
     }
     if (g.n_unsupported()) {
         std::printf("tensors:   %llu use quantisation this build cannot execute%s%.*s%s\n",

@@ -1,3 +1,4 @@
+#include <cstdlib>
 // MOKSHA — model architecture resolution from GGUF metadata.
 #include "gguf/arch_registry.h"
 
@@ -163,8 +164,21 @@ bool arch_resolve(const GgufFile& g, ModelConfig* cfg, char* err, u64 err_len) {
         return false;
     }
     if (!arch_supported(cfg->arch)) {
-        // Unknown archs still work when they follow llama-style tensor naming.
-        std::fprintf(stderr, "moksha: warning: unlisted architecture '%s'\n", cfg->arch);
+        // An unknown family may follow llama-style tensor names, but the binding
+        // below then guesses at tensors it has never seen and the model runs with
+        // the wrong graph. Refuse unless the caller asks for the guess.
+        if (!std::getenv("MOKSHA_ALLOW_UNLISTED_ARCH")) {
+            if (err && err_len) {
+                std::snprintf(err, err_len,
+                              "arch: '%s' is not in this build's family list; set "
+                              "MOKSHA_ALLOW_UNLISTED_ARCH=1 to bind it with llama-style "
+                              "tensor names anyway",
+                              cfg->arch);
+            }
+            return false;
+        }
+        std::fprintf(stderr, "moksha: warning: unlisted architecture '%s' (allowed by env)\n",
+                     cfg->arch);
     }
 
     const char* a = cfg->arch;
