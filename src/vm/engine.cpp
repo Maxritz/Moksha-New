@@ -1172,12 +1172,13 @@ bool Engine::load(const char* path, const EngineOpts& opts, char* err, u64 err_l
     // the token loop running in parallel that is an order-dependent race, which
     // is why prefill was reproducible at one thread and not at sixteen.
     // Test hook: MOKSHA_PREFILL_BATCH=N clamps the chunk size, so one binary can
-    // run the batched path (N=64), a mixed path (N=16) and the per-token path
+    // run the batched path (N=256), a mixed path (N=16) and the per-token path
     // (N=1) against each other. That A/B is how the batched logits were checked
     // bit for bit; it must be set before this allocation, which sizes x_ by it.
+    // The cap is 256 because that is what the panels below are reserved at.
     if (const char* pb = std::getenv("MOKSHA_PREFILL_BATCH")) {
         const int v = std::atoi(pb);
-        if (v > 0) prefill_batch_max_ = static_cast<u32>(std::min(v, 64));
+        if (v > 0) prefill_batch_max_ = static_cast<u32>(std::min(v, 256));
     }
     if (const char* dp = std::getenv("MOKSHA_LAYER_DUMP")) {
         dump_path_ = dp;

@@ -504,7 +504,11 @@ class Engine {
     f32* buu_ = nullptr;     // [nt * n_max_ff]
     f32* bact_ = nullptr;    // [nt * n_max_ff]
     f32* bdown_ = nullptr;   // [nt * n_embd]
-    u32 prefill_batch_max_ = 64;
+    // Prompt tokens per forward pass. 256 is the width the panels below are
+    // reserved at, and the widest chunk measured to help: a wider chunk makes
+    // each expert load serve more tokens of a layer, which is what the expert
+    // step waits on when the ring is small (README, the prefill chunk table).
+    u32 prefill_batch_max_ = 256;
 
     // Layer-dump probe (diagnostic only): MOKSHA_LAYER_DUMP=<path> appends one
     // line per node -- pos, layer, node name, element count, mean, std, min, max

@@ -615,6 +615,27 @@ the win is spent at four tokens. Eight also need more live accumulators than the
 registers hold, which costs more time than the shorter read saves. The 8-wide
 kernels were removed after the measurement, so the setting stays at 1 to 4.
 
+**Measured: a wider prefill chunk halves the expert loads.** The expert step
+re-reads an expert once per chunk of a layer, and the ring holds 700 slots for
+10 240 (layer, expert) pairs, so a layer's experts are mostly gone before its
+next chunk runs: 21 715 loads for 10 240 pairs. A chunk of 256 tokens makes each
+load serve four times as many tokens of that layer. 2048 tokens at `--ram-gb 4`,
+16 threads, two runs each side:
+
+| chunk | expert loads | expert bytes | prefill |
+| --- | --- | --- | --- |
+| 64 tokens | 21 704 | 38 696.2 MiB | 67.13 / 65.83 s |
+| 256 tokens (default) | 9 701 | 17 316.1 MiB | 62.04 / 61.90 s |
+
+6.8% off the prefill (66.5 s to 62.0 s) and the two ranges do not overlap, 55%
+fewer loads and bytes, and the five fingerprints are identical. It costs no
+memory: 256 is the width the batch panels were already reserved at, so the ring
+stays at 700 slots. 512 tokens was tried as well: 6 618
+loads and 11 819.4 MiB, but 65.38 s, slower than 256, so the wider chunk loses
+more elsewhere than the shorter read saves. The width is not raised further
+because the panels are reserved at 256; `MOKSHA_PREFILL_BATCH` clamps it for the
+A/B, 1 to 256.
+
 **The shared expert gets the same treatment.** It still ran once per token inside
 the batch path, and a timer around that loop put it at 4.01 / 4.08 s of the 39-40%
 expert step: one seventh of the step and 5.6% of the whole prefill. Its gate/up

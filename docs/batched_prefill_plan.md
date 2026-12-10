@@ -36,7 +36,7 @@ needs a **token-major** panel for the whole prompt:
 | `moe_out_` | `[n_embd]`     | `[nt, n_embd]` |
 | `router_` | `[n_expert]`    | `[nt, n_expert]` |
 
-`nt` = prompt length, capped by a new `prefill_batch_max` (default 64; larger
+`nt` = prompt length, capped by a new `prefill_batch_max` (default 256; larger
 prompts chunk). Allocate lazily in `prefill()` from `arena_` (freed in `unload()`),
 sized `nt_max * max_dim`. `scores_/kbuf_/vbuf_` already sized `n_ctx*nt_head` and
 `nt_head*hd` — reused per (token,head) inside batched attention.
@@ -102,6 +102,6 @@ once per token, then FMA GEMM) — the 0.5→8 tok/s fix. Separate change, separ
 - No gate weakened. Measured regressions are recorded, not hidden (cf. Q8_0 madd).
 
 ## Open choices for you
-- `prefill_batch_max` default 64 (chunk larger prompts). OK?
+- `prefill_batch_max` default 256 (chunk larger prompts). OK?
 - First target model to validate end-to-end: **Llama-3.2-1B Q8_0** (your master
   target) — then gpt-oss MoE, then K-quants (Spark/Qwen3-8B).
