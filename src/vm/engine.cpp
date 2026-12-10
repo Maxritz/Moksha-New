@@ -669,6 +669,13 @@ bool Engine::load(const char* path, const EngineOpts& opts, char* err, u64 err_l
 
     // prism.hadamard (Bonsai folded weights): read the activation-rotation params.
     if (gguf_.kv("prism.hadamard.block_size")) {
+        // gdn_v_grouped reorders the value heads of ssm_out before the rotation.
+        // This build has no such permutation, so a file that sets it would run
+        // with permuted inputs and answer with garbage. Refuse instead.
+        u32 gdn_grouped = 0;
+        if (gguf_.get_u32("prism.hadamard.gdn_v_grouped", &gdn_grouped) && gdn_grouped != 0)
+            return fail("prism.hadamard.gdn_v_grouped needs the grouped GDN value layout, "
+                        "which this build does not implement");
         has_hadamard_ = true;
         u32 bs = 0;
         if (gguf_.get_u32("prism.hadamard.block_size", &bs)) hadamard_block_ = bs;
