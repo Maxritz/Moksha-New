@@ -176,7 +176,8 @@ loads and emits garbage. | `The capital of France is` + 16 repeated glyphs |
 | A6 | P2 | Legacy group-128 Q2_0 files (type 42) decode as group 64 with no
 refusal. | Prism issue #167; our Q2_0 is 18 B/64 |
 | A7 | P2 | No MTP head: a `*-mtp.gguf` file loads as a plain qwen35 and the
-draft head is ignored. DSpark drafters need `--drafter`, and their files
+draft head is ignored; load now prints one warning that it is not read.
+DSpark drafters need `--drafter`, and their files
 refuse (dflash). | `Qwen3.8-27B-GSQ-RCO-IQ3_S-mtp.gguf`, `laguna-xs21-dflash-q8.gguf` |
 | A8 | P2 | Engram is a plan, not code. The 103 GiB V4.1 file has no arch tag,
 so it also hits A1. | `docs/deepseek4_support_plan.md` section 9 |
@@ -206,7 +207,7 @@ check that every tensor type has a kernel. | section 3 |
 | Q1_0 logits after the rewrite | PASS | fp `20ee4b6ee6d1951f`, tokens `13477 37550 33075 888` |
 | PQ2_0 loads | PASS | `execution: supported`, sizes match 34 B/128 |
 | PQ2_0 output | FAIL | garbage text on the Bonsai 2 file (A5) |
-| full `ctest` on this tree | NOT RUN | last green 27/27 predates the four-row rewrite |
+| full `ctest` on this tree | PASS | 28/28, 146.43 s, includes the new `test_q1_0` |
 | load sweep, every file | PASS | this run, 69 files |
 | generation on the 49 supported files | NOT RUN | four models were generated this session |
 

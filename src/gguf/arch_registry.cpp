@@ -192,10 +192,20 @@ bool arch_resolve(const GgufFile& g, ModelConfig* cfg, char* err, u64 err_len) {
         if (arch_u32(g, a, "nextn_predict_layers", &n_nextn) && cfg->n_layer > n_nextn)
             cfg->n_layer -= n_nextn;
     } else {
+        bool nextn_seen = false;
         while (cfg->n_layer > 0) {
             char nm[64];
             std::snprintf(nm, sizeof(nm), "blk.%u.nextn.eh_proj.weight", cfg->n_layer - 1);
             if (!g.tensor(nm)) break;
+            if (!nextn_seen) {
+                // The file carries a multi-token-prediction draft head. Nothing in
+                // this build drafts, so say so once instead of ignoring it silently.
+                std::fprintf(stderr,
+                             "moksha: MTP draft head present (%s); it is not read, decode runs "
+                             "without drafting\n",
+                             nm);
+                nextn_seen = true;
+            }
             --cfg->n_layer;
         }
     }
