@@ -180,12 +180,14 @@ maps the token id to 6 expert ids directly, and there is no router bias. Layers
 activation is clamped at exp 10, and down is 2048 -> 4096. One shared expert of
 the same width runs beside the routed ones.
 
-**Sparse attention has two compressors.** `attn_compressor_*` builds a
-compressed KV of 1024 per position group, with a gate, a norm and 4 absolute
-position rows. `indexer_*` builds a 128-wide key and a 64-wide query, and picks
-the top 512 positions. `compress_ratios` says how many positions each layer
-folds into one: 4 or 128, with 0 meaning no compression. The sliding window is
-128.
+**Sparse attention alternates two layer types.** Every layer keeps a 128-token
+window. Even layers 2 to 42 are CSA: `attn_compressor_*` folds four tokens into
+one 512-wide entry, reading the previous block as well, and `indexer_*` picks
+the best 512 of those entries with a 64-head, 128-wide score. Odd layers 3 to 41
+are HCA: their compressor folds 128 tokens into one entry, and the layer reads
+every entry, so it carries no indexer tensors at all. `compress_ratios` gives
+the ratio per layer, and 0 (layers 0 and 1) means window only. Sections 7.2 and
+7.3 give the arithmetic and the full layer map.
 
 ## 7. The six questions, answered from the runtime source
 
@@ -249,25 +251,39 @@ output.
   per channel; it is not one weight per token. Then
   `latent = rms_norm(pooled)` with `attn_compressor_norm`.
 - The group takes the position of its first token. RoPE runs on the latent at
-  that position with `scale = ratio`, and it uses `compress_rope_freq_base`
-  (160000) with the YaRN settings, not the window's 10000 base.
+  that position with `scale = ratio`. The whole compressing layer, its window
+  keys included, uses `compress_rope_freq_base` (160000) with the YaRN settings;
+  only the window-only layers use the 10000 base.
 - A layer that is also an index source builds the index key from the same
   latent: `k = rms_norm(indexer.wk @ latent)` (512 -> 128), RoPE at the same
   position and scale, then fp4.
 
-The V4 file does not have that shape. Measured in it: `attn_compressor_kv` and
-`attn_compressor_gate` are 4096 -> 1024, but `attn_compressor_norm` is 512 wide,
-and each layer also carries `attn_compressor_ape` [1024, 4]. The index key comes
-from `indexer_compressor_kv` / `_gate` (4096 -> 256) with a 128-wide norm and an
-`ape` [256, 4], in place of `indexer.wk` and `indexer.k_norm`.
+The V4 file adds one twist: it overlaps the pooling at ratio 4. Measured per
+layer, in GGUF order:
 
-So each V4 projection is exactly twice as wide as its norm, and there are four
-`ape` rows. **The role of the second half and of `ape` is still open.** Two
-readings fit the widths, both **inferred**: (a) the projection emits a key half
-and a value half of equal width, and the norm covers one half; (b) the second
-half is a second latent, and `ape` [dim, 4] tags the slot inside a group of four.
-The ratio-128 layers also carry a 4-row `ape`, which fits neither reading, so a
-port must settle this against the official V4 code before it can be correct.
+| layer kind | ratio | kv / gate | `ape` | norm |
+| --- | --- | --- | --- | --- |
+| CSA, even 2 to 42 | 4 | 4096 -> 1024 | [1024, 4] | 512 |
+| HCA, odd 3 to 41 | 128 | 4096 -> 512 | [512, 128] | 512 |
+| indexer compressor, even only | 4 | 4096 -> 256 | [256, 4] | 128 |
+
+The widths follow one rule from the published V4 code: the projection is
+`coff * head_dim` wide with `coff = 1 + overlap` and `overlap = (ratio == 4)`, so
+1024 at ratio 4 and 512 at ratio 128. `ape` is the learned slot bias,
+`[compress_ratio, coff * head_dim]`. The norm covers the 512 output dims only,
+which is why it is half the projection on a CSA layer.
+
+So the second half is not a second latent. A ratio-4 entry reads two blocks: dims
+0 to 511 through the first half of the projection and dims 512 to 1023 through
+the second half. The published code puts the **previous** block in the first
+half and the **current** block in the second, and the slot bias goes on before
+that split, so slots 0 to 3 carry `ape[:, 0:512]` and slots 4 to 7 carry
+`ape[:, 512:1024]`. The softmax then runs over the 8 slots. A ratio-128 layer has
+no overlap: one series, `coff` 1, 128 slots, each entry its own 128 tokens.
+
+**One point stays unverified for this build:** that the converted `wkv` rows use
+the same [previous | current] order. The code builds the split itself, so it says
+nothing about the file, and a swap would be silent.
 
 ### 7.3 The indexer  (answered)
 
@@ -287,21 +303,49 @@ Measured from the index source step in `ds4_ds41_forward.inc` and
   later index sources score only that list. The V4 file has no
   `candidate_*` metadata key, so V4 has no block stage (**inferred** from the
   absence).
-- The keys are not this layer's. They come from the KV source layer's key cache,
-  so a non-source index layer reads its source's cache.
+- In V4.1 the keys are not always this layer's: a Reindex or Reuse layer reads
+  the cache of its source layer. V4 does not do this (7.3.1).
 
-V4 has no `*_source_layers` metadata key either (68 keys, none match). A V4 port
-must build the map from layer to source itself, and the tensors are the only
-evidence: compressors on layers 2 to 42, indexers on the even layers 2 to 42.
-**Which layer shares which source is open.**
+#### 7.3.1 The V4 layer-to-source map
+
+V4 has no `*_source_layers` metadata key (68 keys, none match), so the map comes
+from the tensor presence and the layer schedule. Both agree, and the answer is
+that **no V4 layer reads another layer's compressed KV or index keys**:
+
+| layers | ratio | type | compressed KV | index keys | what it reads |
+| --- | --- | --- | --- | --- | --- |
+| 0, 1 | 0 | window only | none | none | the 128-token window |
+| 2, 4, ..., 42 (21) | 4 | CSA | its own, 4:1, overlapping | its own, 128 wide | window + its own top 512 |
+| 3, 5, ..., 41 (20) | 128 | HCA | its own, 128:1 | none | window + every own entry |
+
+So the source of layer L is L for all 41 compressing layers, and there is no
+source for layers 0 and 1.
+
+**Measured, from the tensors:** all 41 layers 2 to 42 carry `attn_compressor_kv`,
+`_gate`, `_norm` and `_ape`. Only the 21 even ones carry `indexer.proj`,
+`indexer.attn_q_b` and `indexer_compressor_*`, and the odd ones carry none of
+them, so an HCA layer cannot score or store index keys and reads every entry of
+its own cache.
+
+**Published, from the V4 config and code:** `config.json` has no source lists at
+all; those keys arrive with V4.1. `compress_ratios` alternates 4 and 128 from
+layer 2, which fixes the type per layer, and the reference code builds a
+`Compressor` of that ratio in every compressing layer, with `indexer = None` on
+the HCA ones.
+
+The MTP block is not in this file and has ratio 0, so it would be window-only too.
+
+V4.1 is where sharing starts, with its two source lists. A port must not carry
+that machinery into V4: here every compressing layer owns both caches.
 
 ### 7.4 Layer 42  (answered)
 
 `compress_ratios` in the V4 file has **44** entries for 43 layers:
 `[0, 0, 4, 128, 4, 128, ... , 4, 128, 4, 0]`. The ratio of layer `il` is
-`ratios[il]`, so layer 42 is 4 and the 44th entry is a spare that is never read.
-Layer 42 therefore compresses, and its compressor tensors are live. The array is
-not off by one; it has one extra value at the end.
+`ratios[il]`, so layer 42 is 4 and it compresses. The 44th entry is not a spare:
+it is the MTP block's ratio, and it is 0, so that block is window-only. That
+matches the V4 config, whose `num_nextn_predict_layers` is 1, and which also
+gives the MTP block ratio 0.
 
 The runtime reads the same way: `ds4_layer_compress_ratio(il)` returns
 `ratios[il]`, and it treats a KV source layer with ratio 0 as an error, so ratio
