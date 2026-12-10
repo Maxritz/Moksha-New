@@ -699,19 +699,36 @@ applied), and bad geometry is refused at load with a specific message rather tha
 clamped: `loop count 65 exceeds the supported maximum 64`, `loop span [3, 30) is
 empty or outside the 12-layer model`.
 
-`--evict lfu|next-use` chooses the slot victim once every expert slot is live.
-`lfu` (default) ranks every live slot by LFU with aging; `next-use` additionally
-refuses to evict a slot holding an expert the running layer needs or the Fate
-predictor expects, then ranks the survivors the same way. `lfu` is the default
-because it measured better on both real checkpoints (below); `next-use` stays one
-flag away so the two can be measured on one model. Either way it is
-cache state only, so `tests/test_evict.cpp` can assert that 18 slot/policy
-configurations stay bit-identical to the resident run. On synthetic pools the hint
-is a wash when the predictor can name every expert (`+1.3%` misses at 4 experts)
-and a win when it is a minority (`-1.7%` overall, `-7.8%` at a 24-slot ring, but
-`+6.6%` at 8 slots, on 32 experts with top-4 routing). **On both real checkpoints
-it is now a wash** — see
+`--evict lfu|next-use|least-stale` chooses the slot victim once every expert slot
+is live. `lfu` (default) ranks every live slot by LFU with aging; `next-use`
+additionally refuses to evict a slot holding an expert the running layer needs or
+the Fate predictor expects, then ranks the survivors the same way; `least-stale`
+ignores frequency and the hint and evicts the slot whose expert was touched
+longest ago, so a slot read once and never again leaves before one still in use.
+All three are cache state only, so `tests/test_evict.cpp` asserts that every
+slot/policy configuration stays bit-identical to the resident run. On synthetic
+pools the next-use hint is a wash when the predictor can name every expert
+(`+1.3%` misses at 4 experts) and a win when it is a minority (`-1.7%` overall,
+`-7.8%` at a 24-slot ring, but `+6.6%` at 8 slots, on 32 experts with top-4
+routing). Least-stale measured `+1.2%` misses on the 4-expert toy and `+0.3%` on
+the 32-expert pool, and it reads more than LFU on the 30B file at both rings, so
+it stays a flag and is not a candidate for the default. **On both real checkpoints
+next-use is now a wash** — see
 [Measured on real checkpoints](#measured-on-real-checkpoints-next-use-vs-lfu).
+
+30B Q2_K, 300-token prompt, 16 decode steps, 8 threads, `--paged --copy`:
+
+| victim rule | misses at 512 slots | misses at 1024 slots |
+| --- | --- | --- |
+| `--evict lfu` | 5 424 | 4 007 |
+| `--evict next-use` | 5 421 (-0.06%) | 4 005 (-0.05%) |
+| `--evict least-stale` | 5 540 (+2.1%) | 4 189 (+4.5%) |
+
+All six runs give the same `fingerprint` `29423ce2567a0913` and `fp_pre`
+`dcb8c98f79f449f4`, so the rule moved cache state only. Least-stale is also worse
+on the synthetic sweeps at every ring where it differs, which is the same story:
+this workload reuses the experts it used a moment ago more than the ones it used
+most often, and plain LFU with aging already keeps the recent ones.
 Neither rule can change an output: they only decide which bytes occupy a slot.
 
 ## Speculative decoding (DSpark drafter)

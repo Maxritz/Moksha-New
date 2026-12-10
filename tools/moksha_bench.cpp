@@ -207,8 +207,10 @@ int main(int argc, char** argv) {
                 evict = moksha::EvictPolicy::Lfu;
             } else if (v && std::strcmp(v, "next-use") == 0) {
                 evict = moksha::EvictPolicy::NextUse;
+            } else if (v && std::strcmp(v, "least-stale") == 0) {
+                evict = moksha::EvictPolicy::LeastStale;
             } else {
-                std::fprintf(stderr, "--evict expects next-use or lfu\n");
+                std::fprintf(stderr, "--evict expects lfu, next-use or least-stale\n");
                 return 2;
             }
         } else if (std::strcmp(k, "--loops") == 0) {
@@ -228,7 +230,8 @@ int main(int argc, char** argv) {
     if (!model) {
         std::fprintf(stderr,
                      "usage: moksha_bench --model M.gguf [--prompt TEXT] [--threads N] [--paged] [--copy] [--slots N]\n"
-                     "                    [--evict lfu|next-use] [--loops N] [--loop-begin N] [--loop-end N]\n"
+                     "                    [--evict lfu|next-use|least-stale] [--loops N] [--loop-begin N] "
+                     "[--loop-end N]\n"
                      "                    [--steps N] [--trim-every N] [--trim-slice N]\n"
                      "                    [--ctx N] [--ctx-tokens N] [--ram-gb N] [--no-prefetch]\n"
                      "                    [--no-cache]\n"

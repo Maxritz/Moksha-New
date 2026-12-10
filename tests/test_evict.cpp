@@ -1,9 +1,9 @@
-// MOKSHA — slot eviction policy: next-use vs LFU-with-aging.
+// MOKSHA — slot eviction policy: next-use and least-stale against LFU-with-aging.
 //
-// Both policies are pure cache state, so every configuration here must produce
-// the resident run's logits byte-for-byte. The point of the test is the I/O
-// counts: for the same model, prompt and slot ring, how many expert misses and
-// evictions does the next-use rule cause compared with LFU?
+// Every policy is pure cache state, so every configuration here must produce the
+// resident run's logits byte-for-byte. The point of the test is the I/O counts:
+// for the same model, prompt and slot ring, how many expert misses and evictions
+// does each rule cause compared with LFU?
 //
 // Two models are swept, because the hint set has to be a minority of the expert
 // pool for the rule to mean anything: a 4-expert toy (where the Fate predictor
@@ -90,8 +90,10 @@ bool identical(const std::vector<f32>& a, const std::vector<f32>& b) {
 struct Totals {
     u64 lfu = 0;
     u64 nu = 0;
+    u64 ls = 0;
     u64 ev_lfu = 0;
     u64 ev_nu = 0;
+    u64 ev_ls = 0;
     int rows = 0;
     int exact = 0;
 };
@@ -101,38 +103,45 @@ bool sweep(const char* path, const char* label, const std::vector<u32>& ring, To
     if (!run_model(path, 0, moksha::EvictPolicy::NextUse, resident)) return false;
 
     std::printf("\n%s\n", label);
-    std::printf("%5s %10s %10s %8s %10s %10s %9s\n", "slots", "miss_LFU", "miss_NU", "delta%",
-                "evict_LFU", "evict_NU", "prot_ev");
+    std::printf("%5s %10s %10s %8s %10s %8s %10s %10s\n", "slots", "miss_LFU", "miss_NU",
+                "NU delta%", "miss_LS", "LS delta%", "evict_LFU", "evict_LS");
     for (u32 slots : ring) {
-        Result lfu, nu;
+        Result lfu, nu, ls;
         if (!run_model(path, slots, moksha::EvictPolicy::Lfu, lfu)) return false;
         if (!run_model(path, slots, moksha::EvictPolicy::NextUse, nu)) return false;
+        if (!run_model(path, slots, moksha::EvictPolicy::LeastStale, ls)) return false;
 
         if (identical(resident.logits, lfu.logits) && identical(resident.logits, nu.logits) &&
-            identical(lfu.logits, nu.logits)) {
+            identical(resident.logits, ls.logits) && identical(lfu.logits, nu.logits) &&
+            identical(lfu.logits, ls.logits)) {
             ++t.exact;
         }
-        const double delta =
-            lfu.misses
-                ? 100.0 * (static_cast<double>(nu.misses) - static_cast<double>(lfu.misses)) /
-                      static_cast<double>(lfu.misses)
-                : 0.0;
-        std::printf("%5u %10llu %10llu %7.1f%% %10llu %10llu %9llu\n", slots,
-                    (unsigned long long)lfu.misses, (unsigned long long)nu.misses, delta,
-                    (unsigned long long)lfu.evictions, (unsigned long long)nu.evictions,
-                    (unsigned long long)nu.protected_evictions);
+        auto pct = [&](u64 v) {
+            return lfu.misses ? 100.0 * (static_cast<double>(v) - static_cast<double>(lfu.misses)) /
+                                    static_cast<double>(lfu.misses)
+                              : 0.0;
+        };
+        std::printf("%5u %10llu %10llu %7.1f%% %10llu %7.1f%% %10llu %10llu\n", slots,
+                    (unsigned long long)lfu.misses, (unsigned long long)nu.misses, pct(nu.misses),
+                    (unsigned long long)ls.misses, pct(ls.misses),
+                    (unsigned long long)lfu.evictions, (unsigned long long)ls.evictions);
         t.lfu += lfu.misses;
         t.nu += nu.misses;
+        t.ls += ls.misses;
         t.ev_lfu += lfu.evictions;
         t.ev_nu += nu.evictions;
+        t.ev_ls += ls.evictions;
         ++t.rows;
     }
-    const double total_delta = t.lfu ? 100.0 * (static_cast<double>(t.nu) - static_cast<double>(t.lfu)) /
-                                           static_cast<double>(t.lfu)
-                                     : 0.0;
-    std::printf("%5s %10llu %10llu %7.1f%% %10llu %10llu\n", "all",
-                (unsigned long long)t.lfu, (unsigned long long)t.nu, total_delta,
-                (unsigned long long)t.ev_lfu, (unsigned long long)t.ev_nu);
+    auto total_pct = [&](u64 v) {
+        return t.lfu ? 100.0 * (static_cast<double>(v) - static_cast<double>(t.lfu)) /
+                           static_cast<double>(t.lfu)
+                     : 0.0;
+    };
+    std::printf("%5s %10llu %10llu %7.1f%% %10llu %7.1f%% %10llu %10llu\n", "all",
+                (unsigned long long)t.lfu, (unsigned long long)t.nu, total_pct(t.nu),
+                (unsigned long long)t.ls, total_pct(t.ls), (unsigned long long)t.ev_lfu,
+                (unsigned long long)t.ev_ls);
     char msg[160];
     std::snprintf(msg, sizeof(msg), "%s: %d slot counts bit-identical to the resident run",
                   label, t.rows);

@@ -25,12 +25,15 @@ namespace moksha {
 // Victim selection when every slot is live. `Lfu` ranks every live slot by LFU
 // with aging and ignores hints; `NextUse` first skips slots whose expert is in
 // the hint set for the layer being executed (see hint()) and only then ranks the
-// survivors by LFU. `Lfu` is the default: the hint fires on most evictions but
-// cannot protect the slots a later token will reuse, and with per-slot aging the
-// oldest-stamp tie-break already prefers those fresh slots, so both rules choose
-// the same victim on the two real checkpoints; `NextUse` is a 1.7% win only on
-// the synthetic 32-expert pool (README).
-enum class EvictPolicy : u8 { Lfu = 0, NextUse = 1 };
+// survivors by LFU; `LeastStale` ignores frequency and the hint and evicts the
+// slot whose expert was touched longest ago, so a slot read once and never again
+// leaves before a slot that is still in use. `Lfu` is the default: the hint fires
+// on most evictions but cannot protect the slots a later token will reuse, and
+// with per-slot aging the oldest-stamp tie-break already prefers those fresh
+// slots, so `Lfu` and `NextUse` choose the same victim on the two real
+// checkpoints; `NextUse` is a 1.7% win only on the synthetic 32-expert pool, and
+// `LeastStale` is measured against both in README.
+enum class EvictPolicy : u8 { Lfu = 0, NextUse = 1, LeastStale = 2 };
 
 struct StoreConfig {
     bool paged = false;   // false = all-tensors-resident (mmap) mode
@@ -110,6 +113,7 @@ class PhysicalStore {
         u32 expert = 0;
         u32 lfu = 0;      // hits, as of `stamp`; decayed lazily by slot_score()
         u64 stamp = 0;    // eviction clock value when `lfu` was last materialised
+        u64 last = 0;     // touch clock value at the last hit or fill (LeastStale)
         bool valid = false;
         bool pinned = false;  // held by the fused GEMV; never an eviction victim
         u8* mem = nullptr;
@@ -145,6 +149,7 @@ class PhysicalStore {
     Slot* slots_ = nullptr;
     u32 resident_ = 0;
     u64 stamp_ = 0;   // eviction clock; one tick per eviction, drives LFU aging
+    u64 touch_ = 0;   // touch clock; one tick per hit or fill, drives LeastStale
     std::vector<u8> keep_;    // n_layer * n_expert; 1 = never evict (empty = off)
     u8* hint_ = nullptr;      // one byte per expert id; only in copy mode
     u32 hint_layer_ = 0;

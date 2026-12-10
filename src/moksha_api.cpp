@@ -47,9 +47,11 @@ moksha_ctx* moksha_load(const char* path, const moksha_opts* o, char* err, size_
     eo.loop_begin = (o && o->loop_begin > 0) ? static_cast<unsigned>(o->loop_begin) : 0;
     eo.loop_end = (o && o->loop_end > 0) ? static_cast<unsigned>(o->loop_end) : 0;
     // 0 is "engine default" so a zero-initialised caller gets the current rule;
-    // 1 opts into the next-use victim choice for A/B measurement.
-    eo.evict = (o && o->evict == 1) ? moksha::EvictPolicy::NextUse
-                                    : moksha::EvictPolicy::Lfu;
+    // 1 and 2 opt into the next-use and least-stale victim choices for A/B
+    // measurement.
+    eo.evict = (o && o->evict == 1)   ? moksha::EvictPolicy::NextUse
+               : (o && o->evict == 2) ? moksha::EvictPolicy::LeastStale
+                                      : moksha::EvictPolicy::Lfu;
     eo.kv_compressed = o && o->kv_compressed;
     eo.bake_bits = (o && (o->bake == 4 || o->bake == 8)) ? static_cast<unsigned>(o->bake) : 0;
     if (!ctx->engine.load(path, eo, err, err_len)) {

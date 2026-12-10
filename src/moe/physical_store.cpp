@@ -270,6 +270,23 @@ u32 PhysicalStore::pick_victim() {
         return !keep_.empty() &&
                keep_[static_cast<u64>(slots_[i].layer) * idx_->n_expert() + slots_[i].expert];
     };
+    // Least-stale: the slot whose expert was touched longest ago goes first. No
+    // score and no hint, so a slot that was read once and never asked for again
+    // leaves before one that is still being hit, however often that one was hit a
+    // long time ago. Falls through to plain LFU if every live slot is pinned.
+    if (cfg_.evict == EvictPolicy::LeastStale) {
+        u32 ls = cfg_.n_slots;
+        u64 oldest = ~0ull;
+        for (u32 i = 0; i < cfg_.n_slots; ++i) {
+            if (!slots_[i].valid) continue;
+            if (slots_[i].pinned || kept(i)) continue;
+            if (slots_[i].last < oldest) {
+                oldest = slots_[i].last;
+                ls = i;
+            }
+        }
+        if (ls < cfg_.n_slots) return ls;
+    }
     if (cfg_.evict == EvictPolicy::NextUse && hint_ && hint_set_) {
         for (u32 i = 0; i < cfg_.n_slots; ++i) {
             if (!slots_[i].valid) continue;
@@ -316,6 +333,7 @@ u32 PhysicalStore::alloc_slot(u32 layer, u32 expert) {
     slots_[victim].expert = expert;
     slots_[victim].lfu = 1;
     slots_[victim].stamp = stamp_;
+    slots_[victim].last = ++touch_;
     slots_[victim].valid = true;
     if (slot_table_) slot_table_[static_cast<u64>(layer) * idx_->n_expert() + expert] = victim + 1;
     return victim;
@@ -384,6 +402,7 @@ const u8* PhysicalStore::acquire(u32 layer, u32 expert, u32 part) {
         Slot& slot = slots_[s];
         slot.lfu = slot_score(slot) + 1;
         slot.stamp = stamp_;
+        slot.last = ++touch_;
         return slot_part(static_cast<u32>(s), part);
     }
     stats_.misses.fetch_add(1);

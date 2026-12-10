@@ -33,7 +33,9 @@ typedef struct moksha_opts {
     /* Slot victim rule when every expert slot is live: 0 = engine default
      * (lfu: ranks every live slot by LFU with aging), 1 = next-use (also
      * protects the experts the running layer needs or the Fate predictor
-     * expects). Pure cache policy, so it changes I/O counts but never logits. */
+     * expects), 2 = least-stale (evicts the slot whose expert was touched
+     * longest ago, ignoring frequency and the hint). Pure cache policy, so it
+     * changes I/O counts but never logits. */
     int evict;
     /* 1 => store KV in the Q4_0-compressed ring (7.1x smaller than FP32). */
     int kv_compressed;

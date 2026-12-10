@@ -41,7 +41,7 @@ struct Args {
     int loops = 1;
     int loop_begin = 0;
     int loop_end = 0;
-    bool evict_lfu = true;
+    moksha::EvictPolicy evict = moksha::EvictPolicy::Lfu;
     bool kv_compressed = false;
     int bake = 0;  // 0 = source formats, 4 = Q4_0 bake, 8 = Q8_0 bake
     const char* drafter = nullptr;  // dflash block drafter (DSpark)
@@ -76,7 +76,7 @@ void usage() {
         "                     streams experts automatically when they do not fit\n"
         "  --loop-begin N     first layer of the looped span (default 0)\n"
         "  --loop-end N       one past the last looped layer (default all layers)\n"
-        "  --evict RULE       slot victim rule: lfu (default) or next-use\n"
+        "  --evict RULE       slot victim rule: lfu (default), next-use or least-stale\n"
         "  --kvq4             store KV in the Q4_0-compressed ring (7.1x smaller)\n"
         "  --bake 4|8         re-pack all routed experts into Q4_0/Q8_0 in RAM\n"
         "  --expert-count P   write per-(layer,expert) selection counts to P\n"
@@ -165,11 +165,14 @@ bool parse(int argc, char** argv, Args& a) {
             if (!v) return false;
             const std::string rule = v;
             if (rule == "lfu") {
-                a.evict_lfu = true;
+                a.evict = moksha::EvictPolicy::Lfu;
             } else if (rule == "next-use") {
-                a.evict_lfu = false;
+                a.evict = moksha::EvictPolicy::NextUse;
+            } else if (rule == "least-stale") {
+                a.evict = moksha::EvictPolicy::LeastStale;
             } else {
-                std::fprintf(stderr, "unknown eviction rule: %s\n", rule.c_str());
+                std::fprintf(stderr, "unknown eviction rule: %s (lfu, next-use, least-stale)\n",
+                             rule.c_str());
                 return false;
             }
         } else if (k == "--inspect") {
@@ -252,7 +255,9 @@ void print_info(moksha::Engine& e) {
     if (e.store().paged() && !e.store().zero_copy()) {
         std::printf(" | slots %u x %.1f MiB | evict %s", e.store().slot_count(),
                     static_cast<double>(e.store().slot_bytes()) / (1024.0 * 1024.0),
-                    e.store().eviction() == moksha::EvictPolicy::NextUse ? "next-use" : "lfu");
+                    e.store().eviction() == moksha::EvictPolicy::NextUse      ? "next-use"
+                    : e.store().eviction() == moksha::EvictPolicy::LeastStale ? "least-stale"
+                                                                             : "lfu");
     }
     std::printf("\n");
     if (e.decode_expert_count())
@@ -556,7 +561,7 @@ int main(int argc, char** argv) {
     o.loops = static_cast<u32>(a.loops > 0 ? a.loops : 1);
     o.loop_begin = static_cast<u32>(a.loop_begin > 0 ? a.loop_begin : 0);
     o.loop_end = static_cast<u32>(a.loop_end > 0 ? a.loop_end : 0);
-    o.evict = a.evict_lfu ? moksha::EvictPolicy::Lfu : moksha::EvictPolicy::NextUse;
+    o.evict = a.evict;
     o.kv_compressed = a.kv_compressed;
     o.bake_bits = static_cast<u32>(a.bake > 0 ? a.bake : 0);
     o.warm = a.warm;
