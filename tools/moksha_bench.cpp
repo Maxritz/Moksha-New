@@ -114,6 +114,7 @@ int main(int argc, char** argv) {
     int bake_bits = 0;  // 0 = source formats, 4 = Q4_0 bake, 8 = Q8_0 bake
     int ctx_tokens = 0;
     const char* expert_count = nullptr;  // write "/layer expert count" lines here
+    int expert_group = 0;  // prefill tokens per expert read; 0 = engine default
     const char* expert_pin = nullptr;    // <path>[:<N>] best-N-per-layer to keep resident
     int ctx = 0;   // fitted context override; 0 = fit from the model and RAM
     int ram_gb = 0;  // 0 = fit to this machine's free RAM
@@ -179,6 +180,9 @@ int main(int argc, char** argv) {
         } else if (std::strcmp(k, "--ctx-tokens") == 0) {
             const char* v = val();
             if (v) ctx_tokens = std::atoi(v);
+        } else if (std::strcmp(k, "--expert-group") == 0) {
+            const char* v = val();
+            if (v) expert_group = std::atoi(v);
         } else if (std::strcmp(k, "--expert-count") == 0) {
             expert_count = val();
         } else if (std::strcmp(k, "--expert-pin") == 0) {
@@ -235,6 +239,7 @@ int main(int argc, char** argv) {
                      "  --ctx-tokens N    repeat the prompt up to N tokens (this is prompt LENGTH,\n"
                      "                    not the context reservation; a 4096-token prompt is\n"
                      "                    ~310 s of prefill at 8 threads on a 21 GB MoE)\n"
+                     "  --expert-group N  prefill tokens per expert read (1 = per token, max 64)\n"
                      "  --expert-count P  write per-(layer,expert) selection counts to P\n"
                      "  --expert-pin P    keep the N most-selected experts of every layer\n"
                      "                    resident, from the counts file P[:N] (default 8).\n"
@@ -281,6 +286,7 @@ int main(int argc, char** argv) {
     // ring, never what a forward pass computes, so the logits cannot move.
     if (expert_count) e.set_expert_count_path(expert_count);
     if (expert_pin) e.set_expert_pin(expert_pin);
+    if (expert_group > 0) e.set_prefill_expert_group(static_cast<u32>(expert_group));
     char err[512];
     err[0] = 0;
     const auto load_t0 = std::chrono::steady_clock::now();

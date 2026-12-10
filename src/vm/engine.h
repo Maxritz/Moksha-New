@@ -145,11 +145,13 @@ class Engine {
     //   pin spec:   <path>[:<N>], N = experts to keep per layer (default 8)
     void set_expert_count_path(const char* path) { expert_count_path_ = path ? path : ""; }
     void set_expert_pin(const char* spec) { expert_pin_spec_ = spec ? spec : ""; }
-    // Diagnostic form of MOKSHA_PREFILL_EXPERT_GROUP (1..4). A value set here wins
+    // Diagnostic form of MOKSHA_PREFILL_EXPERT_GROUP (1..64). A value set here wins
     // over the environment. It changes how many times one expert's weights are
-    // read, never the arithmetic, so the logits must stay bit-identical.
+    // read, never the arithmetic, so the logits must stay bit-identical. Above 4
+    // the group runs as 4-token tiles of the grouped kernels while the expert
+    // stays pinned, so the device read rate falls to one per group.
     void set_prefill_expert_group(u32 g) {
-        if (g >= 1 && g <= 4) expert_group_ = g;
+        if (g >= 1 && g <= 64) expert_group_ = g;
     }
     // Router gating override (1 softmax, 2 sigmoid, 3 raw-logit top-k softmax,
     // 4 sqrt-softplus). Test hook: the loader only reads expert_gating_func for
@@ -464,7 +466,7 @@ class Engine {
     // moe_batch scratch. Sel/w are [nt][k]; contrib is the per-token routed sum
     // (its own buffer, so each token's adds happen in moe()'s order); act/gu/uu
     // hold one group of `expert_group_` tokens.
-    u32 expert_group_ = 4;      // tokens per expert weight read (1 = off)
+    u32 expert_group_ = 4;      // tokens per expert weight read (1 = off, max 64)
     u64 bx_runs_ = 0;           // prefill chunks moe_batch() served
     std::vector<u32> bxsel_, bxord_, bxcnt_;
     std::vector<f32> bxw_, bxcontrib_, bxact_, bxgu_, bxuu_, bxdown_;

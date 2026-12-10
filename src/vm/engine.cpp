@@ -1289,12 +1289,14 @@ bool Engine::load(const char* path, const EngineOpts& opts, char* err, u64 err_l
         const char* e = std::getenv("MOKSHA_PREFILL_GROUP");
         return e && *e && *e != '0';
     }();
-    // Tokens per expert weight read in the prefill expert step (1 = off, up to
-    // the 4 the grouped kernel has). MOKSHA_PREFILL_EXPERT_GROUP overrides it.
+    // Tokens per expert weight read in the prefill expert step (1 = off). Above
+    // the 4 the grouped kernel has, the group runs as 4-token tiles with the
+    // expert pinned, so the device read falls to one per group.
+    // MOKSHA_PREFILL_EXPERT_GROUP overrides it.
     expert_group_ = 4;
     if (const char* e = std::getenv("MOKSHA_PREFILL_EXPERT_GROUP")) {
         const int v = std::atoi(e);
-        if (v >= 1 && v <= 4) expert_group_ = static_cast<u32>(v);
+        if (v >= 1 && v <= 64) expert_group_ = static_cast<u32>(v);
     }
     if (!dense) {
         stage_seen_ = static_cast<u8*>(arena_.alloc0(std::max<u32>(1, cfg_.n_expert), 64));
@@ -2763,11 +2765,11 @@ bool Engine::moe_batch(u32 layer, u32 nt) {
         for (u32 j = 0; j < ns; ++j) bxord_[cur[bxsel_[j]]++] = j;
     }
 
-    f32* gu[4];
-    f32* uu[4];
-    f32* act[4];
-    f32* downs[4];
-    const f32* xs[4];
+    // The grouped kernels take 2..4 tokens. A bigger group still runs as one
+    // expert read: the slot stays pinned for the whole group, so the tiled
+    // passes hit the ring instead of the device.
+    std::vector<const f32*> xs(G);
+    std::vector<f32*> gu(G), uu(G), act(G), downs(G);
     for (u32 e = 0; e < ne; ++e) {
         for (u32 s = bxcnt_[e]; s < bxcnt_[e + 1]; s += G) {
             const u32 g = std::min<u32>(G, bxcnt_[e + 1] - s);
@@ -2783,14 +2785,18 @@ bool Engine::moe_batch(u32 layer, u32 nt) {
                 uu[j] = bxuu_.data() + static_cast<u64>(j) * ff;
                 act[j] = bxact_.data() + static_cast<u64>(j) * ff;
             }
-            gemv_gate_up_nt(tg, tu, wg, wu, xs, gu, uu, ff, eN, g);
-            for (u32 j = 0; j < g; ++j) {
-                kern::swiglu(act[j], gu[j], uu[j], ff);
-                if (has_hadamard_) fwht_transform(act[j], ff);
-                downs[j] = bxdown_.data() + static_cast<u64>(j) * eN;
+            for (u32 t0 = 0; t0 < g; t0 += 4) {
+                const u32 g4 = std::min<u32>(4, g - t0);
+                gemv_gate_up_nt(tg, tu, wg, wu, xs.data() + t0, gu.data() + t0, uu.data() + t0,
+                                ff, eN, g4);
+                for (u32 j = t0; j < t0 + g4; ++j) {
+                    kern::swiglu(act[j], gu[j], uu[j], ff);
+                    if (has_hadamard_) fwht_transform(act[j], ff);
+                    downs[j] = bxdown_.data() + static_cast<u64>(j) * eN;
+                }
+                // One read of the down matrix for the whole tile as well.
+                gemv_down_nt(td, wd, act.data() + t0, downs.data() + t0, eN, ff, g4);
             }
-            // One read of the down matrix for the whole group as well.
-            gemv_down_nt(td, wd, act, downs, eN, ff, g);
             for (u32 j = 0; j < g; ++j) {
                 const u32 slot = bxord_[s + j];
                 const f32 weight = bxw_[slot];
@@ -2806,7 +2812,7 @@ bool Engine::moe_batch(u32 layer, u32 nt) {
     // the same order moe() adds it.
     if (L.has_shexp) {
         const u32 sff = L.shexp_up.rows;
-        const u32 S = expert_group_;
+        const u32 S = std::min<u32>(expert_group_, 4);
         // The shared expert is one matmul per token, so it gets the routed step's
         // treatment: one read of its gate/up pair and one of its down matrix per
         // group of up to four tokens. With group 1 the helpers forward to the
