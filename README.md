@@ -1082,6 +1082,7 @@ rather than miscomputing:
 | `deepseek_moe`, `glm4_moe`, `flint`, `flintmoe` | DeepSeek / GLM-4 / Flint MoE block layout |
 | `mellum` | Mellum block layout (no verified GGUF mapping yet) |
 | `clip` | CLIP vision tower (mmproj, not a text decoder) |
+| any file with `vulkan_native.layout` | tile-swizzled Vulkan layout (`relayout.py`: zero padding to whole tiles, tile-major storage); the bytes are not row-major, so the loader refuses and prints the tile geometry instead of running permuted weights |
 
 `--inspect` still parses any of them, which is the intended way to map their
 tensor layout before writing the kernels.

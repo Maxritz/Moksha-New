@@ -190,3 +190,38 @@ they are broken or truncated containers, not models. |
 - Loading was checked, not generation: 107 files load and 5 have been run.
 - No perplexity or llama.cpp comparison for any file.
 - Files under nested subfolders deeper than two levels were not scanned.
+
+## 8. Files deeper than two levels, found after the first sweep
+
+The first sweep stopped at depth two and missed these:
+
+| file | arch | size | state |
+|---|---|---|---|
+| `H:/OLLAMA-Models/GGUF/Llama-3.2-1B-Instruct-Q8_0_vk.gguf` | `llama` | 1.2 GiB | **refused by name** since this session: `vulkan_native.layout = tiled` (32x8 tiles, 1 block column), i.e. tile-swizzled bytes, not row-major |
+| `H:/OLLAMA-Models/GGUF/phi4-vk.gguf` | `phi3` | 7.0 GiB | same Vulkan marker plus the Phi-3 fused `attn_qkv` |
+| `G:/More-models/ds41/IQ2_XXS/DeepSeek-V4.1-...-00001-of-00006.gguf` | `deepseek41` | 5.5 MiB | shard 1 of 6: metadata only, 77 keys, 0 tensors, block_count 40, kv heads 1, YaRN factor 16, label `192x212B`; refused as an unlisted family |
+| `.../00002..00005-of-00006.gguf` | `deepseek41` | 19.8, 19.9, 19.7, 12.7 GB | tensor shards; **shard 00006 is absent**, so the set is incomplete |
+| `.../DeepSeek-V4.1-Flash-Engram-IQ4_NL.gguf` | none | 69.5 MiB | not a GGUF: magic `0x00384A30`, version 1, then a name field `DeepSeek`; a custom engram container |
+| `G:/More-models/Qwen4-35B-A3B-Uncensored-AD-Q4_K_M.gguf` | `qwen4exp` | 36.8 GB | refused: Gated DeltaNet + sparse attention + gated residual + n-gram embedding |
+
+Two corrections to the earlier reading:
+
+1. **The `_vk` files were never a fast path that the engine ignored.**
+   `relayout.py` and `native_relayout.py` pad every matrix to whole tiles
+   (zero padding) and store it tile-major, and the writer records that in
+   `vulkan_native.*`. Read as row-major, the weights are permuted: the file
+   loads and answers `aignaignaign...` at 27 tok/s. The engine now refuses it
+   and names the tile geometry. Measured side by side:
+
+   | file | output | decode |
+   |---|---|---|
+   | `Llama-3.2-1B-Instruct-q4_0.gguf` | `Paris. Paris is a city located in the country of France` | 47.5 tok/s |
+   | `Llama-3.2-1B-Instruct-Q8_0_vk.gguf` | `aignaignaign...` (before the guard) | 27.1 tok/s |
+
+   Reading the tiled file needs either an un-tile pass at load (doubles the
+   bytes for the tensor) or tiled GEMV kernels that consume the swizzle
+   directly. The second is the speed-up the files were made for; it is a
+   kernel job, not a loader flag.
+
+2. **The Engram files are not GGUF** and the DeepSeek 4.1 set is incomplete
+   (5 of 6 shards). Neither can be checked in this build yet.

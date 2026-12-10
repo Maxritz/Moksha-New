@@ -667,6 +667,23 @@ bool Engine::load(const char* path, const EngineOpts& opts, char* err, u64 err_l
         }
     }
 
+    // Vulkan-native relayout: the writer pads each matrix to whole tiles and
+    // stores it tile-major, so the bytes are not in row-major order. Reading
+    // such a file as row-major runs without an error and answers with
+    // repeated garbage, which is exactly what the first _vk test did.
+    if (const GgufKv* vk = gguf_.kv("vulkan_native.layout")) {
+        (void)vk;
+        u32 tr = 0, tc = 0, tbc = 0;
+        gguf_.get_u32("vulkan_native.tile_rows", &tr);
+        gguf_.get_u32("vulkan_native.tile_cols", &tc);
+        gguf_.get_u32("vulkan_native.tile_block_cols", &tbc);
+        std::snprintf(err, err_len,
+                      "this file is tile-swizzled for Vulkan native layout: %ux%u tiles, %u block "
+                      "column(s); this build reads row-major tensors only",
+                      tr, tc, tbc);
+        return false;
+    }
+
     // prism.hadamard (Bonsai folded weights): read the activation-rotation params.
     if (gguf_.kv("prism.hadamard.block_size")) {
         // gdn_v_grouped reorders the value heads of ssm_out before the rotation.
