@@ -5600,6 +5600,7 @@ bool Engine::prefill_layered(const u32* ids, u32 n, char* err, u64 err_len) {
                   cfg_.rms_eps);
     if (want_logits_) gemv(out_w_.t, out_w_.p, bxb_, logits_, cfg_.n_vocab, eN);
     release_rows();
+    ++lay_runs_;
     stats_.tokens += n;
     pos_ += n;
     return true;

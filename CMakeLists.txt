@@ -152,7 +152,21 @@ if(MOKSHA_MINICPM_MODEL)
 else()
   add_test(NAME test_moe_layer_major COMMAND test_moe_layer_major)
 endif()
-set_tests_properties(test_moe_layer_major PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 900)
+# Prefill-level parity check for the layer-major path: the same prompt with
+# MOKSHA_PREFILL_LAYER=0 and =1 must give bit-identical prefill logits. Two
+# engines, one prefill each. Needs a MoE whose arch takes the path; a model that
+# declines it makes the test skip (77), like a missing model does.
+set(MOKSHA_PREFILL_MODEL "" CACHE FILEPATH "MoE GGUF for the layer-major prefill test")
+add_executable(test_prefill_layer tests/test_prefill_layer.cpp)
+target_link_libraries(test_prefill_layer PRIVATE moksha moksha_internal)
+if(MOKSHA_PREFILL_MODEL)
+  add_test(NAME test_prefill_layer COMMAND test_prefill_layer ${MOKSHA_PREFILL_MODEL})
+elseif(MOKSHA_MINICPM_MODEL)
+  add_test(NAME test_prefill_layer COMMAND test_prefill_layer ${MOKSHA_MINICPM_MODEL})
+else()
+  add_test(NAME test_prefill_layer COMMAND test_prefill_layer)
+endif()
+set_tests_properties(test_prefill_layer PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 900)
 
 set(MOKSHA_MOE8_MODEL "" CACHE FILEPATH "Qwen3-4B-MoE8-exact-f16.gguf (exact dense-FFN reformat)")
 if(MOKSHA_MOE8_MODEL)

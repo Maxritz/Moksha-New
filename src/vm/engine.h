@@ -162,6 +162,11 @@ class Engine {
     // per-token loop). The grouped-path test asserts on this, so a decline cannot
     // pass an equality check by comparing the fallback against itself.
     u64 moe_batch_runs() const { return bx_runs_; }
+    // How many prefills the layer-major path ran (0 = every prefill took the
+    // chunked or per-token path). The layered-equality test asserts on this, so a
+    // model that declines the path cannot pass by comparing the fallback with
+    // itself.
+    u64 layered_prefills() const { return lay_runs_; }
     // Test hook: run one routed layer's expert step both ways over the same real
     // activations (bxb_ from the attention path) and compare the rows bit for bit.
     bool self_check_moe_layer_major(const u32* ids, u32 n, char* err, u64 err_len);
@@ -296,6 +301,7 @@ class Engine {
     bool prefill_layered_eligible(u32 n, const char** why) const;
     bool prefill_layered(const u32* ids, u32 n, char* err, u64 err_len);
     std::vector<f32> lay_rows_;  // [n * n_embd] whole-prompt residual rows
+    u64 lay_runs_ = 0;           // prefills prefill_layered() completed
     bool forward_qwen35_batch(const u32* ids, u32 nt, u32 pos0);
     bool forward_gemma4(u32 token, u32 pos);
     bool gemma4_moe(u32 layer, const f32* attn_out, f32* out);

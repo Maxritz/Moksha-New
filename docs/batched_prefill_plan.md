@@ -234,7 +234,9 @@ default after gate 3.**
    Gate 1 passed. Qwen3-4B-MoE8-exact-f16, 8 threads, `--paged --copy`, two decode steps, switch
    off then on: 34 tokens and 300 tokens (two chunks) give the same `fingerprint`, `fp_pre`,
    `fpnum`, `fpnum_pre`, `fpout` and emitted tokens. Prefill time fell from 51.2 s to 16.3 s at
-   300 tokens, and from 6.3 s to 2.4 s at 34. `ctest` 26/26.
+   300 tokens, and from 6.3 s to 2.4 s at 34. `ctest` 26/26. Since then `test_prefill_layer` keeps
+   this gate in `ctest`: two engines, one prefill each, switch off and on, every logit compared bit
+   for bit; it skips when the model is missing or declines the path.
 
 **Gate 2, measured 2026-12-10: what the layered pass saves.**
 `Qwen3-30B-A3B-abliterated-erotic.i1-Q2_K.gguf` (11.2 GiB, 48 layers, 128 experts, top 8, 1.93 MiB
