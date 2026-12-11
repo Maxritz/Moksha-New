@@ -849,3 +849,54 @@ and 13-token prompts exact, nine-file sweep with zero refusals.
   the score pass re-reads each K row once per query head in the group.
 - The shared int8 side stays the best GEMM-stage idea (about 0.4 s of the llama
   run) once the arm is use-counted instead of pointer-matched.
+
+## RUN-024 — 2026-12-11 — shared QKV int8 side: bit-identical, +1.4%/+1.8%, still inside the spread
+
+### THE LEVER, WIRED CORRECTLY
+One `quantize_int8_side` pass per layer and chunk now feeds wq, wk and wv. The
+arm carries a use count and a freshness flag: arming marks the buffers stale,
+the first call quantises and consumes one use, the next calls reuse until the
+count reaches zero. A stale arm can no longer survive past its run, and a
+run whose arm expires falls back to the per-call quantise. The ffn gate/up pair
+used the same arm with two uses.
+
+Numerics: bit-identical. Llama prints the Paris sentence on both matmul paths,
+granite prints the same continuation on both, the 5- and 13-token prompts are
+unchanged. An earlier wiring reused the previous layer's side because the arm
+matched only the buffer pointer; that is what produced "is is." in RUN-023.
+
+### STAGE ATTRIBUTION (MOKSHA_PROFILE=1, pp4096, 16 threads, one run each)
+| stage | 3e65a3f llama | candidate llama | 3e65a3f granite | candidate granite |
+|---|---|---|---|---|
+| wall | 20.508 s | 19.976 s | 59.417 s | 59.617 s |
+| batch GEMM | 15.098 s | 14.606 s | 41.520 s | 41.786 s |
+| attention | 3.991 s | 3.971 s | 13.274 s | 13.230 s |
+| wo | 1.094 s | 1.078 s | 3.697 s | 3.688 s |
+| other | 0.235 s | 0.236 s | 0.662 s | 0.676 s |
+
+The saving lands in the GEMM row and nowhere else: llama GEMM falls 0.49 s and
+no other row moves. Nothing reappears in attention, "other" or idle.
+
+### INTERLEAVED CAMPAIGN (7 pairs per model, 16 threads, pp4096)
+| | median base | base range | median cand | cand range | pairs won |
+|---|---|---|---|---|---|
+| llama q4_0 | 196.23 tok/s | 186.84-197.46 | 198.95 tok/s | 194.52-206.30 | 6 of 7 |
+| granite Q8_0 | 68.20 tok/s | 67.45-69.75 | 69.43 tok/s | 68.39-72.78 | 6 of 7 |
+
+Controls: pp512 llama 227.85 -> 250.60 tok/s (+10.0%), granite 72.21 -> 70.60
+(-2.2%). Decode: llama 33.33 -> 33.24, granite 10.04 -> 10.07 tok/s.
+
+### VERDICT
+Reverted. The medians rise on both models and six of seven pairs favour the
+candidate on each, but +1.4% (llama) and +1.8% (granite) are smaller than the
+observed per-build spreads (5.4% and 3.4% at baseline), so the campaign rule
+does not let the change in. The measured size is the useful part: the QKV
+quantise is 0.49 s of a 20.5 s llama run, about 2.4%, and on granite the Q8_0
+side quantise is cheaper still, so this lever alone cannot carry pp4096 past
+the spread. Neither piece of the composite is in the tree; the fused score row
+stays dropped with the numbers in RUN-023.
+
+### NEXT
+The GEMM stage needs a change that sizes with the MACs, not with the per-call
+overheads: the only remaining levers there are the widening formulations that
+1e17505 killed, or fewer MACs (KV compression touches the attention stage too).
