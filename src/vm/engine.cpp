@@ -28,6 +28,7 @@ u64 align64(u64 v) { return (v + 63) / 64 * 64; }
 struct Prof {
     f64 router = 0, acquire = 0, gemv = 0, act = 0, acc = 0;
     f64 b_gemm = 0, b_attn = 0, b_tok = 0;  // batch-path split (forward_batch)
+    f64 b_norm = 0, b_wo = 0, b_head = 0, pre_wall = 0;  // rest of the prefill wall
     f64 dec_gemv = 0;                        // decode-path gemv total
     u64 calls = 0;
     ~Prof() {
@@ -38,6 +39,12 @@ struct Prof {
                          "decode gemv=%.3fs\n",
                          static_cast<unsigned long long>(calls), router, acquire, gemv, act,
                          acc, b_gemm, b_attn, b_tok, dec_gemv);
+        if (std::getenv("MOKSHA_PROFILE"))
+        std::fprintf(stderr,
+                     "STAGE wall=%.3fs gemm=%.3fs tok=%.3fs attn=%.3fs norm=%.3fs "
+                     "wo=%.3fs head=%.3fs other=%.3fs\n",
+                     pre_wall, b_gemm, b_tok, b_attn, b_norm, b_wo, b_head,
+                     pre_wall - (b_gemm + b_tok + b_attn + b_norm + b_wo + b_head));
     }
 };
 static Prof g_prof;
@@ -4418,8 +4425,10 @@ bool Engine::forward_qwen35(u32 token, u32 pos) {
     if (has_hadamard_) fwht_transform(xb_, cfg_.n_embd);  // folded output head: rotate
     if (want_logits_) {
         const f64 head_t = trace_on() ? now_s() : 0.0;
+        const f64 _th0 = prof_on() ? now_s() : 0.0;
         gemv(out_w_.t, out_w_.p, xb_, logits_, cfg_.n_vocab, cfg_.n_embd);
         logit_scale_apply();
+        if (prof_on()) g_prof.b_head += now_s() - _th0;
         if (trace_on()) { trace_stage(prefilling_).output_head += now_s() - head_t; ++trace_stage(prefilling_).output_calls; }
     }
     ++stats_.tokens;
@@ -5848,11 +5857,13 @@ bool Engine::run_layer_chunk(u32 l, u32 kv_slot, f32* rows, u32 nt, u32 pos0, bo
     Layer& L = layers_[l];
     if (l + 1 < cfg_.n_layer) prefetch_layer(l + 1);  // stream next layer's weights
     // Norm + batched QKV (one GEMM over all nt tokens per projection).
+    const f64 _tn0 = prof_on() ? now_s() : 0.0;
     parallel_tokens_impl([&](u32 t) {
         const f32* xt = rows + static_cast<u64>(t) * cfg_.n_embd;
         f32* xb = bxb_ + static_cast<u64>(t) * cfg_.n_embd;
         kern::rmsnorm(xb, xt, L.attn_norm, cfg_.n_embd, cfg_.rms_eps);
     }, nt, pool_);
+    if (prof_on()) g_prof.b_norm += now_s() - _tn0;
     const f64 _tg0 = prof_on() ? now_s() : 0.0;
     gemm(L.wq.t, L.wq.p, bxb_, bq_, q_dim_, cfg_.n_embd, nt, exact);
     gemm(L.wk.t, L.wk.p, bxb_, bk_, kv_dim_, cfg_.n_embd, nt, exact);
@@ -5889,7 +5900,9 @@ bool Engine::run_layer_chunk(u32 l, u32 kv_slot, f32* rows, u32 nt, u32 pos0, bo
     const f64 _ta0 = prof_on() ? now_s() : 0.0;
     attention_batch(kv_slot, pos0, nt, L.attn_sinks);
     if (prof_on()) g_prof.b_attn += now_s() - _ta0;
+    const f64 _tw0 = prof_on() ? now_s() : 0.0;
     gemm(L.wo.t, L.wo.p, battn_, bproj_, cfg_.n_embd, q_dim_, nt, exact);
+    if (prof_on()) g_prof.b_wo += now_s() - _tw0;
     parallel_tokens_impl([&](u32 t) {
         f32* at = battn_ + static_cast<u64>(t) * q_dim_;
         if (L.attn_sub_norm) kern::rmsnorm(at, at, L.attn_sub_norm, q_dim_, cfg_.rms_eps);
@@ -6196,6 +6209,7 @@ bool Engine::prefill(const u32* ids, u32 n, char* err, u64 err_len) {
         if (opts_.warm) warm_experts();
         const f64 elapsed = now_s() - t0;
         stats_.prefill_s += elapsed;
+        g_prof.pre_wall += elapsed;
         if (trace_on()) trace_stage(true).wall_s += elapsed;
         telemetry().event("prefill", "tokens", static_cast<f64>(n));
         return true;

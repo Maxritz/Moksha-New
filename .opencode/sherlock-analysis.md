@@ -732,3 +732,54 @@ Whatever absorbs the 1.3 s (llama) and 4.2 s (granite) of attention saving sits
 outside the attention dispatch. The next step is to time the prefill by stage at
 the same granularity (gemm, norm, kv write, dispatch) instead of only attention,
 so the next change targets the stage that actually gates the wall clock.
+
+## RUN-022 — 2026-12-11 — pp4096 stage attribution: the GEMM is the wall
+
+### INSTRUMENTATION (committed, MOKSHA_PROFILE=1)
+Prof now carries b_norm, b_wo (the wo GEMM), b_head and pre_wall, and prints
+`STAGE wall=.. gemm=.. tok=.. attn=.. norm=.. wo=.. head=.. other=..`. The
+timers are behind prof_on(), so a normal run pays nothing (checked: no STAGE
+line without the env var).
+
+### ATTRIBUTION, pp4096, 16 threads, one run each
+| stage | llama q4_0 | share | granite Q8_0 | share |
+|---|---|---|---|---|
+| wall | 20.508 s | 100% | 59.417 s | 100% |
+| batch GEMM (qkv+wo+ffn) | 15.098 s | 73.6% | 41.520 s | 69.9% |
+| wo GEMM + residual loop | 1.094 s | 5.3% | 3.697 s | 6.2% |
+| attention | 3.991 s | 19.5% | 13.274 s | 22.3% |
+| rope + KV store | 0.064 s | 0.3% | 0.180 s | 0.3% |
+| RMSNorm loops | 0.026 s | 0.1% | 0.084 s | 0.1% |
+| output head | 0.000 s | 0% | 0.000 s | 0% |
+| other (embedding, dispatch, sync) | 0.235 s | 1.1% | 0.662 s | 1.1% |
+
+The rows sum to the wall by construction (other is the residual); every
+non-GEMM stage except attention is under 1.2% of the wall.
+
+### WHERE THE MISSING 1.3 s WENT
+Attention does fall 32% with the fused score dot. The GEMM itself moves between
+15.1 and 16.3 s from run to run on the same binary (+-8%), which is larger than
+the attention saving, so the prefill median cannot resolve it. The attribution
+rules out the cheaper explanations: op idle is at most 1.1% of the wall, KV
+writes 0.3%, norms 0.1%, head 0% (only the last chunk computes logits). Nothing
+absorbs the saving except run-to-run variation of the GEMM stage.
+
+### THE WALL STAGE
+The int8 batch GEMM sets the wall on both models: 73.6% and 69.9%. Llama 1B
+moves about 9.0 T MAC in 15.1 s over 16 cores at ~4 GHz = 9.3 MAC/cycle/core,
+about 58% of AVX2's 16 MAC/cycle peak, and the kernel already runs five to seven
+ops per 32 MAC with 8 ymm accumulator rows. Zen3 has no AVX-512 VNNI, so the
+only remaining levers there are the widening formulations killed in 1e17505.
+
+### NO CANDIDATE KEPT
+The fused score dot from RUN-021 stays reverted (7172643). No new kernel change
+in this pass: the attribution says the next gain has to come from the GEMM, and
+the GEMM candidates are the ones already measured and killed.
+
+### NEXT
+- Cut GEMM MACs, not GEMM ops: the KV cache is f32 for both models, so granite's
+  attention reads 1.7 GB per 4k chunk; a compressed KV would also cut the
+  attention stage.
+- Or reduce the number of GEMM calls per layer: the QKV trio quantises the same
+  normed input three times per layer per chunk (about 0.4 s of the llama run);
+  a shared int8 side for the trio would remove that without touching the dot.
