@@ -783,3 +783,69 @@ the GEMM candidates are the ones already measured and killed.
 - Or reduce the number of GEMM calls per layer: the QKV trio quantises the same
   normed input three times per layer per chunk (about 0.4 s of the llama run);
   a shared int8 side for the trio would remove that without touching the dot.
+
+## RUN-023 — 2026-12-11 — composite candidate (shared int8 side + fused score row): both pieces lose
+
+Baseline: 3e65a3f (src identical to 0f5656e plus the stage profiler).
+Candidate binary: the tree with (a) one shared int8 activation side for the QKV
+trio and the gate/up pair and (b) the fused score row from 7172643, rebuilt
+once before the loop. Both binaries were built up front and never rebuilt
+during the campaign; runs alternate base/candidate inside one loop.
+
+### PIECE A — shared int8 side (DROPPED, numerics)
+Arming the side once for the QKV trio removes two of the three
+quantize_int8_side passes per layer per chunk. As first wired it broke
+numerics: llama printed "The capital of France is is. Don't try!..." and granite
+"is is a set of numbers for which we can find a with" on the batch path, while
+the MOKSHA_NO_BATCH_GEMM=1 path stayed correct. Cause: arm_side marks the buffer
+pointer, and the same (buffer, cols, nt) appears in more than one call site, so
+the side could outlive the run it was armed for and be reused after bxb_ had
+new contents. The piece was dropped before timing; a use-counted arm (the side
+expires after N uses) is the fix for the next pass.
+
+### PIECE B — fused score row (BIT-IDENTICAL, but slower)
+attn_score_row keeps the query in eight ymm registers across every key of the
+score segment and follows dot_avx2's accumulation order exactly. Numerics: no
+token moved. Llama prints the Paris sentence on both matmul paths, granite the
+same continuation on both.
+
+### ATTENTION TIME DOES FALL, AND THE GEMM STAGE EATS IT
+MOKSHA_PROFILE=1, pp4096, 16 threads:
+| stage | 3e65a3f llama | cand llama | 3e65a3f granite | cand granite |
+|---|---|---|---|---|
+| wall | 20.508 s | 20.901 s | 59.417 s | 59.375 s |
+| batch GEMM | 15.098 s | 16.612 s | 41.520 s | 45.111 s |
+| attention | 3.991 s | 2.783 s | 13.274 s | 9.377 s |
+| wo | 1.094 s | 1.175 s | 3.697 s | 3.954 s |
+| other | 0.235 s | 0.248 s | 0.662 s | 0.687 s |
+
+A second candidate run gave wall 19.383 / gemm 15.350 / attn 2.558 on llama and
+59.113 / 44.953 / 9.277 on granite: the same exchange, attention down and GEMM
+up by the same amount. The attention stage is memory-bound and the GEMM stage is
+compute-bound on the same sixteen threads, so the bench reports the freed
+attention time inside the GEMM row instead of the wall. The change saves real
+work in a stage that does not set the wall.
+
+### INTERLEAVED MEDIANS (7 pairs per model, 16 threads, pp4096)
+| | median base | base spread | median cand | cand spread |
+|---|---|---|---|---|
+| llama q4_0 | 193.96 tok/s | 190.50-196.71 | 190.14 tok/s | 189.02-192.47 |
+| granite Q8_0 | 68.60 tok/s | 67.12-70.16 | 69.02 tok/s | 67.36-70.50 |
+
+llama loses 2.0% (candidate below baseline in six of seven pairs); granite gains
+0.6%, inside its 4.5% spread. Candidate does not clear the bar on either model.
+
+Controls: pp512 llama 198.69 -> 181.32 tok/s (-8.7%, the fused row hurts the
+short chunk); granite 66.50 -> 67.68. Decode (512-token context, 8 steps,
+baseline): llama 33.90 tok/s, granite 10.05 tok/s.
+
+### VERDICT
+Reverted. The tree is 3e65a3f again; ctest 29/29, four text gates unchanged, 5-
+and 13-token prompts exact, nine-file sweep with zero refusals.
+
+### NEXT
+- The 4x4 register-hoisted score row costs more than the L1-resident reloads it
+  replaces on llama. The next attention attempt should cut K/V bytes, not loads:
+  the score pass re-reads each K row once per query head in the group.
+- The shared int8 side stays the best GEMM-stage idea (about 0.4 s of the llama
+  run) once the arm is use-counted instead of pointer-matched.
