@@ -750,18 +750,27 @@ void attn_block_task(void* raw, u32 idx, u32) {
             for (u32 k = ks; k < ke; ++k)
                 c->kv->load_k(c->kv_slot, k, kvh, kbuf + static_cast<u64>(k - ks) * hd);
         }
-        // Scores: each K row serves every query row that can see it.
-        for (u32 k = ks; k < ke; ++k) {
-            const f32* kr = kraw ? kraw + static_cast<u64>(k - ks) * row_stride +
-                                       static_cast<u64>(kvh) * hd
-                                 : kbuf + static_cast<u64>(k - ks) * hd;
-            for (u32 r = 0; r < R; ++r) {
-                const u32 t = r / rep;
-                if (k >= c->pos0 + tq0 + t + 1) continue;
-                const u32 h = kvh * rep + r % rep;
-                const f32* q = c->bq + static_cast<u64>(tq0 + t) * c->q_dim +
-                               static_cast<u64>(h) * hd;
-                sc[static_cast<u64>(r) * kc + (k - ks)] = kern::dot_f32(q, kr, hd) * c->scale;
+        // Scores: one query row at a time, keys ascending. Each score is the
+        // same dot_f32 call, so no bit moves; the row order only lets q stay
+        // in registers for the whole segment and drops the per-pair causal
+        // branch in favour of the row's key bound.
+        if (!kraw) {
+            for (u32 k = ks; k < ke; ++k)
+                c->kv->load_k(c->kv_slot, k, kvh, kbuf + static_cast<u64>(k - ks) * hd);
+        }
+        for (u32 r = 0; r < R; ++r) {
+            const u32 t = r / rep;
+            const u32 ke_r = std::min(ke, c->pos0 + tq0 + t + 1);
+            if (ke_r <= ks) continue;
+            const u32 h = kvh * rep + r % rep;
+            const f32* q = c->bq + static_cast<u64>(tq0 + t) * c->q_dim +
+                           static_cast<u64>(h) * hd;
+            f32* sr = sc + static_cast<u64>(r) * kc;
+            for (u32 k = ks; k < ke_r; ++k) {
+                const f32* kr = kraw ? kraw + static_cast<u64>(k - ks) * row_stride +
+                                           static_cast<u64>(kvh) * hd
+                                     : kbuf + static_cast<u64>(k - ks) * hd;
+                sr[k - ks] = kern::dot_f32(q, kr, hd) * c->scale;
             }
         }
         for (u32 r = 0; r < R; ++r) {

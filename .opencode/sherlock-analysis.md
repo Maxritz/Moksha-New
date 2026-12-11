@@ -581,3 +581,42 @@ must beat that to count. None did.
   (15.4 s for 9.0 T MAC over 16 cores) against a 7-op-per-32-MAC ceiling.
 - Attention moves 1.1 T MAC in 6.6 s = 21 G MAC/s, about 4x below the dot.
   That is where the next prefill gain is, not in the dot.
+
+## RUN-018 — 2026-12-11 — prefill attention: score pass row-major, +1.7% / +3.3%
+
+### PROTOCOL
+Both binaries built before the measurement loop (base = 1e17505, new = the
+patch), then alternated base/new/base/new/base per model, pp4096, 16 threads.
+No rebuild heat inside the loop.
+
+### CANDIDATE A (rejected): output row held in registers across the segment
+`a[i] += p*v[i]` reloaded and stored the whole 512-byte output row per key:
+three memory ops per fma. Rewritten as an i-block outer loop holding one ymm
+across all keys of the segment (bit-identical order). Measured: attention
+6.607 -> 7.096 s, llama pp4096 177.95 against 179.22 in the same round. Rejected:
+with head_dim 64 the row already fits in eight ymm registers, so the compiler
+held it resident; the extra per-block load/store and the per-block broadcast
+made it slower. Reverted.
+
+### CANDIDATE B (kept): score pass row-major
+The score pass ran key-major: for each key, every query row in the block,
+with a causal check per (key,row) pair and q reloaded per pair. It now runs
+row-major with the row's own key bound, so the causal branch disappears, q is
+loaded once per row per segment, and each score is still the same `dot_f32`
+call on the same operands: every output bit is unchanged by construction.
+
+| metric | base (median of 3) | new (median of 3) | spread |
+|---|---|---|---|
+| llama q4_0 pp4096 | 183.35 (182.52-184.57) | 186.41 (185.31-191.40) | base range 2.05, gain +3.06 |
+| granite Q8_0 pp4096 | 68.70 (68.55-68.84) | 70.98 (70.77-71.18) | base range 0.29, gain +2.28 |
+| granite Q8_0 pp512 | 96.21 | 96.51 | inside spread |
+| llama q4_0 pp512 | 251.12 | 251.50 | inside spread |
+| llama q4_0 decode 4k | 19.58 | 19.66 / 19.92 / 19.71 | decode path untouched |
+
+Attention wall clock: 6.607 -> 6.194 s at pp4096 (256 calls), -6.3%. pp512 does
+not move because its key ranges are short, so the branch and q reloads it
+removes are a small share there.
+
+### TEXT
+Identical on both matmul paths for llama q4_0, granite Q8_0 and Tiny-Moe Q8_0,
+including the 13-token prompt; sweep 9/9; ctest 29/29.
