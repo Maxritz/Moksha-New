@@ -994,3 +994,30 @@ Pre-pair baseline 3f09494 to this commit, both measured in their own windows:
 llama pp4096 205.08 -> 238.41 tok/s, granite 74.96 -> 80.50 tok/s. The GEMM pair
 from RUN-026 and this AV quad are independent: the GEMM change is worth 14% and
 6% with the attention change reverted, and the quad adds 4% and 2% on top of it.
+
+## RUN-028 — 2026-12-11 — four rows over four tokens: rejected
+
+`w_row_quad` puts four weight rows over four tokens so the loads per dot fall
+from 0.63 to 0.50. Two wirings broke numerics, then the arithmetic was made
+exact and it was still slower:
+- a four-float correction array received an eight-lane store, so neighbouring
+  rows were corrupted (llama printed "the ligha su e l l l l l l");
+- with the store narrowed to four lanes the values matched, but the block
+  decode cost doubles: four weight blocks now serve sixteen dots where the pair
+  serves sixteen dots with two blocks.
+Measured in the same throttled window as the reverted baseline: llama 179.25
+against 191.57 tok/s, granite 65.20 against 65.81, so it loses on llama and sits
+flat on granite. Reverted; the tree stays at 72a4724.
+
+### EVIDENCE THAT THE ROW-PASS FAMILY IS DONE ON AVX2
+| shape | loads per dot | result |
+|---|---|---|
+| 1 row, 8 tokens | 1.13 | baseline before 1fd3948 |
+| 2 rows, 8 tokens | 0.63 | +14.1% llama, +6.3% granite (kept) |
+| 1 row, 12 tokens | 0.75 | -20% granite (register spill) |
+| 4 rows, 4 tokens | 0.50 | -6% llama, flat granite (decode cost) |
+
+Sixteen ymm registers hold either 16 accumulators or 12 accumulators plus the
+block decodes; the pair sits at that edge and every neighbour shape loses. The
+score pass has the same limit: the exact dot order needs four chains per row, so
+two rows already use eight registers and leave nothing for the key stream.
