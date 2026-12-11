@@ -900,3 +900,22 @@ stays dropped with the numbers in RUN-023.
 The GEMM stage needs a change that sizes with the MACs, not with the per-call
 overheads: the only remaining levers there are the widening formulations that
 1e17505 killed, or fewer MACs (KV compression touches the attention stage too).
+
+## RUN-025 — 2026-12-11 — 12-token weight row tile: bit-identical, 21% slower on granite
+
+The batch GEMM streams each weight row once per token tile (`TB = 8` in
+`gemm_kind`). Raising the tile to 12 cuts the weight rows a chunk touches by a
+third with no change to the dot order. Numerics are exact: llama and granite
+produce the same text as the baseline.
+
+Measurement, pp4096, 16 threads, one run each in the same window:
+- llama 194.88 tok/s against the 196.23 baseline median (inside drift);
+- granite 54.40 tok/s against the 68.20 baseline median, a 20% loss.
+
+`w_row_tile<12>` needs twelve ymm accumulators plus the load registers, so the
+compiler spills. Granite loses badly because its Q8_0 rows are the densest
+per byte. The tile goes back to 8; the tree stays at 3f09494.
+
+Box note: the machine runs cooler-window numbers now, llama pp4096 at about
+172 tok/s on the same binary that measured 196 earlier today, so any later
+campaign must re-baseline inside its own window.
