@@ -710,27 +710,64 @@ struct Q8Side {
     std::vector<i32> sx;
 };
 thread_local Q8Side g_q8;
-inline void quantize_side(const f32* x, i8* q, f32* d, i32* sx, u32 cols, u32 n_tokens) {
+// Block-major side: d and sx are laid out [block][token], so the tile of token
+// scales and sums loads as one run per weight block instead of one stride-nb
+// hop per token. The stride form cost an L1 miss per token per block, which is
+// what made the first int8 GEMM slower than the GEMV it replaced.
+MOKSHA_AVX2 inline void quantize_side(const f32* x, i8* q, f32* d, i32* sx, u32 cols, u32 n_tokens) {
     const u32 nb = cols / QK;
+    const __m256 absmask = _mm256_castsi256_ps(_mm256_set1_epi32(0x7FFFFFFF));
+    const __m256i lo_i = _mm256_set1_epi32(-127);
+    const __m256i hi_i = _mm256_set1_epi32(127);
+    const __m256 vi127 = _mm256_set1_ps(127.0f);
+    // One pass, vectorised: the scalar form (std::lround per value) cost about
+    // 60 cycles a value and made the quantise bigger than the dot it feeds.
     for (u32 t = 0; t < n_tokens; ++t) {
         const f32* xt = x + static_cast<u64>(t) * cols;
         for (u32 b = 0; b < nb; ++b) {
             const f32* xb = xt + static_cast<u64>(b) * QK;
-            f32 amax = 0.0f;
-            for (u32 j = 0; j < QK; ++j) amax = std::max(amax, std::fabs(xb[j]));
+            __m256 v0 = _mm256_loadu_ps(xb);
+            __m256 v1 = _mm256_loadu_ps(xb + 8);
+            __m256 v2 = _mm256_loadu_ps(xb + 16);
+            __m256 v3 = _mm256_loadu_ps(xb + 24);
+            const __m256 a0 = _mm256_and_ps(v0, absmask);
+            const __m256 a1 = _mm256_and_ps(v1, absmask);
+            const __m256 a2 = _mm256_and_ps(v2, absmask);
+            const __m256 a3 = _mm256_and_ps(v3, absmask);
+            __m256 am = _mm256_max_ps(_mm256_max_ps(a0, a1), _mm256_max_ps(a2, a3));
+            __m128 m = _mm_max_ps(_mm256_castps256_ps128(am), _mm256_extractf128_ps(am, 1));
+            m = _mm_max_ps(m, _mm_movehl_ps(m, m));
+            m = _mm_max_ss(m, _mm_shuffle_ps(m, m, 0x55));
+            const f32 amax = _mm_cvtss_f32(m);
             const f32 sc = amax / 127.0f;
             const f32 inv = sc > 0.0f ? 1.0f / sc : 0.0f;
+            const __m256 vi = _mm256_set1_ps(inv);
+            __m256i i0 = _mm256_cvtps_epi32(_mm256_mul_ps(v0, vi));
+            __m256i i1 = _mm256_cvtps_epi32(_mm256_mul_ps(v1, vi));
+            __m256i i2 = _mm256_cvtps_epi32(_mm256_mul_ps(v2, vi));
+            __m256i i3 = _mm256_cvtps_epi32(_mm256_mul_ps(v3, vi));
+            i0 = _mm256_min_epi32(_mm256_max_epi32(i0, lo_i), hi_i);
+            i1 = _mm256_min_epi32(_mm256_max_epi32(i1, lo_i), hi_i);
+            i2 = _mm256_min_epi32(_mm256_max_epi32(i2, lo_i), hi_i);
+            i3 = _mm256_min_epi32(_mm256_max_epi32(i3, lo_i), hi_i);
+            const __m256i s01 = _mm256_add_epi32(i0, i1);
+            const __m256i s23 = _mm256_add_epi32(i2, i3);
+            const i32 sum = hsum256_i32(_mm256_add_epi32(s01, s23));
+            // 128-bit packs keep the element order; the 256-bit form would
+            // interleave the two halves.
+            const __m128i p0 = _mm_packs_epi32(_mm256_castsi256_si128(i0),
+                                               _mm256_extracti128_si256(i0, 1));
+            const __m128i p1 = _mm_packs_epi32(_mm256_castsi256_si128(i1),
+                                               _mm256_extracti128_si256(i1, 1));
+            const __m128i p2 = _mm_packs_epi32(_mm256_castsi256_si128(i2),
+                                               _mm256_extracti128_si256(i2, 1));
+            const __m128i p3 = _mm_packs_epi32(_mm256_castsi256_si128(i3),
+                                               _mm256_extracti128_si256(i3, 1));
             i8* out = q + static_cast<u64>(t) * cols + static_cast<u64>(b) * QK;
-            i32 sum = 0;
-            for (u32 j = 0; j < QK; ++j) {
-                i32 v = static_cast<i32>(std::lround(xb[j] * inv));
-                if (v > 127) v = 127;
-                if (v < -127) v = -127;
-                out[j] = static_cast<i8>(v);
-                sum += v;
-            }
-            d[static_cast<u64>(t) * nb + b] = sc;
-            sx[static_cast<u64>(t) * nb + b] = sum;
+            _mm_storeu_si128(reinterpret_cast<__m128i*>(out), _mm_packs_epi16(p0, p1));
+            _mm_storeu_si128(reinterpret_cast<__m128i*>(out + 16), _mm_packs_epi16(p2, p3));
+            d[static_cast<u64>(b) * n_tokens + t] = sc;
+            sx[static_cast<u64>(b) * n_tokens + t] = sum;
         }
     }
 }
@@ -741,10 +778,45 @@ MOKSHA_AVX2 void quantize_q4_0_side(const f32* x, i8* q, f32* d, i32* sx, u32 co
     quantize_side(x, q, d, sx, cols, n_tokens);
 }
 
-// Q4_0 GEMM over an int8 dot: the weight nibbles stay in the file, one
-// vpmaddubsw plus one vpmaddwd covers 32 of them, and the block scale is
-// applied once per 32 weights. The f32 form needs four converts, four
-// multiplies and eight FMAs for the same 32 weights.
+// One tile of tokens against one weight row: the nibble unpack and the block
+// scale are done once and serve every token in the tile.
+template <u32 TN>
+MOKSHA_AVX2 static inline void q4_0_row_tile(const block_q4_0* row, u32 nb, const i8* xq,
+                                             const f32* xd, const i32* xs, u32 cols, u32 nt,
+                                             u32 t0, __m128i mask, __m256i ones, u32 r,
+                                             f32* y, u32 row0, u32 y_rows) {
+    __m256 acc[TN];
+    f32 corr[TN];
+#pragma GCC unroll 16
+    for (u32 q = 0; q < TN; ++q) {
+        acc[q] = _mm256_setzero_ps();
+        corr[q] = 0.0f;
+    }
+    for (u32 b = 0; b < nb; ++b) {
+        const __m128i raw = _mm_loadu_si128(reinterpret_cast<const __m128i*>(row[b].qs));
+        const __m128i lo = _mm_and_si128(raw, mask);
+        const __m128i hi = _mm_and_si128(_mm_srli_epi16(raw, 4), mask);
+        const __m256i w32 = _mm256_set_m128i(hi, lo);
+        const f32 dw = half_to_float(row[b].d);
+        const f32* db = xd + static_cast<u64>(b) * nt + t0;
+        const i32* sb = xs + static_cast<u64>(b) * nt + t0;
+#pragma GCC unroll 16
+        for (u32 q = 0; q < TN; ++q) {
+            const __m256i xv = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(
+                xq + static_cast<u64>(t0 + q) * cols + static_cast<u64>(b) * QK));
+            const __m256i s32 = _mm256_madd_epi16(_mm256_maddubs_epi16(w32, xv), ones);
+            const f32 sc = dw * db[q];
+            acc[q] = _mm256_fmadd_ps(_mm256_set1_ps(sc), _mm256_cvtepi32_ps(s32), acc[q]);
+            corr[q] -= sc * 8.0f * static_cast<f32>(sb[q]);
+        }
+    }
+#pragma GCC unroll 16
+    for (u32 q = 0; q < TN; ++q)
+        y[static_cast<u64>(t0 + q) * y_rows + row0 + r] = hsum256(acc[q]) + corr[q];
+}
+
+// Q4_0 GEMM over an int8 dot. The weights stay in the file, one vpmaddubsw and
+// one vpmaddwd cover 32 of them, and eight tokens share one weight unpack.
 MOKSHA_AVX2 void gemm_q4_0(const void* w, const f32* x, f32* y, u32 rows, u32 cols,
                            u32 n_tokens, u32 row0, u32 y_rows, const Q4_0Side* side) {
     const block_q4_0* W = static_cast<const block_q4_0*>(w);
@@ -767,37 +839,23 @@ MOKSHA_AVX2 void gemm_q4_0(const void* w, const f32* x, f32* y, u32 rows, u32 co
     }
     const __m128i mask = _mm_set1_epi8(0x0F);
     const __m256i ones = _mm256_set1_epi16(1);
+    constexpr u32 TB = 8;
     for (u32 r = 0; r < rows; ++r) {
         const block_q4_0* row = W + static_cast<u64>(r) * nb;
-        for (u32 t0 = 0; t0 < n_tokens; t0 += 4) {
-            const u32 tn = std::min<u32>(4, n_tokens - t0);
-            // Four tokens share one unpack of the weight nibbles, which is the
-            // whole point: the nibble split and the block scale cost the same
-            // whether one token or four read them.
-            __m256 acc[4] = {_mm256_setzero_ps(), _mm256_setzero_ps(),
-                             _mm256_setzero_ps(), _mm256_setzero_ps()};
-            for (u32 b = 0; b < nb; ++b) {
-                const __m128i raw =
-                    _mm_loadu_si128(reinterpret_cast<const __m128i*>(row[b].qs));
-                const __m128i lo = _mm_and_si128(raw, mask);
-                const __m128i hi = _mm_and_si128(_mm_srli_epi16(raw, 4), mask);
-                const __m256i w32 = _mm256_set_m128i(hi, lo);
-                const f32 dw = half_to_float(row[b].d);
-                for (u32 q = 0; q < tn; ++q) {
-                    const i8* xqt = xq + static_cast<u64>(t0 + q) * cols;
-                    const __m256i xv = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(
-                        xqt + static_cast<u64>(b) * QK));
-                    const __m256i p = _mm256_maddubs_epi16(w32, xv);
-                    __m256i s32 = _mm256_madd_epi16(p, ones);
-                    // (nibble - 8) * x: pull the 8 out of the integer dot.
-                    const i32 corr = 8 * xs[static_cast<u64>(t0 + q) * nb + b];
-                    s32 = _mm256_sub_epi32(s32, _mm256_setr_epi32(corr, 0, 0, 0, 0, 0, 0, 0));
-                    const f32 sc = dw * xd[static_cast<u64>(t0 + q) * nb + b];
-                    acc[q] = _mm256_fmadd_ps(_mm256_set1_ps(sc), _mm256_cvtepi32_ps(s32), acc[q]);
-                }
-            }
-            for (u32 q = 0; q < tn; ++q)
-                y[static_cast<u64>(t0 + q) * y_rows + row0 + r] = hsum256(acc[q]);
+        u32 t0 = 0;
+        for (; t0 + TB <= n_tokens; t0 += TB)
+            q4_0_row_tile<TB>(row, nb, xq, xd, xs, cols, n_tokens, t0, mask, ones, r, y, row0,
+                              y_rows);
+        // Tail: fewer than TB tokens left, each width has its own fixed unroll.
+        switch (n_tokens - t0) {
+            case 7: q4_0_row_tile<7>(row, nb, xq, xd, xs, cols, n_tokens, t0, mask, ones, r, y, row0, y_rows); break;
+            case 6: q4_0_row_tile<6>(row, nb, xq, xd, xs, cols, n_tokens, t0, mask, ones, r, y, row0, y_rows); break;
+            case 5: q4_0_row_tile<5>(row, nb, xq, xd, xs, cols, n_tokens, t0, mask, ones, r, y, row0, y_rows); break;
+            case 4: q4_0_row_tile<4>(row, nb, xq, xd, xs, cols, n_tokens, t0, mask, ones, r, y, row0, y_rows); break;
+            case 3: q4_0_row_tile<3>(row, nb, xq, xd, xs, cols, n_tokens, t0, mask, ones, r, y, row0, y_rows); break;
+            case 2: q4_0_row_tile<2>(row, nb, xq, xd, xs, cols, n_tokens, t0, mask, ones, r, y, row0, y_rows); break;
+            case 1: q4_0_row_tile<1>(row, nb, xq, xd, xs, cols, n_tokens, t0, mask, ones, r, y, row0, y_rows); break;
+            default: break;
         }
     }
 }

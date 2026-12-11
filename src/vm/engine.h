@@ -528,6 +528,10 @@ class Engine {
     // Pre-quantized activation scratch for the integer-dot GEMV path: the
     // activation is quantized ONCE per GEMV and every thread task reuses it
     // (quantizing per task would repeat the same 16us scalar pass 64x).
+    // Block-major int8 side for the Q4_0 batched GEMM: d and sx are [block][token].
+    std::vector<i8> xq4_;
+    std::vector<f32> xd4_;
+    std::vector<i32> xs4_;
     std::vector<block_q8_0> xq_;
     std::vector<i32> xsums_;
     // Per-expert quantized inputs for the fused down-projection (each expert

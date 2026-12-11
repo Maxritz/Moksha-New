@@ -335,7 +335,25 @@ struct GemmJob {
     u32 rows = 0, cols = 0, nt = 0, chunk = 1;
     u64 row_bytes = 0;
     TensorType t = TensorType::Q8_0;
+
+    const kern::avx2::Q4_0Side* side = nullptr;  // [block][token] int8 side
 };
+// Every tensor type the batch branch admits must have a worker case below. The
+// batch list is gated on this table, so a type can never reach the Q8_0 reader
+// and be read as another block type.
+bool batch_has_worker(TensorType t) {
+    switch (t) {
+        case TensorType::Q8_0:
+        case TensorType::Q4_K:
+        case TensorType::PTQ1_0:
+        case TensorType::Q1_0:
+        case TensorType::Q4_0:
+            return true;
+        default:
+            return false;
+    }
+}
+
 
 // Multi-token GEMM for every remaining quant type: each weight row is
 // dequantized ONCE and dotted against all nt activation rows. Streaming W is
@@ -384,9 +402,17 @@ void gemm_task(void* raw, u32 idx, u32) {
     else if (j->t == TensorType::Q1_0)
         kern::avx2::gemm_q1_0(j->w + static_cast<u64>(r0) * j->row_bytes, j->x, j->y,
                               nr, j->cols, j->nt, r0, j->rows);
-    else
+    else if (j->t == TensorType::Q4_0)
+        kern::avx2::gemm_q4_0(j->w + static_cast<u64>(r0) * j->row_bytes, j->x, j->y,
+                              nr, j->cols, j->nt, r0, j->rows, j->side);
+    else if (j->t == TensorType::Q8_0)
         kern::box::matmul_q8_0_batch_rows(j->w + static_cast<u64>(r0) * j->row_bytes, j->x, j->y,
                                           r0, nr, j->cols, j->nt, j->rows);
+    else {
+        std::fprintf(stderr, "gemm_task: no batched worker for tensor type %d", static_cast<int>(j->t));
+        std::fputc(10, stderr);
+        std::abort();
+    }
 }
 
 // Fused expert GEMV: task idx maps to expert e = idx % k, chunk c = idx / k, so
@@ -2314,8 +2340,32 @@ void Engine::gemm(TensorType t, const void* w, const f32* x, f32* y, u32 rows, u
                  y + static_cast<u64>(i) * rows, rows, cols);
         return;
     }
-    if (t == TensorType::Q8_0 || t == TensorType::Q4_K || t == TensorType::PTQ1_0 ||
-        t == TensorType::Q1_0) {
+    kern::avx2::Q4_0Side q4side;
+    // MOKSHA_NO_Q4_GEMM=1 keeps Q4_0 on the per-token GEMV, so both paths can be
+    // measured on the same binary.
+    const bool q4_batch = t == TensorType::Q4_0 && cols % QK == 0 && nt >= 2 &&
+                          std::getenv("MOKSHA_NO_Q4_GEMM") == nullptr;
+    if (q4_batch) {
+        const u32 nb4 = cols / QK;
+        xq4_.resize(static_cast<u64>(nt) * cols);
+        xd4_.resize(static_cast<u64>(nb4) * nt);
+        xs4_.resize(static_cast<u64>(nb4) * nt);
+        const f64 q_t0 = now_s();
+        kern::avx2::quantize_q4_0_side(x, xq4_.data(), xd4_.data(), xs4_.data(), cols, nt);
+        if (std::getenv("MOKSHA_Q4_PROF")) {
+            static u32 calls = 0;
+            if (calls < 24) {
+                std::fprintf(stderr, "q4prof nt=%u rows=%u cols=%u quant=%g ms",
+                             nt, rows, cols, (now_s() - q_t0) * 1000.0);
+                std::fputc(10, stderr);
+            }
+            ++calls;
+        }
+        q4side.q = xq4_.data();
+        q4side.d = xd4_.data();
+        q4side.sx = xs4_.data();
+    }
+    if (batch_has_worker(t) && (t != TensorType::Q4_0 || q4_batch)) {
         const u64 row_bytes = type_row_bytes(t, cols);
         const u64 work = static_cast<u64>(rows) * cols * nt;
         if (pool_.size() <= 1 || work < (1ull << 17)) {
@@ -2332,8 +2382,15 @@ void Engine::gemm(TensorType t, const void* w, const f32* x, f32* y, u32 rows, u
                 kern::box::matmul_q4_K_batch(w, x, y, rows, cols, nt);
             else if (t == TensorType::Q1_0)
                 kern::avx2::gemm_q1_0(w, x, y, rows, cols, nt, 0, rows);
-            else
+            else if (t == TensorType::Q4_0)
+                kern::avx2::gemm_q4_0(w, x, y, rows, cols, nt, 0, rows, &q4side);
+            else if (t == TensorType::Q8_0)
                 kern::box::matmul_q8_0_batch(w, x, y, rows, cols, nt);
+            else {
+                std::fprintf(stderr, "gemm: no serial worker for tensor type %d", static_cast<int>(t));
+                std::fputc(10, stderr);
+                std::abort();
+            }
             record_gemm_trace();
             return;
         }
@@ -2346,6 +2403,7 @@ void Engine::gemm(TensorType t, const void* w, const f32* x, f32* y, u32 rows, u
         job.nt = nt;
         job.row_bytes = row_bytes;
         job.t = t;
+        if (q4_batch) job.side = &q4side;
         const u32 want = pool_.size() * 4;
         job.chunk = std::max<u32>(1, (rows + want - 1) / want);
         const u32 tasks = (rows + job.chunk - 1) / job.chunk;
