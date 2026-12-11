@@ -620,3 +620,43 @@ removes are a small share there.
 ### TEXT
 Identical on both matmul paths for llama q4_0, granite Q8_0 and Tiny-Moe Q8_0,
 including the 13-token prompt; sweep 9/9; ctest 29/29.
+
+## RUN-019 — 2026-12-11 — attention: split measured, both candidates inside noise
+
+### WHERE THE 6.2 s GOES (MOKSHA_ATTN_PROF split, llama pp4096, thread-seconds)
+| phase | s | share |
+|---|---|---|
+| score dots | 44.8 | 41% |
+| softmax (max, exp, sum) | 6.3 | 6% |
+| AV accumulate | 58.6 | 53% |
+
+AV runs at 1.15 MAC/cycle/core. The floor with 8 loads + 8 fma per key-row (hd
+= 64, one ymm row) is ~4 cycles; it measures ~6.9, so the gap is L1/L2 misses
+on the 1 MB V span that every query row walks again. Softmax is already small
+and it is a serial chain, not a hotspot.
+
+### CANDIDATE A: lane max + running K/V pointers (rejected, no bit change)
+- `max_f32` (8-lane max, exact for f32) replaces the one-compare-per-key chain.
+- Running pointers replace an integer multiply by the row stride per key.
+- Interleaved pp4096: base 189.93 / 187.59 (median 188.76), candidate 189.31 /
+  189.51 (median 189.41). Gain +0.65 against a 2.34 spread. Attention 6.179 s
+  against 6.194 s. Inside noise, reverted.
+
+### CANDIDATE B: 64-row query block (rejected)
+- `bc.blk = 64 / rep` (was 32 / rep) so one K/V row serves 64 query rows.
+- Attention 6.292 s, pp4096 188.18. No change: attention is not KV-traffic bound
+  at 4k, the KV working set per layer (16.8 MB) already sits in L3.
+- Reverted.
+
+### KEPT
+- Tree stays at ba171cf. Text, sweep and ctest re-verified on it.
+
+### WHAT WOULD ACTUALLY WIN
+- AV needs the V row read once per key for several query rows, but hd 64 is
+  eight ymm registers for one accumulator row, so two rows plus V already spill.
+  A hd-blocked variant (32 floats at a time, two rows) would fit at ~1.75 ops
+  per fma against 2.06 now, worth about 15% of AV = 4% of attention.
+- The larger lever is the score pass: `dot_f32` is a cross-TU call that reloads
+  q eight times per key. Fusing it with q held in registers changes the
+  accumulation order, which the text gate forbids unless dot_avx2's exact
+  4-accumulator tree is replicated inside the loop.
