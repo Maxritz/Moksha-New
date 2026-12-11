@@ -500,3 +500,48 @@ variant's top-1. Two bugs, not one.
 - The remaining 5 ops per token per block (load, maddubs, madd, cvt, fma) are
   the q4_0 int8 dot itself; with the correction hoisted, only a wider register
   tile or AVX-512 lowers that count.
+
+## RUN-016 — 2026-12-11 — Q8_0 onto the int8 tile: Granite prefill +41%
+
+### WHY GRANITE DID NOT MOVE IN RUN-015
+- Q8_0 ran `Lowering::FMA_Q8_0_BATCH`: dequantise each weight block to f32 once
+  and FMA it across the token tile. That is 2 cvt + 1 fma per 8 lanes per block
+  for every token, i.e. ~8 f32 ops per 32 weights per token. q4_0 pays ~5.
+- So the same 3.6 GB of weights cost granite 30 s of the 4k prefill, not 16 s.
+
+### ACTION
+- `WKind::Q8_0` added to the same `w_row_tile` template as the 4/5-bit family:
+  row bytes 34, weight bytes at offset 2, no min, no offset term.
+- The dot uses the |w| x sign-adjusted form (`sign(w,w)`, `sign(x,w)`) so both
+  factors stay in i8 and maddubs pair sums stay under i16; Q8_0 files keep
+  qs in [-127,127] or the abs step overflows (qq. the -128 case).
+- No correction term exists, so the tile loop is 5 ops per token per block.
+- `MOKSHA_NO_Q8_GEMM=1` keeps the old emitter for A/B in one binary.
+
+### BUGS FOUND BY THE UNIT TEST, NOT BY THE BENCH
+- First form biased weights to u8 (+128) and paid -128*sum(x) through the
+  correction pass: 84.13 tok/s at pp512 but the text gate broke.
+- The scalar correction branch ran for TN<8 on Q8_0 (kOff = 16 fallback), so
+  every prompt shorter than 8 tokens was wrong. The bench never hit it: its
+  first tile is 8 tokens; the prompt "The capital of France is" is 5.
+- `test_q4_0_gemm` now covers Q8_0 at nt=5 and nt=13 and a deterministic probe;
+  q8_0 matches its GEMV at 0.00000 (the int8 dot is exact, like q5_0/q5_1).
+
+### RESULT
+| model | metric | before | after |
+|---|---|---|---|
+| granite 4.1 3B Q8_0 | pp512 | 67.92 | 95.90 |
+| granite 4.1 3B Q8_0 | pp4096 | 53.13 | 69.98 |
+| granite 4.1 3B Q8_0 | decode 4k | 6.80 | 6.89 |
+| Llama 1B q4_0 | pp4096 | 186.20 | 189.69 |
+| Llama 1B q4_0 | pp512 | 257.56 | 255.07 |
+| Llama 1B q4_0 | decode 4k | 19.50 | 19.58 |
+
+### TEXT GATE
+- Llama q4_0 and granite print the same 12 tokens with batch and GEMV;
+  Tiny-Moe Q8_0 (MoE batch) does too. Sweep: 9/9 files, zero refusals.
+
+### NEXT
+- Granite decode is 114 ms/token at 512 (3.6 GB of Q8_0 weights) and 145 ms at
+  4k (0.74 GB of f32 KV per token). Decode is bandwidth bound; prefill has
+  caught up with the q4_0 op count.

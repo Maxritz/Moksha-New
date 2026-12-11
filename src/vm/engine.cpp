@@ -425,9 +425,15 @@ void gemm_task(void* raw, u32 idx, u32) {
     else if (j->t == TensorType::Q5_1)
         kern::avx2::gemm_q5_1(j->w + static_cast<u64>(r0) * j->row_bytes, j->x, j->y,
                               nr, j->cols, j->nt, r0, j->rows, j->side);
-    else if (j->t == TensorType::Q8_0)
-        kern::box::matmul_q8_0_batch_rows(j->w + static_cast<u64>(r0) * j->row_bytes, j->x, j->y,
-                                          r0, nr, j->cols, j->nt, j->rows);
+    else if (j->t == TensorType::Q8_0) {
+        static const bool q8_old = std::getenv("MOKSHA_NO_Q8_GEMM") != nullptr;
+        if (q8_old)
+            kern::box::matmul_q8_0_batch_rows(j->w + static_cast<u64>(r0) * j->row_bytes, j->x,
+                                              j->y, r0, nr, j->cols, j->nt, j->rows);
+        else
+            kern::avx2::gemm_q8_0(j->w + static_cast<u64>(r0) * j->row_bytes, j->x, j->y,
+                                  nr, j->cols, j->nt, r0, j->rows, j->side);
+    }
     else {
         std::fprintf(stderr, "gemm_task: no batched worker for tensor type %d", static_cast<int>(j->t));
         std::fputc(10, stderr);
@@ -2486,8 +2492,13 @@ void Engine::gemm(TensorType t, const void* w, const f32* x, f32* y, u32 rows, u
     kern::avx2::Int8Side int8side;
     // MOKSHA_NO_Q4_GEMM=1 keeps the 4/5-bit family on the per-token GEMV, so both paths can be
     // measured on the same binary.
-    const bool int8_batch = int8_family(t) && cols % QK == 0 && nt >= 2 &&
-                             std::getenv("MOKSHA_NO_Q4_GEMM") == nullptr;
+    // Q8_0 rides the same int8 side and the same tile as the 4/5-bit family:
+    // one uint8 x int8 dot per block instead of the f32 dequant the batch
+    // emitter used to issue.
+    const bool side_family = int8_family(t) || t == TensorType::Q8_0;
+    const bool int8_batch = side_family && cols % QK == 0 && nt >= 2 &&
+                             (t == TensorType::Q8_0 ||
+                              std::getenv("MOKSHA_NO_Q4_GEMM") == nullptr);
     if (int8_batch) {
         const u32 nb4 = cols / QK;
         xq4_.resize(static_cast<u64>(nt) * cols);
@@ -2540,8 +2551,14 @@ void Engine::gemm(TensorType t, const void* w, const f32* x, f32* y, u32 rows, u
                 kern::avx2::gemm_q5_0(w, x, y, rows, cols, nt, 0, rows, &int8side);
             else if (t == TensorType::Q5_1)
                 kern::avx2::gemm_q5_1(w, x, y, rows, cols, nt, 0, rows, &int8side);
-            else if (t == TensorType::Q8_0)
-                kern::box::matmul_q8_0_batch(w, x, y, rows, cols, nt);
+            else if (t == TensorType::Q8_0) {
+                static const bool q8_old = std::getenv("MOKSHA_NO_Q8_GEMM") != nullptr;
+                if (q8_old)
+                    kern::box::matmul_q8_0_batch(w, x, y, rows, cols, nt);
+                else
+                    kern::avx2::gemm_q8_0(w, x, y, rows, cols, nt, 0, rows,
+                                          int8_batch ? &int8side : nullptr);
+            }
             else {
                 std::fprintf(stderr, "gemm: no serial worker for tensor type %d", static_cast<int>(t));
                 std::fputc(10, stderr);

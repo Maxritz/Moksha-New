@@ -790,10 +790,11 @@ MOKSHA_AVX2 void quantize_int8_side(const f32* x, i8* q, f32* d, i32* sx, u32 co
 //   Q4_0: nib*d - 8d        Q4_1: nib*d + m
 //   Q5_0: q5*d - 16d        Q5_1: q5*d + m
 // so one templated tile serves all of them on the same int8 dot.
-enum class WKind { Q4_0, Q4_1, Q5_0, Q5_1 };
+enum class WKind { Q4_0, Q4_1, Q5_0, Q5_1, Q8_0 };
 
 constexpr u32 kind_row_bytes(WKind k) {
-    return k == WKind::Q4_0 ? 18u : k == WKind::Q4_1 ? 20u : k == WKind::Q5_0 ? 22u : 24u;
+    return k == WKind::Q4_0 ? 18u : k == WKind::Q4_1 ? 20u : k == WKind::Q5_0 ? 22u
+         : k == WKind::Q5_1 ? 24u : 34u;
 }
 
 // q5 high bits: one 64-bit word holds 0x01 in each byte whose bit is set, so a
@@ -825,6 +826,9 @@ MOKSHA_AVX2 static inline void w_row_tile(const u8* rowp, u32 nb, const i8* xq, 
     constexpr u32 RB = kind_row_bytes(K);
     constexpr bool has_min = (K == WKind::Q4_1) || (K == WKind::Q5_1);
     constexpr bool is5 = (K == WKind::Q5_0) || (K == WKind::Q5_1);
+    // Q8_0 has no offset term: the dot takes the |w| x sign-adjusted form, so
+    // both factors stay inside i8 and no i16 pair can saturate.
+    constexpr bool is8 = (K == WKind::Q8_0);
     constexpr f32 kOff = (K == WKind::Q4_0) ? 8.0f : 16.0f;
     constexpr u32 qh_off = (K == WKind::Q5_0) ? 2u : 4u;
     const __m128i mask = _mm_set1_epi8(0x0F);
@@ -839,7 +843,7 @@ MOKSHA_AVX2 static inline void w_row_tile(const u8* rowp, u32 nb, const i8* xq, 
     // Block correction for the whole tile in one pass: one 8-lane product per
     // block instead of one scalar correction per token per block. The weight
     // row is already in L1 from the main loop, so the second read is cheap.
-    if constexpr (TN == 8) {
+    if constexpr (TN == 8 && !is8) {
         __m256 cv = _mm256_setzero_ps();
         for (u32 b = 0; b < nb; ++b) {
             const u8* bp = rowp + static_cast<u64>(b) * RB;
@@ -858,12 +862,19 @@ MOKSHA_AVX2 static inline void w_row_tile(const u8* rowp, u32 nb, const i8* xq, 
     }
     for (u32 b = 0; b < nb; ++b) {
         const u8* bp = rowp + static_cast<u64>(b) * RB;
-        const __m128i raw = _mm_loadu_si128(reinterpret_cast<const __m128i*>(bp + RB - 16));
-        const __m128i lo = _mm_and_si128(raw, mask);
-        const __m128i hi = _mm_and_si128(_mm_srli_epi16(raw, 4), mask);
-        __m256i w32 = _mm256_set_m128i(hi, lo);
-        if constexpr (is5)
-            w32 = _mm256_or_si256(w32, _mm256_slli_epi16(q5_high_mask(bp + qh_off), 4));
+        __m256i w32;
+        __m256i wabs;
+        if constexpr (is8) {
+            w32 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(bp + 2));
+            wabs = _mm256_sign_epi8(w32, w32);
+        } else {
+            const __m128i raw = _mm_loadu_si128(reinterpret_cast<const __m128i*>(bp + RB - 16));
+            const __m128i lo = _mm_and_si128(raw, mask);
+            const __m128i hi = _mm_and_si128(_mm_srli_epi16(raw, 4), mask);
+            w32 = _mm256_set_m128i(hi, lo);
+            if constexpr (is5)
+                w32 = _mm256_or_si256(w32, _mm256_slli_epi16(q5_high_mask(bp + qh_off), 4));
+        }
         u16 dh = 0;
         std::memcpy(&dh, bp, 2);
         const f32 dw = half_to_float(dh);
@@ -880,10 +891,13 @@ MOKSHA_AVX2 static inline void w_row_tile(const u8* rowp, u32 nb, const i8* xq, 
         for (u32 q = 0; q < TN; ++q) {
             const __m256i xv = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(
                 xq + static_cast<u64>(t0 + q) * cols + static_cast<u64>(b) * QK));
-            const __m256i s32 = _mm256_madd_epi16(_mm256_maddubs_epi16(w32, xv), ones);
+            __m256i xd_s = xv;
+            if constexpr (is8) xd_s = _mm256_sign_epi8(xv, w32);
+            const __m256i s32 =
+                _mm256_madd_epi16(_mm256_maddubs_epi16(is8 ? wabs : w32, xd_s), ones);
             const f32 sc = dw * db[q];
             acc[q] = _mm256_fmadd_ps(_mm256_set1_ps(sc), _mm256_cvtepi32_ps(s32), acc[q]);
-            if constexpr (TN != 8) {
+            if constexpr (TN != 8 && !is8) {
                 if constexpr (has_min)
                     corr[q] += mw * pb[q];
                 else
@@ -956,6 +970,11 @@ MOKSHA_AVX2 void gemm_q4_1(const void* w, const f32* x, f32* y, u32 rows, u32 co
 MOKSHA_AVX2 void gemm_q5_0(const void* w, const f32* x, f32* y, u32 rows, u32 cols,
                            u32 n_tokens, u32 row0, u32 y_rows, const Int8Side* side) {
     gemm_kind<WKind::Q5_0>(w, x, y, rows, cols, n_tokens, row0, y_rows, side);
+}
+
+MOKSHA_AVX2 void gemm_q8_0(const void* w, const f32* x, f32* y, u32 rows, u32 cols,
+                           u32 n_tokens, u32 row0, u32 y_rows, const Int8Side* side) {
+    gemm_kind<WKind::Q8_0>(w, x, y, rows, cols, n_tokens, row0, y_rows, side);
 }
 
 MOKSHA_AVX2 void gemm_q5_1(const void* w, const f32* x, f32* y, u32 rows, u32 cols,
