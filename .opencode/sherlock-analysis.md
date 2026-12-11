@@ -694,3 +694,41 @@ match.
 
 The prefill wall time fell by exactly the attention saving (21.8 -> 19.7 s on
 llama), so the work did not move into an uncharged stage.
+
+## RUN-021 — 2026-12-11 — fused score dot: attention -32%, prefill inside noise
+
+### CANDIDATE
+`attn_score_row` inlines dot_avx2's exact structure: q loaded once into eight
+ymm, per key the same four accumulators a0..a3 fed by blocks i, i+8, i+16,
+i+24 (i and i+32 for head_dim 64), the same (a0+a1)+(a2+a3) tree, the same
+hadd pair, then the scale multiply. Every score keeps its bits; the text on both
+matmul paths and the 13-token prompts came out identical for llama, granite and
+Tiny-Moe. head_dim is 64 on both models (granite 40/8 heads, llama 32/8), so
+the register-held q form applies to both; other head dims fall back to dot_f32.
+
+### MEASUREMENT (interleaved, base 0f5656e against the fused build)
+| metric | base | fused | verdict |
+|---|---|---|---|
+| llama q4_0 pp4096 (3 pairs) | 198.60 / 192.48 / 193.42, median 193.42 | 191.71 / 192.25 / 188.84, median 191.71 | -1.71 |
+| llama q4_0 pp4096 with profiler (3 pairs) | median 192.30 | median 194.40 | +2.10, base spread 7.57 |
+| granite Q8_0 pp4096 (2 pairs) | 68.60 / 67.26, median 67.93 | 68.62 / 69.17, median 68.90 | +0.97, base spread 1.34 |
+| llama q4_0 pp512 | 191.55 / 202.72 | 187.42 / 189.72 | worse |
+| granite Q8_0 pp512 | 68.80 / 68.58 | 71.65 / 66.97 | mixed |
+| llama decode 4k | 20.36-21.22 | 20.42-21.24 | unchanged |
+| granite decode 4k | 7.94-7.96 | 7.95 | unchanged |
+
+Attention dispatch wall clock fell on both models and every run: llama 4.03 ->
+2.75 s, granite 13.39 -> 9.15 s (-32%). The prefill total did not follow: on
+llama the non-attention time grew by about 1.1 s, and the medians stay inside
+the baseline spread. So the fused score dot removes real work (eight q loads and
+the call per key) but the saving does not reach the prefill clock on this box.
+
+### REVERTED
+Tree back at 0f5656e. Text, 13-token prompts, sweep 9/9 and ctest 29/29
+re-verified there. The int8 dot kernel is untouched.
+
+### OPEN
+Whatever absorbs the 1.3 s (llama) and 4.2 s (granite) of attention saving sits
+outside the attention dispatch. The next step is to time the prefill by stage at
+the same granularity (gemm, norm, kv write, dispatch) instead of only attention,
+so the next change targets the stage that actually gates the wall clock.
