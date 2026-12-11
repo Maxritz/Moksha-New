@@ -1021,3 +1021,34 @@ Sixteen ymm registers hold either 16 accumulators or 12 accumulators plus the
 block decodes; the pair sits at that edge and every neighbour shape loses. The
 score pass has the same limit: the exact dot order needs four chains per row, so
 two rows already use eight registers and leave nothing for the key stream.
+
+## RUN-029 — 2026-12-11 — vector block scale with lane permute: loses
+
+Idea: the pair loop pays one scalar multiply plus one broadcast per token per
+block (`set1_ps(dw * db[q])`). Replace it with one vector multiply per block
+(`sc0 = dw0 * load(db[0..7])`) and a single `vpermps` per token to broadcast the
+lane it needs. It removes one multiply and one broadcast from every token-block
+and keeps the exact value: `dw * db[q]` is rounded once either way.
+
+Two wirings:
+- first: the lane table was indexed as `kLaneIdx + q * 8`, which on an `i32[8][8]`
+  steps whole rows, so the permute read far past the table. The output was
+  garbage ("river bank resins res ins") although the throughput looked 7-10%
+  better. The 13-token gate caught it; the 5-token Paris gate did not, because a
+  5-token prefill never reaches the 8-token block.
+- second: `&kLaneIdx[q][0]` gives the correct lanes and the text matches again,
+  but the change is then 9% slower: llama pp4096 175.56-183.75 tok/s against
+  194.30-201.12 for the same-window baseline over seven interleaved pairs.
+
+Cause: on Zen3 `vpermps` costs three cycles and a shuffle port, while the scalar
+multiply plus `vbroadcastss` it replaces issues two cheap uops that overlap the
+FMA chain. The scalar form is already the right code for this CPU.
+
+The tree stays at 72a4724.
+
+### NEXT LEVER, WITH ITS PRICE
+Repack weights once per gemm call into a row-pair-interleaved scratch: block b of
+rows r and r+1 adjacent, so one 64-byte line covers both rows' 32 bytes instead of
+touching two lines. Scratch is one matrix at a time (60 MB on granite), and the
+copy costs about 0.2 s per granite prefill. The upside is bounded by the weight
+line fetches only: if the loop is not line-bound it will not show.
