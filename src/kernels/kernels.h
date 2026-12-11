@@ -82,6 +82,9 @@ void gemm_q4_1(const void* w, const f32* x, f32* y, u32 rows, u32 cols, u32 n_to
                u32 row0, u32 y_rows, const Int8Side* side = nullptr);
 void gemm_q5_0(const void* w, const f32* x, f32* y, u32 rows, u32 cols, u32 n_tokens,
                u32 row0, u32 y_rows, const Int8Side* side = nullptr);
+void attn_av_row(const f32* p, const f32* vb, u64 vs, f32* a, u32 hd, u32 nk);
+void attn_av_pair(const f32* p0, const f32* p1, const f32* vb, u64 vs, f32* a0, f32* a1,
+                  u32 hd, u32 nk);
 void gemm_q8_0(const void* w, const f32* x, f32* y, u32 rows, u32 cols, u32 n_tokens,
                u32 row0, u32 y_rows, const Int8Side* side = nullptr);
 void gemm_q5_1(const void* w, const f32* x, f32* y, u32 rows, u32 cols, u32 n_tokens,

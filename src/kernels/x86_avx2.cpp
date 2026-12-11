@@ -972,6 +972,69 @@ MOKSHA_AVX2 void gemm_q5_0(const void* w, const f32* x, f32* y, u32 rows, u32 co
     gemm_kind<WKind::Q5_0>(w, x, y, rows, cols, n_tokens, row0, y_rows, side);
 }
 
+// Attention AV accumulate, bit-identical to `a[i] += p[k] * v[k][i]` in key
+// order. One row keeps its 8-float blocks in ymm accumulators across the whole
+// key range, and the pair form loads each V block once for two query rows.
+MOKSHA_AVX2 void attn_av_row(const f32* p, const f32* vb, u64 vs, f32* a, u32 hd, u32 nk) {
+    u32 i = 0;
+    for (; i + 8 <= hd; i += 8) {
+        __m256 x = _mm256_loadu_ps(a + i);
+        const f32* row = vb + i;
+        for (u32 k = 0; k < nk; ++k, row += vs)
+            x = _mm256_fmadd_ps(_mm256_broadcast_ss(p + k), _mm256_loadu_ps(row), x);
+        _mm256_storeu_ps(a + i, x);
+    }
+    for (; i < hd; ++i) {
+        f32 v = a[i];
+        for (u32 k = 0; k < nk; ++k) v += p[k] * vb[static_cast<u64>(k) * vs + i];
+        a[i] = v;
+    }
+}
+
+MOKSHA_AVX2 void attn_av_pair(const f32* p0, const f32* p1, const f32* vb, u64 vs, f32* a0,
+                             f32* a1, u32 hd, u32 nk) {
+    u32 i = 0;
+    for (; i + 32 <= hd; i += 32) {
+        __m256 x0 = _mm256_loadu_ps(a0 + i), x1 = _mm256_loadu_ps(a0 + i + 8);
+        __m256 x2 = _mm256_loadu_ps(a0 + i + 16), x3 = _mm256_loadu_ps(a0 + i + 24);
+        __m256 y0 = _mm256_loadu_ps(a1 + i), y1 = _mm256_loadu_ps(a1 + i + 8);
+        __m256 y2 = _mm256_loadu_ps(a1 + i + 16), y3 = _mm256_loadu_ps(a1 + i + 24);
+        const f32* row = vb + i;
+        for (u32 k = 0; k < nk; ++k, row += vs) {
+            const __m256 v0 = _mm256_loadu_ps(row), v1 = _mm256_loadu_ps(row + 8);
+            const __m256 v2 = _mm256_loadu_ps(row + 16), v3 = _mm256_loadu_ps(row + 24);
+            const __m256 q0 = _mm256_broadcast_ss(p0 + k);
+            const __m256 q1 = _mm256_broadcast_ss(p1 + k);
+            x0 = _mm256_fmadd_ps(q0, v0, x0);
+            x1 = _mm256_fmadd_ps(q0, v1, x1);
+            x2 = _mm256_fmadd_ps(q0, v2, x2);
+            x3 = _mm256_fmadd_ps(q0, v3, x3);
+            y0 = _mm256_fmadd_ps(q1, v0, y0);
+            y1 = _mm256_fmadd_ps(q1, v1, y1);
+            y2 = _mm256_fmadd_ps(q1, v2, y2);
+            y3 = _mm256_fmadd_ps(q1, v3, y3);
+        }
+        _mm256_storeu_ps(a0 + i, x0);
+        _mm256_storeu_ps(a0 + i + 8, x1);
+        _mm256_storeu_ps(a0 + i + 16, x2);
+        _mm256_storeu_ps(a0 + i + 24, x3);
+        _mm256_storeu_ps(a1 + i, y0);
+        _mm256_storeu_ps(a1 + i + 8, y1);
+        _mm256_storeu_ps(a1 + i + 16, y2);
+        _mm256_storeu_ps(a1 + i + 24, y3);
+    }
+    for (; i < hd; ++i) {
+        f32 u = a0[i], w = a1[i];
+        for (u32 k = 0; k < nk; ++k) {
+            const f32 v = vb[static_cast<u64>(k) * vs + i];
+            u += p0[k] * v;
+            w += p1[k] * v;
+        }
+        a0[i] = u;
+        a1[i] = w;
+    }
+}
+
 MOKSHA_AVX2 void gemm_q8_0(const void* w, const f32* x, f32* y, u32 rows, u32 cols,
                            u32 n_tokens, u32 row0, u32 y_rows, const Int8Side* side) {
     gemm_kind<WKind::Q8_0>(w, x, y, rows, cols, n_tokens, row0, y_rows, side);

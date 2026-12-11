@@ -660,3 +660,37 @@ and it is a serial chain, not a hotspot.
   q eight times per key. Fusing it with q held in registers changes the
   accumulation order, which the text gate forbids unless dot_avx2's exact
   4-accumulator tree is replicated inside the loop.
+
+## RUN-020 — 2026-12-11 — AV pair blocking: attention 6.19 -> 4.35 s
+
+### STRUCTURE
+Before, each query row ran its own AV pass: per key, 8 V loads plus 8 loads and
+8 stores of the accumulator row (head_dim 64 = eight ymm), about 2.06 ops per
+fma, and a 2 KB-strided V walk per row.
+Now `attn_av_pair` keeps two rows of the same token in 8 ymm accumulators and
+loads each V block once for both rows: 4 loads + 8 fma + 2 broadcasts per key,
+about 1.4 ops per fma. The odd row of a group uses a single-row form. The `l`
+sum moved to its own key loop before the AV pass (same order). Segment V is
+preloaded when the cache cannot hand out raw rows, so the per-key branch left
+the inner loop.
+
+### NUMERICS
+Each output element still starts from the rescaled accumulator and adds
+p[k]*v[k] in key order with a single fma. Stronger: the text is byte-identical
+on both matmul paths for llama, granite and Tiny-Moe, and the 13-token prompts
+match.
+
+### MEASUREMENT (prebuilt binaries, alternating base ba171cf / new)
+| metric | base median (range) | new median (range) | gain |
+|---|---|---|---|
+| llama q4_0 pp4096 | 188.26 (187.57-191.80) | 207.82 (206.51-210.72) | +19.56 |
+| granite Q8_0 pp4096 | 63.94 (63.86-64.24, steady pairs) | 68.06 (67.14-68.51) | +4.12 |
+| granite Q8_0 pp4096 all pairs | 64.09 (63.86-69.90) | 68.29 (67.14-75.60) | +4.20 |
+| llama q4_0 pp512 | 252.32 / 220.11 | 255.11 / 220.07 | inside noise |
+| granite Q8_0 pp512 | 94.97 / 88.63 | 98.02 / 97.74 | +3.5% |
+| llama decode 4k | 19.71 (19.68-19.72) | 19.65 (19.40-19.65) | -0.3%, inside the 19.4-19.9 band |
+| granite decode 4k | 6.86 / 7.78 | 7.92 / 7.91 | higher |
+| attention wall clock | 6.19 s | 4.35 s | -30% |
+
+The prefill wall time fell by exactly the attention saving (21.8 -> 19.7 s on
+llama), so the work did not move into an uncharged stage.

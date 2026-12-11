@@ -786,20 +786,36 @@ void attn_block_task(void* raw, u32 idx, u32) {
                 for (u32 i = 0; i < hd; ++i) a[i] *= corr;
             f32 l = ls[r] * corr;
             kern::exp_neg_inplace(sr, ke_r - ks);
-            for (u32 k = ks; k < ke_r; ++k) {
-                const f32 p = sr[k - ks];
-                l += p;
-                const f32* vrow = vraw ? vraw + static_cast<u64>(k - ks) * row_stride +
-                                             static_cast<u64>(kvh) * hd
-                                       : nullptr;
-                if (!vrow) {
-                    c->kv->load_v(c->kv_slot, k, kvh, kbuf);
-                    vrow = kbuf;
-                }
-                for (u32 i = 0; i < hd; ++i) a[i] += p * vrow[i];
-            }
+            for (u32 k = ks; k < ke_r; ++k) l += sr[k - ks];
             mx[r] = m;
             ls[r] = l;
+        }
+        // AV: one V block read serves two query rows of the same token. Each
+        // row still adds p[k]*v[k] in key order, so no bit changes.
+        if (!vraw) {
+            for (u32 k = ks; k < ke; ++k)
+                c->kv->load_v(c->kv_slot, k, kvh, kbuf + static_cast<u64>(k - ks) * hd);
+        }
+        const f32* vbase = vraw ? vraw + static_cast<u64>(kvh) * hd : kbuf;
+        const u64 vstep = vraw ? row_stride : hd;
+        for (u32 r = 0; r < R;) {
+            const u32 t = r / rep;
+            const u32 ke_r = std::min(ke, c->pos0 + tq0 + t + 1);
+            if (ke_r <= ks) {
+                ++r;
+                continue;
+            }
+            if (r % rep + 1 < rep && r + 1 < R) {
+                kern::avx2::attn_av_pair(sc + static_cast<u64>(r) * kc,
+                                         sc + static_cast<u64>(r + 1) * kc, vbase, vstep,
+                                         acc + static_cast<u64>(r) * hd,
+                                         acc + static_cast<u64>(r + 1) * hd, hd, ke_r - ks);
+                r += 2;
+            } else {
+                kern::avx2::attn_av_row(sc + static_cast<u64>(r) * kc, vbase, vstep,
+                                        acc + static_cast<u64>(r) * hd, hd, ke_r - ks);
+                ++r;
+            }
         }
     }
     for (u32 r = 0; r < R; ++r) {
