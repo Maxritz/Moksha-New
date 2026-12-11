@@ -545,3 +545,39 @@ variant's top-1. Two bugs, not one.
 - Granite decode is 114 ms/token at 512 (3.6 GB of Q8_0 weights) and 145 ms at
   4k (0.74 GB of f32 KV per token). Decode is bandwidth bound; prefill has
   caught up with the q4_0 op count.
+
+## RUN-017 — 2026-12-11 — int8 dot: three candidates measured, all lost
+
+### THE OP MODEL
+Per token per block the shared tile does: xv load, maddubs, madd, scalar mul
+(dw*db[q]), broadcast, cvt, fma = 7 ops for 32 MAC. RUN-015 measured 208.99
+tok/s with the correction deleted against 173.73 with the old scalar form.
+
+### CANDIDATES
+| candidate | why it should win | llama pp4096 | granite pp4096 | verdict |
+|---|---|---|---|---|
+| baseline (committed) | — | 189.69 / 187.64 / 186.91 / 186.33 | 69.98 / 70.03 / 65.77 | reference |
+| correction interleaved into the dot loop | same 3 ops per block, fma chain hides behind 8 accs instead of running at its own latency | 186.74 | 65.58 | lost: the live 8-lane cv costs a register, the tile spills |
+| scale as a vector (one mul per block) + lane select per token | removes the scalar mul and the broadcast per token, 7 -> 6 ops | 160.67 | 61.77 | lost: vpermps runs on the shuffle port and the dependent chain is longer |
+| `#pragma GCC unroll 2` on the block loop | overlap the scalar row unpack with the previous block's dots, no math change | 187.62 | 70.03 | neutral: inside the noise band |
+
+### NOISE BAND
+The same binary, same flags, back to back after an hour of runs: llama pp4096
+186.33 .. 189.69, granite pp4096 65.77 .. 70.03, decode 4k 19.40 .. 19.73.
+Thermal drift on this box is +-3% (llama) and +-6% (granite), so a candidate
+must beat that to count. None did.
+
+### ALSO TRIED
+- Prefetch of the next tile's weight row: the patch did not apply (anchor
+  mismatch) and the run reported as such was the baseline re-measure.
+
+### KEPT
+- The tree stays at e3619c2. The q4_0 and Q8_0 tiles keep the separate 8-lane
+  correction pass and the scalar scale path.
+
+### WHERE THE REMAINING TIME IS
+- `MOKSHA_ATTN_PROF=1` at pp4096: attention 6.607 s of the 21.99 s prefill
+  (30%), 256 calls. The dot itself runs at 9.1 MAC/cycle/core on llama 1B
+  (15.4 s for 9.0 T MAC over 16 cores) against a 7-op-per-32-MAC ceiling.
+- Attention moves 1.1 T MAC in 6.6 s = 21 G MAC/s, about 4x below the dot.
+  That is where the next prefill gain is, not in the dot.
