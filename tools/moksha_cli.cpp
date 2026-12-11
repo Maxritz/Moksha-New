@@ -621,6 +621,17 @@ int main(int argc, char** argv) {
         return ok ? 0 : 1;
     }
 
+    // MOKSHA_SHOW_IDS=1 prints the prompt token ids and exits: the reference
+    // tools take ids, so this is how a prompt crosses into them.
+    if (std::getenv("MOKSHA_SHOW_IDS")) {
+        const moksha::Tokenizer& tk = e.tokenizer();
+        std::vector<moksha::u32> tid(a.prompt ? std::strlen(a.prompt) + 16 : 0);
+        const moksha::u32 tn = a.prompt ? tk.encode(a.prompt, tid.data(), static_cast<moksha::u32>(tid.size())) : 0;
+        for (moksha::u32 i = 0; i < tn; ++i) std::printf("%u%s", tid[i], i + 1 < tn ? "," : "");
+        std::fputc(10, stdout);
+        return 0;
+    }
+
     if (a.prompt) {
         const bool ok = a.spec ? speculate(e, s, a.prompt, a.tokens, true)
                                : generate(e, s, a.prompt, a.tokens, true, a.ids);

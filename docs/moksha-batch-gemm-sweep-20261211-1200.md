@@ -145,3 +145,26 @@ build, which is the next step.
 - Q4_0/Q4_1 are 0.41x and 0.67x of llama.cpp at pp512: their tile is 8 tokens,
   llama.cpp's int8 GEMM tile is wider, and the head/attention mix still differs.
 - Decode: 17-33 tok/s against llama.cpp's 42-56. Unchanged by this pass.
+
+## Granite: fixed, not refused (2026-12-11, later pass)
+
+The refusal was wrong. Two bugs in the batched prefill path, both found by
+bisection against a numpy reference of the same file (tools/granite_ref.py,
+tools/granite_bisect.py) and against llama.cpp b13146:
+
+1. `attention_batch` and the blocked kernel set the softmax scale to
+   1/sqrt(head_dim) and never read the family's `attention.scale`. Granite
+   carries 1/64, so prefill ran at 8x the temperature of decode. The numpy
+   variant with 1/sqrt(64) reproduces the engine's wrong top-1 (' the' at
+   logprob -2.68) exactly.
+2. The batched prefill added the attention and FFN branches with a plain
+   `vec_add`, so `residual_scale` (0.22) was applied on the per-token path and
+   not on the batch path. The numpy variant with residual 1.0 reproduces the
+   engine's wrong first token ('
+', id 198).
+
+After both fixes the file answers "The capital of France is Paris." for
+"Question: What is the capital of France? Answer:", the same text llama.cpp
+b13146 gives, on both matmul paths. Granite is back in the supported list.
+Measured: granite Q8_0 512-token prefill 70.61 tok/s, decode 10.00 tok/s.
+Llama-3.2-1B q4_0 pp4096 re-measured at 177.36 tok/s (no regression).

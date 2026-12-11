@@ -2809,6 +2809,16 @@ void Engine::gemv_down(TensorType td, const u8* const* wd, const f32* const* x, 
 
 // Granite scales every residual branch by a constant. For every other family
 // the scale is 1.0 and this is the plain vector add it replaced.
+// Same rule for the batched prefill, which adds into a token row instead of x_.
+void Engine::residual_add_to(f32* dst, const f32* branch, u32 n) {
+    const f32 s = cfg_.granite_residual_scale;
+    if (s == 1.0f) {
+        kern::vec_add(dst, branch, n);
+        return;
+    }
+    for (u32 i = 0; i < n; ++i) dst[i] += branch[i] * s;
+}
+
 void Engine::residual_add(f32* branch, u32 n) {
     const f32 s = cfg_.granite_residual_scale;
     if (s == 1.0f) {
@@ -5522,7 +5532,7 @@ bool Engine::forward_batch_dense_ffn(const Layer& L, u32 layer, u32 nt, u32 pos0
     for (u32 t = 0; t < nt; ++t) {
         f32* d = bdown_ + static_cast<u64>(t) * cfg_.n_embd;
         f32* xt = rows + static_cast<u64>(t) * cfg_.n_embd;
-        kern::vec_add(xt, d, cfg_.n_embd);
+        residual_add_to(xt, d, cfg_.n_embd);
     }
     return true;
 }
@@ -5547,7 +5557,12 @@ void Engine::attention_batch(u32 kv_slot, u32 pos0, u32 nt, const f32* sinks) {
     c.hd = cfg_.n_head_dim;
     c.n_ctx = n_ctx_;
     c.swa = cfg_.n_swa;
-    c.scale = 1.0f / std::sqrt(static_cast<f32>(cfg_.n_head_dim));
+    // Same scale rule as the per-token path: a family that carries its own
+    // attention scale (granite: 1/64) must get it here too, or prefill and
+    // decode run different attention temperatures.
+    c.scale = cfg_.granite_attn_scale > 0.0f
+                  ? cfg_.granite_attn_scale
+                  : 1.0f / std::sqrt(static_cast<f32>(cfg_.n_head_dim));
     c.q_dim = q_dim_;
     const u32 nkv = cfg_.n_head_kv ? cfg_.n_head_kv : cfg_.n_head;
     const bool attn_prof = std::getenv("MOKSHA_ATTN_PROF") != nullptr;
@@ -5573,7 +5588,9 @@ void Engine::attention_batch(u32 kv_slot, u32 pos0, u32 nt, const f32* sinks) {
         bc.n_ctx = n_ctx_;
         bc.swa = cfg_.n_swa;
         bc.q_dim = q_dim_;
-        bc.scale = 1.0f / std::sqrt(static_cast<f32>(cfg_.n_head_dim));
+        bc.scale = cfg_.granite_attn_scale > 0.0f
+                        ? cfg_.granite_attn_scale
+                        : 1.0f / std::sqrt(static_cast<f32>(cfg_.n_head_dim));
         const u32 blocks = (nt + bc.blk - 1) / bc.blk;
         pool_.run(attn_block_task, &bc, blocks * nkv);
         if (attn_prof) { g_attn_prof.t_pre += now_s() - attn_t0; ++g_attn_prof.n_pre; }
@@ -5751,7 +5768,7 @@ bool Engine::forward_qwen35_batch(const u32* ids, u32 nt, u32 pos0) {
             probe_dense_down(l, pos0 + t, L.ffn_down.t, L.ffn_down.p,
                              bact_ + static_cast<u64>(t) * ff, down, cfg_.n_embd, ff);
             const f64 residual_t = trace ? now_s() : 0.0;
-            kern::vec_add(xt, down, cfg_.n_embd);
+            residual_add_to(xt, down, cfg_.n_embd);
             if (trace) trace->residual += now_s() - residual_t;
         }
     }
@@ -5833,7 +5850,7 @@ bool Engine::run_layer_chunk(u32 l, u32 kv_slot, f32* rows, u32 nt, u32 pos0, bo
         f32* p = bproj_ + static_cast<u64>(t) * cfg_.n_embd;
         if (L.bo) kern::vec_add(p, L.bo, cfg_.n_embd);
         f32* xt = rows + static_cast<u64>(t) * cfg_.n_embd;
-        kern::vec_add(xt, p, cfg_.n_embd);
+        residual_add_to(xt, p, cfg_.n_embd);
         f32* ffn = (ffn_out ? ffn_out : bxb_) + static_cast<u64>(t) * cfg_.n_embd;
         kern::rmsnorm(ffn, xt, L.ffn_norm, cfg_.n_embd, cfg_.rms_eps);
     }, nt, pool_);

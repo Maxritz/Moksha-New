@@ -406,3 +406,54 @@ here) do. A future cheap-dispatch path would need to check `moe_par`, not assume
   workers on the same weight rows with different token halves would halve DRAM
   traffic through L3 sharing; the tile route is closed (above).
 - Decode: KV cache is f32; an f16 cache halves the 530 MB/token attention read.
+
+## RUN-014 — 2026-12-11 — granite: the batch path ran different math
+
+### BASELINE
+- granite 4.1 3B Q8_0: refused at load. With the refusal bypassed it answered a
+  code fence; llama.cpp b13146 on the same file answers " Paris".
+- Four scales, rope pairing (NORM/NEOX) and the kv-head mapping were already
+  ruled out by direct experiment.
+
+### INSTRUMENT
+- tools/granite_ref.py: numpy forward of the whole file from the GGUF (Q8_0
+  dequant), prints per-stage mean/std for the last position and the top-10.
+- tools/granite_bisect.py: same forward with one candidate bug at a time.
+- Reference with the file's own values: top-1 = 12366 (' Paris'), matching
+  llama.cpp. So the file and the graph shape are right.
+
+### BISECT (top-1 per variant)
+| variant | top-1 |
+|---|---|
+| base (file values) | 12366 ' Paris' |
+| emb_scale=1 | 198 '
+' |
+| resid=1 | 198 '
+' |
+| resid on whole stream | 1647 |
+| attn scale squared | 1109 |
+| attn scale 1/sqrt(hd) | 12366, then 279, 539, 264, 304 |
+| rope neox | 12366 |
+| kv head = h % nkv | 23 |
+
+The engine's own top-8 was [279, 264, 1101, 539, 198, 304, 7559]: the
+1/sqrt(hd) variant's tail, and its first token was 198 ('
+'), the resid=1
+variant's top-1. Two bugs, not one.
+
+### ROOT CAUSE
+1. `attention_batch` / `attn_block_task` hard-coded 1/sqrt(head_dim) and ignored
+   `cfg_.granite_attn_scale` (1/64). Prefill ran 8x hotter than decode.
+2. The batched prefill's residual adds used `kern::vec_add`, so
+   `granite_residual_scale` (0.22) applied on the per-token path only.
+
+### FIX
+- Both batch attention paths take the same scale rule as `attention()`.
+- `Engine::residual_add_to` applies the family residual scale in the three
+  batched add sites.
+
+### RESULT
+- granite loads with no refusal, answers "The capital of France is Paris."
+  (same as llama.cpp) on both matmul paths.
+- llama-3.2-1B q4_0 pp4096 177.36 tok/s (was 175.49), decode 4k 19.43.
+- ctest 29/29.

@@ -20,7 +20,7 @@ namespace {
 // forward_qwen4exp was a stub, which is how it reached a null weight pointer
 // instead of the clean refusal below). tests/test_arch_registry.cpp keeps the
 // two tables disjoint.
-const char* kSupported[] = {"llama", "mistral",  "mistral3", "qwen2",   "qwen3",   "qwen2moe",
+const char* kSupported[] = {"granite", "llama", "mistral",  "mistral3", "qwen2",   "qwen3",   "qwen2moe",
                            "qwen3moe", "mixtral", "olmoe", "gpt-oss", "deepseek2", "qwen35",
                            "qwen35moe", "nemotron_h", "bitnet", "gemma4", "gptoss_moe",
                            "inkling2_loop"};
@@ -33,7 +33,6 @@ struct ArchRequirement {
 // Recognised families whose blocks this build cannot execute yet. Naming them
 // explicitly turns a confusing tensor-shape failure into an actionable error.
 const ArchRequirement kNeeds[] = {
-    {"granite", "the Granite 4.1 dense block at the file's own scales: llama.cpp b13146 answers ' Paris' from this file while this engine answers a code fence, and moving any of the four scales or the rope pairing off the file value makes the output unusable, so the divergence sits inside the block (attention output to residual add), not in the scalars"},
     {"qwen3next", "Gated DeltaNet + gated full-attention hybrid layers"},
     // Both spellings occur: qwen4exp is what the released files carry, the
     // underscore form appears in some conversions.
@@ -161,7 +160,10 @@ bool arch_resolve(const GgufFile& g, ModelConfig* cfg, char* err, u64 err_len) {
                           "(llama-style MoE decoders only)",
                           cfg->arch, needs);
         }
-        return false;
+        // The escape hatch has to work for this list too, or a family can never
+        // be probed while it is being fixed.
+        if (!std::getenv("MOKSHA_ALLOW_UNLISTED_ARCH")) return false;
+        if (err && err_len) err[0] = 0;
     }
     if (!arch_supported(cfg->arch)) {
         // An unknown family may follow llama-style tensor names, but the binding

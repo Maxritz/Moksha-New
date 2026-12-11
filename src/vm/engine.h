@@ -296,6 +296,7 @@ class Engine {
     // false if the arch has no batch path (caller falls back to per-token).
     bool forward_batch(const u32* ids, u32 nt, u32 pos0);
     void residual_add(f32* branch, u32 n);
+    void residual_add_to(f32* dst, const f32* branch, u32 n);
     void gdn_group_permute(f32* x, u32 n);
     void logit_scale_apply();
     void embed_row(u32 token, f32* dst);

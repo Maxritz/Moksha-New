@@ -1069,7 +1069,7 @@ rather than miscomputing:
 | `deepseek4`, `deepseek4-dspark` | DeepSeek V4 sparse-attention block layout |
 | `nemotron_h_moe` | Nemotron-H MoE block layout (gate-less routed experts) |
 | `gemma4-assistant`, `gemma3` | Gemma block layout (per-head norms, sliding-window attention) |
-| `granite` | the four Granite scales and the scaled residual add are in (the embedding scale now applies on the generic path and the logits are divided on every head), and the text is fluent, but it answers the wrong question: the first token after "What is the capital of France? Answer:" is " 3", not " Paris" |
+| `granite` | the four Granite scales on every path: the batched prefill used to ignore the attention scale (1/64) and the residual scale (0.22), so prefill and decode ran different math and the model answered a code fence; both now use the family values and the file answers "The capital of France is Paris." like llama.cpp |
 | `phi3` | the fused `attn_qkv` + `attn_qkv.bias` path; the loader stops at `missing attn_q` |
 | `starcoder2` | the non-gated GELU MLP (`ffn_up` + `ffn_down` only); the loader stops at `missing dense FFN tensors` |
 | `laguna`, `spark2_5` | Laguna / Spark 2.5 block layout |
