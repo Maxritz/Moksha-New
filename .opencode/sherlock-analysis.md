@@ -1052,3 +1052,44 @@ rows r and r+1 adjacent, so one 64-byte line covers both rows' 32 bytes instead 
 touching two lines. Scratch is one matrix at a time (60 MB on granite), and the
 copy costs about 0.2 s per granite prefill. The upside is bounded by the weight
 line fetches only: if the loop is not line-bound it will not show.
+
+## RUN-030 — 2026-12-11 — load-time row-pair packed Q8_0 layout: slower
+
+Built the layout lever for real. At first use of a Q8_0 weight in a batch gemm the
+engine packs it once and caches it by pointer: block b of rows (2p, 2p+1) becomes
+one 64-byte run (`q0[32] q1[32]`), and the block scales go to a parallel half
+array, so a pair of rows costs one cache line and the inner loop never re-forms an
+address per row. `gemm_q8_0_rep` is `w_row_pair` reading that layout: same eight
+int8 lanes, same block sums, same float order, and the text is byte-identical to
+the baseline on both models at pp4096 prefill and on the 5- and 13-token prompts.
+
+Two wiring bugs found by the gates before any measurement:
+- the task slice offset the scale array by `r0 * nb` while the kernel already adds
+  `row0`, so a 16-thread run read far past it and segfaulted; one-thread runs were
+  fine because they never slice. Fixed to pass the base pointer.
+- row slices must stay even, so the packed path rounds the task chunk up to 2.
+
+Cost and result:
+- repack build: 6.2 MB tensor packed in 2.9 ms, one time per tensor. A whole
+  granite model needs a second copy of every Q8_0 matrix, so RSS goes 3.4 -> 6.8 GB.
+- granite pp4096, same binary, `MOKSHA_Q8_REPACK_OFF=1` against the packed path,
+  interleaved: 48.62 -> 42.71 tok/s, 1 pair (-12.2%). The second pair did not
+  finish inside the window: the box was at 48 tok/s here against 72 earlier today,
+  so each run took over two minutes. Seven pairs were the plan; one is what the
+  clock allowed, and I am not calling a single pair a settled number, only a loss.
+
+Why it loses: the packed layout does not remove a load. Two 32-byte loads per
+pair-block become two 32-byte loads from one line, so the load count is the same
+and only line fetches halve, while the process now streams a second full copy of
+every matrix and a second scale stream. Footprint and TLB cost more than the line
+saving returns on this part.
+
+Tree back at 72a4724.
+
+### WHAT THIS CLOSES
+The batch-GEMM weight stage has now been tried three ways: more rows per load
+(kept, +14%/+6%), a wider V tile in attention (kept, +4.3%/+1.8%), and both
+non-register levers here (scalar-scale restructure -9%, packed layout -12%).
+The loop is load-port and footprint bound, and it is at the point where AVX2 only
+moves through structural work. The open lever that is not register-shaped is the
+score pass in attention, which is now most of granite's attention time.
