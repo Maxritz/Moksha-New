@@ -812,7 +812,17 @@ void attn_block_task(void* raw, u32 idx, u32) {
                 ++r;
                 continue;
             }
-            if (r % rep + 1 < rep && r + 1 < R) {
+            if (r % rep + 3 < rep && r + 3 < R) {
+                kern::avx2::attn_av_quad(sc + static_cast<u64>(r) * kc,
+                                         sc + static_cast<u64>(r + 1) * kc,
+                                         sc + static_cast<u64>(r + 2) * kc,
+                                         sc + static_cast<u64>(r + 3) * kc, vbase, vstep,
+                                         acc + static_cast<u64>(r) * hd,
+                                         acc + static_cast<u64>(r + 1) * hd,
+                                         acc + static_cast<u64>(r + 2) * hd,
+                                         acc + static_cast<u64>(r + 3) * hd, hd, ke_r - ks);
+                r += 4;
+            } else if (r % rep + 1 < rep && r + 1 < R) {
                 kern::avx2::attn_av_pair(sc + static_cast<u64>(r) * kc,
                                          sc + static_cast<u64>(r + 1) * kc, vbase, vstep,
                                          acc + static_cast<u64>(r) * hd,

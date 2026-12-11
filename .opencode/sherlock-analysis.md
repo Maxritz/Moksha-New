@@ -958,3 +958,39 @@ tok/s, which is the untouched GEMV path and sits inside its own noise.
 The batch GEMM itself falls, by 16% on llama and 20% on granite, and the wo
 GEMM (same kernel) falls with it. Nothing reappears in "other" or idle; the
 attention row moves a little in both directions and is not part of this change.
+
+## RUN-027 — 2026-12-11 — four query rows per V block: +4.3% llama, +1.8% granite (KEPT)
+
+### WHAT CHANGED
+attn_av_quad runs four query rows of one token against the same V block, so each
+V load serves four rows instead of two. The head dimension is walked in 32-float
+blocks with two ymm accumulators per row (eight in all, inside the register
+file), then 8-float blocks, then scalars. Every row still adds p[k] * v[k] in
+ascending key order per element, so no output value changes.
+
+### SAME-WINDOW A/B AGAINST 1fd3948 (both binaries built in this window)
+| | median base | base range | median cand | cand range | gain | pairs won |
+|---|---|---|---|---|---|---|
+| llama q4_0 pp4096 | 228.53 tok/s | 224.64-233.56 | 238.41 tok/s | 234.59-239.84 | +4.3% | 7 of 7 |
+| granite Q8_0 pp4096 | 79.06 tok/s | 76.32-79.46 | 80.50 tok/s | 77.84-80.93 | +1.8% | 5 of 7 |
+
+Llama clears its own spread; granite sits inside it, and the attention row below
+is what carries the change there. pp512: llama 290.73 -> 288.07, granite 102.75
+-> 102.40, both flat.
+
+### STAGE ATTRIBUTION (MOKSHA_PROFILE=1, pp4096, 16 threads)
+| stage | pair llama | quad llama | pair granite | quad granite |
+|---|---|---|---|---|
+| wall | 18.55 s | 17.06 s | 51.60 s | 49.30 s |
+| attention | 4.55 s | 3.82 s | 14.21 s | 12.96 s |
+| batch GEMM | 12.65 s | 11.99 s | 33.27 s | 32.37 s |
+| wo | 0.96 s | 0.91 s | 3.08 s | 3.00 s |
+
+Attention falls 16% on llama and 9% on granite; the GEMM row moves only with the
+box, since this change does not touch it.
+
+### WHERE THE TREE STANDS
+Pre-pair baseline 3f09494 to this commit, both measured in their own windows:
+llama pp4096 205.08 -> 238.41 tok/s, granite 74.96 -> 80.50 tok/s. The GEMM pair
+from RUN-026 and this AV quad are independent: the GEMM change is worth 14% and
+6% with the attention change reverted, and the quad adds 4% and 2% on top of it.

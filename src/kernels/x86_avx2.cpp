@@ -1126,6 +1126,74 @@ MOKSHA_AVX2 void attn_av_row(const f32* p, const f32* vb, u64 vs, f32* a, u32 hd
     }
 }
 
+// Four query rows of one token share each V block load. Every row still adds
+// p[k] * v[k] in key order per element, so no value changes.
+MOKSHA_AVX2 void attn_av_quad(const f32* p0, const f32* p1, const f32* p2, const f32* p3,
+                              const f32* vb, u64 vs, f32* a0, f32* a1, f32* a2, f32* a3,
+                              u32 hd, u32 nk) {
+    u32 i = 0;
+    for (; i + 32 <= hd; i += 32) {
+        __m256 x0 = _mm256_loadu_ps(a0 + i), x1 = _mm256_loadu_ps(a0 + i + 8);
+        __m256 y0 = _mm256_loadu_ps(a1 + i), y1 = _mm256_loadu_ps(a1 + i + 8);
+        __m256 z0 = _mm256_loadu_ps(a2 + i), z1 = _mm256_loadu_ps(a2 + i + 8);
+        __m256 w0 = _mm256_loadu_ps(a3 + i), w1 = _mm256_loadu_ps(a3 + i + 8);
+        const f32* row = vb + i;
+        for (u32 k = 0; k < nk; ++k, row += vs) {
+            const __m256 v0 = _mm256_loadu_ps(row), v1 = _mm256_loadu_ps(row + 8);
+            const __m256 q0 = _mm256_broadcast_ss(p0 + k);
+            const __m256 q1 = _mm256_broadcast_ss(p1 + k);
+            const __m256 q2 = _mm256_broadcast_ss(p2 + k);
+            const __m256 q3 = _mm256_broadcast_ss(p3 + k);
+            x0 = _mm256_fmadd_ps(q0, v0, x0);
+            x1 = _mm256_fmadd_ps(q0, v1, x1);
+            y0 = _mm256_fmadd_ps(q1, v0, y0);
+            y1 = _mm256_fmadd_ps(q1, v1, y1);
+            z0 = _mm256_fmadd_ps(q2, v0, z0);
+            z1 = _mm256_fmadd_ps(q2, v1, z1);
+            w0 = _mm256_fmadd_ps(q3, v0, w0);
+            w1 = _mm256_fmadd_ps(q3, v1, w1);
+        }
+        _mm256_storeu_ps(a0 + i, x0);
+        _mm256_storeu_ps(a0 + i + 8, x1);
+        _mm256_storeu_ps(a1 + i, y0);
+        _mm256_storeu_ps(a1 + i + 8, y1);
+        _mm256_storeu_ps(a2 + i, z0);
+        _mm256_storeu_ps(a2 + i + 8, z1);
+        _mm256_storeu_ps(a3 + i, w0);
+        _mm256_storeu_ps(a3 + i + 8, w1);
+    }
+    for (; i + 8 <= hd; i += 8) {
+        __m256 x = _mm256_loadu_ps(a0 + i), y = _mm256_loadu_ps(a1 + i);
+        __m256 z = _mm256_loadu_ps(a2 + i), w = _mm256_loadu_ps(a3 + i);
+        const f32* row = vb + i;
+        for (u32 k = 0; k < nk; ++k, row += vs) {
+            const __m256 v = _mm256_loadu_ps(row);
+            x = _mm256_fmadd_ps(_mm256_broadcast_ss(p0 + k), v, x);
+            y = _mm256_fmadd_ps(_mm256_broadcast_ss(p1 + k), v, y);
+            z = _mm256_fmadd_ps(_mm256_broadcast_ss(p2 + k), v, z);
+            w = _mm256_fmadd_ps(_mm256_broadcast_ss(p3 + k), v, w);
+        }
+        _mm256_storeu_ps(a0 + i, x);
+        _mm256_storeu_ps(a1 + i, y);
+        _mm256_storeu_ps(a2 + i, z);
+        _mm256_storeu_ps(a3 + i, w);
+    }
+    for (; i < hd; ++i) {
+        f32 x = a0[i], y = a1[i], z = a2[i], w = a3[i];
+        for (u32 k = 0; k < nk; ++k) {
+            const f32 v = vb[static_cast<u64>(k) * vs + i];
+            x += p0[k] * v;
+            y += p1[k] * v;
+            z += p2[k] * v;
+            w += p3[k] * v;
+        }
+        a0[i] = x;
+        a1[i] = y;
+        a2[i] = z;
+        a3[i] = w;
+    }
+}
+
 MOKSHA_AVX2 void attn_av_pair(const f32* p0, const f32* p1, const f32* vb, u64 vs, f32* a0,
                              f32* a1, u32 hd, u32 nk) {
     u32 i = 0;
