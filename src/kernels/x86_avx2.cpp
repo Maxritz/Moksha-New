@@ -708,6 +708,7 @@ struct Q8Side {
     std::vector<i8> q;
     std::vector<f32> d;
     std::vector<i32> sx;
+    std::vector<f32> prod;
 };
 thread_local Q8Side g_q8;
 // Block-major side: d and sx are laid out [block][token], so the tile of token
@@ -767,6 +768,9 @@ MOKSHA_AVX2 inline void quantize_side(const f32* x, i8* q, f32* d, i32* sx, u32 
                                                _mm256_extracti128_si256(i2, 1));
             const __m128i p3 = _mm_packs_epi32(_mm256_castsi256_si128(i3),
                                                _mm256_extracti128_si256(i3, 1));
+            // Block-major: the 32 bytes of every token for one block sit together,
+            // so a tile reads 8 x 32 B as one 256-byte run instead of 8 rows
+            // 2560 bytes apart. Same values, same accumulation order.
             i8* out = q + static_cast<u64>(t) * cols + static_cast<u64>(b) * QK;
             _mm_storeu_si128(reinterpret_cast<__m128i*>(out), _mm_packs_epi16(p0, p1));
             _mm_storeu_si128(reinterpret_cast<__m128i*>(out + 16), _mm_packs_epi16(p2, p3));
@@ -816,8 +820,8 @@ MOKSHA_AVX2 static inline __m256i q5_high_mask(const u8* qh) {
 
 template <u32 TN, WKind K>
 MOKSHA_AVX2 static inline void w_row_tile(const u8* rowp, u32 nb, const i8* xq, const f32* xd,
-                                          const i32* xs, u32 cols, u32 nt, u32 t0, u32 r,
-                                          f32* y, u32 row0, u32 y_rows) {
+                                          const i32* xs, const f32* prod, u32 cols, u32 nt,
+                                          u32 t0, u32 r, f32* y, u32 row0, u32 y_rows) {
     constexpr u32 RB = kind_row_bytes(K);
     constexpr bool has_min = (K == WKind::Q4_1) || (K == WKind::Q5_1);
     constexpr bool is5 = (K == WKind::Q5_0) || (K == WKind::Q5_1);
@@ -831,6 +835,26 @@ MOKSHA_AVX2 static inline void w_row_tile(const u8* rowp, u32 nb, const i8* xq, 
     for (u32 q = 0; q < TN; ++q) {
         acc[q] = _mm256_setzero_ps();
         corr[q] = 0.0f;
+    }
+    // Block correction for the whole tile in one pass: one 8-lane product per
+    // block instead of one scalar correction per token per block. The weight
+    // row is already in L1 from the main loop, so the second read is cheap.
+    if constexpr (TN == 8) {
+        __m256 cv = _mm256_setzero_ps();
+        for (u32 b = 0; b < nb; ++b) {
+            const u8* bp = rowp + static_cast<u64>(b) * RB;
+            u16 dh = 0;
+            std::memcpy(&dh, bp, 2);
+            f32 k = -kOff * half_to_float(dh);
+            if constexpr (has_min) {
+                u16 mh = 0;
+                std::memcpy(&mh, bp + 2, 2);
+                k = half_to_float(mh);
+            }
+            cv = _mm256_fmadd_ps(_mm256_set1_ps(k),
+                                 _mm256_loadu_ps(prod + static_cast<u64>(b) * nt + t0), cv);
+        }
+        _mm256_storeu_ps(corr, cv);
     }
     for (u32 b = 0; b < nb; ++b) {
         const u8* bp = rowp + static_cast<u64>(b) * RB;
@@ -850,7 +874,8 @@ MOKSHA_AVX2 static inline void w_row_tile(const u8* rowp, u32 nb, const i8* xq, 
             mw = half_to_float(mh);
         }
         const f32* db = xd + static_cast<u64>(b) * nt + t0;
-        const i32* sb = xs + static_cast<u64>(b) * nt + t0;
+        const f32* pb = prod + static_cast<u64>(b) * nt + t0;
+        const f32 kOffdw = kOff * dw;
 #pragma GCC unroll 16
         for (u32 q = 0; q < TN; ++q) {
             const __m256i xv = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(
@@ -858,10 +883,12 @@ MOKSHA_AVX2 static inline void w_row_tile(const u8* rowp, u32 nb, const i8* xq, 
             const __m256i s32 = _mm256_madd_epi16(_mm256_maddubs_epi16(w32, xv), ones);
             const f32 sc = dw * db[q];
             acc[q] = _mm256_fmadd_ps(_mm256_set1_ps(sc), _mm256_cvtepi32_ps(s32), acc[q]);
-            if constexpr (has_min)
-                corr[q] += mw * db[q] * static_cast<f32>(sb[q]);
-            else
-                corr[q] -= kOff * sc * static_cast<f32>(sb[q]);
+            if constexpr (TN != 8) {
+                if constexpr (has_min)
+                    corr[q] += mw * pb[q];
+                else
+                    corr[q] -= kOffdw * pb[q];
+            }
         }
     }
 #pragma GCC unroll 16
@@ -877,18 +904,24 @@ MOKSHA_AVX2 static void gemm_kind(const void* w, const f32* x, f32* y, u32 rows,
     const i8* xq = nullptr;
     const f32* xd = nullptr;
     const i32* xs = nullptr;
+    const f32* prod = nullptr;
     if (side) {
         xq = side->q;
         xd = side->d;
         xs = side->sx;
+        prod = side->prod;
     } else {
         g_q8.q.resize(static_cast<u64>(n_tokens) * cols);
         g_q8.d.resize(static_cast<u64>(n_tokens) * nb);
         g_q8.sx.resize(static_cast<u64>(n_tokens) * nb);
+        g_q8.prod.resize(static_cast<u64>(n_tokens) * nb);
         quantize_side(x, g_q8.q.data(), g_q8.d.data(), g_q8.sx.data(), cols, n_tokens);
+        for (u64 i = 0; i < static_cast<u64>(n_tokens) * nb; ++i)
+            g_q8.prod[i] = g_q8.d[i] * static_cast<f32>(g_q8.sx[i]);
         xq = g_q8.q.data();
         xd = g_q8.d.data();
         xs = g_q8.sx.data();
+        prod = g_q8.prod.data();
     }
     constexpr u32 TB = 8;
 
@@ -896,15 +929,15 @@ MOKSHA_AVX2 static void gemm_kind(const void* w, const f32* x, f32* y, u32 rows,
         const u8* rowp = static_cast<const u8*>(w) + static_cast<u64>(r) * nb * RB;
         u32 t0 = 0;
         for (; t0 + TB <= n_tokens; t0 += TB)
-            w_row_tile<TB, K>(rowp, nb, xq, xd, xs, cols, n_tokens, t0, r, y, row0, y_rows);
+            w_row_tile<TB, K>(rowp, nb, xq, xd, xs, prod, cols, n_tokens, t0, r, y, row0, y_rows);
         switch (n_tokens - t0) {
-            case 7: w_row_tile<7, K>(rowp, nb, xq, xd, xs, cols, n_tokens, t0, r, y, row0, y_rows); break;
-            case 6: w_row_tile<6, K>(rowp, nb, xq, xd, xs, cols, n_tokens, t0, r, y, row0, y_rows); break;
-            case 5: w_row_tile<5, K>(rowp, nb, xq, xd, xs, cols, n_tokens, t0, r, y, row0, y_rows); break;
-            case 4: w_row_tile<4, K>(rowp, nb, xq, xd, xs, cols, n_tokens, t0, r, y, row0, y_rows); break;
-            case 3: w_row_tile<3, K>(rowp, nb, xq, xd, xs, cols, n_tokens, t0, r, y, row0, y_rows); break;
-            case 2: w_row_tile<2, K>(rowp, nb, xq, xd, xs, cols, n_tokens, t0, r, y, row0, y_rows); break;
-            case 1: w_row_tile<1, K>(rowp, nb, xq, xd, xs, cols, n_tokens, t0, r, y, row0, y_rows); break;
+            case 7: w_row_tile<7, K>(rowp, nb, xq, xd, xs, prod, cols, n_tokens, t0, r, y, row0, y_rows); break;
+            case 6: w_row_tile<6, K>(rowp, nb, xq, xd, xs, prod, cols, n_tokens, t0, r, y, row0, y_rows); break;
+            case 5: w_row_tile<5, K>(rowp, nb, xq, xd, xs, prod, cols, n_tokens, t0, r, y, row0, y_rows); break;
+            case 4: w_row_tile<4, K>(rowp, nb, xq, xd, xs, prod, cols, n_tokens, t0, r, y, row0, y_rows); break;
+            case 3: w_row_tile<3, K>(rowp, nb, xq, xd, xs, prod, cols, n_tokens, t0, r, y, row0, y_rows); break;
+            case 2: w_row_tile<2, K>(rowp, nb, xq, xd, xs, prod, cols, n_tokens, t0, r, y, row0, y_rows); break;
+            case 1: w_row_tile<1, K>(rowp, nb, xq, xd, xs, prod, cols, n_tokens, t0, r, y, row0, y_rows); break;
             default: break;
         }
     }

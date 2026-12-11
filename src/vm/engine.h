@@ -534,6 +534,7 @@ class Engine {
     std::vector<i8> xq4_;
     std::vector<f32> xd4_;
     std::vector<i32> xs4_;
+    std::vector<f32> xp4_;  // d[b][t] * sx[b][t] for the block correction term
     std::vector<block_q8_0> xq_;
     std::vector<i32> xsums_;
     // Per-expert quantized inputs for the fused down-projection (each expert

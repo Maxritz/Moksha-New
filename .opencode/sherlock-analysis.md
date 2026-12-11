@@ -457,3 +457,46 @@ variant's top-1. Two bugs, not one.
   (same as llama.cpp) on both matmul paths.
 - llama-3.2-1B q4_0 pp4096 177.36 tok/s (was 175.49), decode 4k 19.43.
 - ctest 29/29.
+
+## RUN-015 — 2026-12-11 — q4_0 GEMM: the correction term was the cost
+
+### MEASUREMENT FIRST
+- Claim under test: 4k prefill is limited by weight traffic (27 GB/s).
+- Refuted: a gemm call reads each weight row once from DRAM and the row (1.9 KB)
+  stays in L1 across the token-tile loop, so a 4k prefill moves ~13.6 GB of
+  weights (0.5 s at 27 GB/s), not 435 GB. The trace says the GEMM takes 16.3 s
+  for 3.99 T dots = 245 Gdot/s = 3.5 MAC/cycle/core against a ~4 MAC/op ceiling
+  for this op count. It is op-bound, not traffic-bound.
+
+### TRAP: how much is the correction term?
+- Deleting the `-8*d*dx*sum` update (numerically wrong, measurement only):
+  173.73 -> 208.99 tok/s at pp4096 (+20%). So the per-token scalar correction
+  was a fifth of prefill.
+
+### ACTIONS
+- `Int8Side::prod` = d[b][t]*sx[b][t], computed once per gemm call.
+- The correction for a whole 8-token tile is now one 8-lane pass over the row's
+  blocks (`corr += k * prod[b]`), instead of one scalar correction per token per
+  block inside the dot loop. Per token per block the correction went from 5
+  scalar ops to 3 per block for 8 tokens (0.4/token).
+- Remainder tiles (1..7 tokens) keep the scalar form.
+
+### RESULT (pp4096 / pp512 / decode)
+| model | before | after |
+|---|---|---|
+| Llama-1B q4_0 pp4096 | 177.36 | 186.20 |
+| Llama-1B q4_0 pp512 | 231.60 | 257.56 |
+| Llama-1B q4_0 decode 4k | 19.43 | 19.50 |
+| Llama-1B q5_0 pp4096 | 165.73 | 178.42 |
+| granite 4.1 3B Q8_0 pp512 | 70.61 | 67.92 (different kernel, no change) |
+
+### FALSIFIED
+- Block-major activation side (8 x 32 B contiguous per block): 175 -> 168.74.
+  The 8 separate token streams were already L1-resident; the strided quantise
+  writes cost more than the saved lines.
+- Earlier this session: TB=16 tile (164), raw KV pointers in decode (+0.9 ms).
+
+### NEXT
+- The remaining 5 ops per token per block (load, maddubs, madd, cvt, fma) are
+  the q4_0 int8 dot itself; with the correction hoisted, only a wider register
+  tile or AVX-512 lowers that count.

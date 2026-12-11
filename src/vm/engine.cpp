@@ -2504,9 +2504,13 @@ void Engine::gemm(TensorType t, const void* w, const f32* x, f32* y, u32 rows, u
             }
             ++calls;
         }
+        xp4_.resize(static_cast<u64>(nb4) * nt);
+        for (u64 i = 0; i < static_cast<u64>(nb4) * nt; ++i)
+            xp4_[i] = xd4_[i] * static_cast<f32>(xs4_[i]);
         int8side.q = xq4_.data();
         int8side.d = xd4_.data();
         int8side.sx = xs4_.data();
+        int8side.prod = xp4_.data();
     }
     // MOKSHA_NO_BATCH_GEMM=1 forces every type onto the per-token GEMV while the
     // attention path stays batched, so both matmul paths can be compared.

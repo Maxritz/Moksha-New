@@ -70,6 +70,10 @@ struct Int8Side {
     const i8* q = nullptr;
     const f32* d = nullptr;
     const i32* sx = nullptr;
+    // d[b][t] * sx[b][t], precomputed once per gemm call. The block correction
+    // term (q4_0: -8*d*dx*sum, q4_1: +m*dx*sum) then costs one multiply and one
+    // add per token per block instead of five scalar operations.
+    const f32* prod = nullptr;
 };
 void quantize_int8_side(const f32* x, i8* q, f32* d, i32* sx, u32 cols, u32 n_tokens);
 void gemm_q4_0(const void* w, const f32* x, f32* y, u32 rows, u32 cols, u32 n_tokens,
