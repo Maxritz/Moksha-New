@@ -33,6 +33,7 @@ struct ArchRequirement {
 // Recognised families whose blocks this build cannot execute yet. Naming them
 // explicitly turns a confusing tensor-shape failure into an actionable error.
 const ArchRequirement kNeeds[] = {
+    {"granite", "the Granite 4.1 dense block at the file's own scales: llama.cpp b13146 answers ' Paris' from this file while this engine answers a code fence, and moving any of the four scales or the rope pairing off the file value makes the output unusable, so the divergence sits inside the block (attention output to residual add), not in the scalars"},
     {"qwen3next", "Gated DeltaNet + gated full-attention hybrid layers"},
     // Both spellings occur: qwen4exp is what the released files carry, the
     // underscore form appears in some conversions.
@@ -45,7 +46,6 @@ const ArchRequirement kNeeds[] = {
     {"gemma3", "the Gemma 3 block layout"},
     {"phi3", "the Phi-3 block layout (needs the qwen4 pre-tokenizer with ignore_merges)"},
     {"starcoder2", "the StarCoder2 block layout"},
-    {"granite", "the Granite 4.1 graph: the four scales are in (embedding x12, residual x0.22, attention 1/64, logits /10) and the text is fluent, but the hidden state still diverges before the head: the first token after \"What is the capital of France? Answer:\" is \". The problem is\" instead of \" Paris\""},
     {"laguna", "the Laguna block layout"},
     {"spark2_5", "the Spark 2.5 block layout"},
     {"dflash", "the DFlash block layout"},

@@ -1192,6 +1192,15 @@ void rmsnorm(f32* out, const f32* x, const f32* w, u32 n, f32 eps) {
 #endif
 }
 
+void exp_neg_inplace(f32* x, u32 n) {
+#if defined(__x86_64__) || defined(_M_X64)
+    box::exp_neg_inplace(x, n);
+    return;
+#endif
+    for (u32 i = 0; i < n; ++i) x[i] = std::exp(x[i]);
+}
+
+
 void softmax_inplace(f32* x, u32 n) {
 #if defined(__x86_64__) || defined(_M_X64)
     box::softmax_inplace(x, n);  // vmaxps + rcpps+Newton lowering (AVX2)

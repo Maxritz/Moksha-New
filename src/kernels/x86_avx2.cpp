@@ -739,8 +739,12 @@ MOKSHA_AVX2 inline void quantize_side(const f32* x, i8* q, f32* d, i32* sx, u32 
             m = _mm_max_ps(m, _mm_movehl_ps(m, m));
             m = _mm_max_ss(m, _mm_shuffle_ps(m, m, 0x55));
             const f32 amax = _mm_cvtss_f32(m);
-            const f32 sc = amax / 127.0f;
-            const f32 inv = sc > 0.0f ? 1.0f / sc : 0.0f;
+            // Same arithmetic as quantize_q8_0_sums_impl: 127/amax for the
+            // multiply and an fp16-rounded block scale. The per-token GEMV reads
+            // its scale back from an fp16 field, so the batched side must round
+            // the same way or the two paths cannot agree bit for bit.
+            const f32 sc = half_to_float(float_to_half(amax / 127.0f));
+            const f32 inv = amax > 0.0f ? 127.0f / amax : 0.0f;
             const __m256 vi = _mm256_set1_ps(inv);
             __m256i i0 = _mm256_cvtps_epi32(_mm256_mul_ps(v0, vi));
             __m256i i1 = _mm256_cvtps_epi32(_mm256_mul_ps(v1, vi));
@@ -887,6 +891,7 @@ MOKSHA_AVX2 static void gemm_kind(const void* w, const f32* x, f32* y, u32 rows,
         xs = g_q8.sx.data();
     }
     constexpr u32 TB = 8;
+
     for (u32 r = 0; r < rows; ++r) {
         const u8* rowp = static_cast<const u8*>(w) + static_cast<u64>(r) * nb * RB;
         u32 t0 = 0;

@@ -146,6 +146,7 @@ void matmul_q8_0_batch_rows(const void* w, const f32* x, f32* y, u32 row0, u32 r
 // kern::softmax_inplace forward here when AVX2 is present.
 void rmsnorm(f32* out, const f32* x, const f32* w, u32 n, f32 eps);
 void softmax_inplace(f32* x, u32 n);
+void exp_neg_inplace(f32* x, u32 n);
 void swiglu(f32* out, const f32* gate, const f32* up, u32 n);
 void swiglu_oai(f32* out, const f32* gate, const f32* up, u32 n);
 // SITU (Inkling's expert activation): (gb*tanh(g/gb) * sigmoid(g)) * (ub*tanh(u/ub)),
@@ -158,6 +159,7 @@ void situ(f32* out, const f32* gate, const f32* up, u32 n, f32 scale, f32 gate_b
 f32 dot_f32(const f32* a, const f32* b, u32 n);
 void rmsnorm(f32* out, const f32* x, const f32* w, u32 n, f32 eps);
 void softmax_inplace(f32* x, u32 n);
+void exp_neg_inplace(f32* x, u32 n);
 void swiglu(f32* out, const f32* gate, const f32* up, u32 n);
 void swiglu_oai(f32* out, const f32* gate, const f32* up, u32 n);
 void situ(f32* out, const f32* gate, const f32* up, u32 n, f32 scale, f32 gate_beta, f32 up_beta);

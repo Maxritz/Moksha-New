@@ -366,3 +366,43 @@ With 8 tasks of ~50 us the caller claims every task before the workers wake
 (measured: 1 claimed thread, utilisation 25%). Utilisation numbers only mean
 something for dispatches heavy enough to engage the pool; MoE tasks (~300 us
 here) do. A future cheap-dispatch path would need to check `moe_par`, not assume.
+
+## RUN-013 — 2026-12-11 — 4k prefill: where the 92 tok/s went
+
+### BASELINE (Llama-3.2-1B q4_0, 16 threads, ctx 4200, 4096-token prompt)
+- prefill 91.98 tok/s (44.5 s), decode at 4k 17.71 tok/s
+- TRACE: gemm 16.15 s (3.99 T weight-token dots = 247 Gdot/s), everything else 44 s
+- MOKSHA_ATTN_PROF (new): attention 25.3 s of the wall, 256 calls
+
+### FINDINGS
+| Rank | Component | Cost | Evidence | Status |
+|---|---|---|---|---|
+| 1 | attention exp | ~18 s | 2.1 G `std::exp` calls (16 layers x 16 heads x T^2/2), libm, not vectorised | CONFIRMED |
+| 2 | attention KV re-read | ~7 s | one task per (token, kv head): every K/V row read+dequant per token | CONFIRMED |
+| 3 | GEMM | 16.2 s | 245 Gdot/s, weight bytes 435 GB at 4k = 27 GB/s | CONFIRMED (open) |
+
+### ACTIONS
+- Blocked prefill attention (`attn_block_task`): one task owns 16 query tokens for
+  one KV head, online softmax, K/V read once per block. 25.3 -> 22.8 s.
+- Vector `exp`: `exp_neg8` (6th-order poly + exponent field) in the box kernels,
+  used by `softmax_inplace` and by the blocked attention. 22.8 -> 6.5 s.
+- `kern::exp_neg_inplace` also shortens the decode softmax.
+
+### RESULT
+- prefill 4096: 91.98 -> 175.49 tok/s (+91%), text unchanged and coherent
+- prefill 512: 210.37 -> 231.60 tok/s (+10%)
+- decode 4k: 17.71 -> 19.55 tok/s; decode 512 ~30-33 (unchanged within noise)
+- attention at 4k now 6.5 s of 23.3 s; GEMM is the largest block again
+
+### FALSIFIED THIS RUN
+- TB=16 weight tile (halve weight bytes): 175 -> 164 tok/s. 16 accumulator
+  vectors spill; the spill costs more than the halved DRAM reads.
+- blk=32 query tile (was 8/16): no change at 4k, +10% at 512 (kept, blk=16 for GQA).
+- raw KV row pointers in the decode attention: 52.1 -> 51.1 ms/token (call
+  overhead was not the decode cost; the KV bytes and the GEMV weights are).
+
+### NEXT (measured, not guessed)
+- GEMM: 435 GB of weight reads at 4k = 27 GB/s against a ~50 GB/s box. Two
+  workers on the same weight rows with different token halves would halve DRAM
+  traffic through L3 sharing; the tile route is closed (above).
+- Decode: KV cache is f32; an f16 cache halves the 530 MB/token attention read.

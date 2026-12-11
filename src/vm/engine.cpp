@@ -350,10 +350,11 @@ bool int8_family(TensorType t) {
 
 bool batch_has_worker(TensorType t) {
     switch (t) {
+        // Only types with a proven batched-vs-GEMV run. PTQ1_0 and Q1_0 have
+        // worker cases but no file in the set exercises them, so they stay on
+        // the per-token path until one does.
         case TensorType::Q8_0:
         case TensorType::Q4_K:
-        case TensorType::PTQ1_0:
-        case TensorType::Q1_0:
         case TensorType::Q4_0:
         case TensorType::Q4_1:
         case TensorType::Q5_0:
@@ -589,9 +590,13 @@ void attn_task(void* raw, u32 h, u32 worker) {
     f32* vb = c->vbuf + static_cast<u64>(worker) * c->hd;
     const u32 n = c->pos + 1;
     const u32 t0 = (c->swa && n > c->swa) ? (n - c->swa) : 0;  // SWA window start
+    const u64 khd = static_cast<u64>(kvh) * c->hd;
     for (u32 t = t0; t < n; ++t) {
-        c->kv->load_k(c->kv_slot, t, kvh, kb);
-        sc[t] = kern::dot_f32(qh, kb, c->hd) * c->scale;
+        // Uncompressed caches hand out the row itself: no copy per key.
+        const f32* kr = c->kv->k(c->kv_slot, t);
+        if (kr) kr += khd;
+        else { c->kv->load_k(c->kv_slot, t, kvh, kb); kr = kb; }
+        sc[t] = kern::dot_f32(qh, kr, c->hd) * c->scale;
     }
     // Attention sinks: append the per-head sink logit as an extra always-present
     // element in the softmax denominator (it has no value, so contributes 0 to
@@ -603,8 +608,11 @@ void attn_task(void* raw, u32 h, u32 worker) {
     for (u32 i = 0; i < c->hd; ++i) oh[i] = 0.0f;
     for (u32 t = t0; t < n; ++t) {
         const f32 w = sc[t];
-        c->kv->load_v(c->kv_slot, t, kvh, vb);
-        for (u32 i = 0; i < c->hd; ++i) oh[i] += w * vb[i];
+        if (w == 0.0f) continue;
+        const f32* vr = c->kv->v(c->kv_slot, t);
+        if (vr) vr += khd;
+        else { c->kv->load_v(c->kv_slot, t, kvh, vb); vr = vb; }
+        for (u32 i = 0; i < c->hd; ++i) oh[i] += w * vr[i];
     }
 }
 
@@ -670,6 +678,122 @@ void attn_batch_task(void* raw, u32 idx, u32 worker) {
             f32* oh = c->battn + static_cast<u64>(t) * c->q_dim + static_cast<u64>(h) * c->hd;
             for (u32 i = 0; i < c->hd; ++i) oh[i] += w * vb[i];
         }
+    }
+}
+
+// Blocked prefill attention with an online softmax. One task owns a block of
+// query tokens for one KV head. attn_batch_task reads every K/V row once per
+// query token; here a row is read once per block, so the KV bytes and (on a
+// compressed cache) the dequant calls both fall by the block size. That
+// re-read was the dominant cost of a long-prompt prefill.
+// Attention wall-clock probe: MOKSHA_ATTN_PROF=1 prints the total time spent in
+// the attention dispatches when the process exits. Diagnostic only.
+struct AttnProf {
+    double t_pre = 0.0, t_dec = 0.0;
+    unsigned long long n_pre = 0, n_dec = 0;
+    ~AttnProf() {
+        if (!std::getenv("MOKSHA_ATTN_PROF")) return;
+        std::fprintf(stderr, "attn prof: prefill %.3f s in %llu calls, decode %.3f s in %llu calls\n",
+                     t_pre, n_pre, t_dec, n_dec);
+    }
+};
+AttnProf g_attn_prof;
+
+struct BlockAttnCtx {
+    const f32* bq = nullptr;
+    f32* battn = nullptr;
+    const KvCache* kv = nullptr;
+    u32 kv_slot = 0, pos0 = 0, nt = 0, blk = 8, kc = 64;
+    const f32* sinks = nullptr;
+    u32 n_head = 0, n_head_kv = 0, hd = 0, n_ctx = 0, swa = 0, q_dim = 0;
+    f32 scale = 1.0f;
+};
+
+void attn_block_task(void* raw, u32 idx, u32) {
+    BlockAttnCtx* c = static_cast<BlockAttnCtx*>(raw);
+    const u32 nkv = c->n_head_kv ? c->n_head_kv : c->n_head;
+    const u32 rep = c->n_head / nkv;
+    const u32 kvh = idx % nkv;
+    const u32 tq0 = (idx / nkv) * c->blk;
+    if (tq0 >= c->nt) return;
+    const u32 tn = std::min(c->blk, c->nt - tq0);
+    const u32 hd = c->hd, kc = c->kc;
+    const u32 R = tn * rep;  // one row per (token, query head in this kv group)
+    if (R == 0 || R > 64 || hd > 256) return;
+    const u64 row_stride = static_cast<u64>(nkv) * hd;
+    thread_local std::vector<f32> scratch;
+    const u64 need = static_cast<u64>(R) * (hd + kc) + static_cast<u64>(kc) * hd;
+    if (scratch.size() < need) scratch.resize(need);
+    f32* acc = scratch.data();
+    f32* sc = acc + static_cast<u64>(R) * hd;
+    f32* kbuf = sc + static_cast<u64>(R) * kc;
+    f32 mx[64], ls[64];
+    for (u32 r = 0; r < R; ++r) {
+        mx[r] = c->sinks ? c->sinks[kvh * rep + r % rep] : -INFINITY;
+        ls[r] = c->sinks ? 1.0f : 0.0f;
+        f32* a = acc + static_cast<u64>(r) * hd;
+        for (u32 i = 0; i < hd; ++i) a[i] = 0.0f;
+    }
+    const u32 nlast = c->pos0 + tq0 + tn;  // keys 0 .. nlast-1 exist
+    const u32 k0 = (c->swa && nlast > c->swa) ? (nlast - c->swa) : 0;
+    for (u32 ks = k0; ks < nlast; ks += kc) {
+        const u32 ke = std::min(nlast, ks + kc);
+        const f32* kraw = c->kv->k(c->kv_slot, ks);
+        const f32* vraw = c->kv->v(c->kv_slot, ks);
+        if (!kraw) {
+            for (u32 k = ks; k < ke; ++k)
+                c->kv->load_k(c->kv_slot, k, kvh, kbuf + static_cast<u64>(k - ks) * hd);
+        }
+        // Scores: each K row serves every query row that can see it.
+        for (u32 k = ks; k < ke; ++k) {
+            const f32* kr = kraw ? kraw + static_cast<u64>(k - ks) * row_stride +
+                                       static_cast<u64>(kvh) * hd
+                                 : kbuf + static_cast<u64>(k - ks) * hd;
+            for (u32 r = 0; r < R; ++r) {
+                const u32 t = r / rep;
+                if (k >= c->pos0 + tq0 + t + 1) continue;
+                const u32 h = kvh * rep + r % rep;
+                const f32* q = c->bq + static_cast<u64>(tq0 + t) * c->q_dim +
+                               static_cast<u64>(h) * hd;
+                sc[static_cast<u64>(r) * kc + (k - ks)] = kern::dot_f32(q, kr, hd) * c->scale;
+            }
+        }
+        for (u32 r = 0; r < R; ++r) {
+            const u32 t = r / rep;
+            const u32 ke_r = std::min(ke, c->pos0 + tq0 + t + 1);
+            if (ke_r <= ks) continue;
+            f32* sr = sc + static_cast<u64>(r) * kc;
+            f32 m = mx[r];
+            for (u32 k = ks; k < ke_r; ++k) m = std::max(m, sr[k - ks]);
+            const f32 corr = (mx[r] == -INFINITY) ? 0.0f : std::exp(mx[r] - m);
+            f32* a = acc + static_cast<u64>(r) * hd;
+            if (corr != 1.0f)
+                for (u32 i = 0; i < hd; ++i) a[i] *= corr;
+            f32 l = ls[r] * corr;
+            kern::exp_neg_inplace(sr, ke_r - ks);
+            for (u32 k = ks; k < ke_r; ++k) {
+                const f32 p = sr[k - ks];
+                l += p;
+                const f32* vrow = vraw ? vraw + static_cast<u64>(k - ks) * row_stride +
+                                             static_cast<u64>(kvh) * hd
+                                       : nullptr;
+                if (!vrow) {
+                    c->kv->load_v(c->kv_slot, k, kvh, kbuf);
+                    vrow = kbuf;
+                }
+                for (u32 i = 0; i < hd; ++i) a[i] += p * vrow[i];
+            }
+            mx[r] = m;
+            ls[r] = l;
+        }
+    }
+    for (u32 r = 0; r < R; ++r) {
+        const u32 t = r / rep;
+        const u32 h = kvh * rep + r % rep;
+        f32* o = c->battn + static_cast<u64>(tq0 + t) * c->q_dim + static_cast<u64>(h) * hd;
+        const f32 inv = ls[r] > 0.0f ? 1.0f / ls[r] : 0.0f;
+        const f32* a = acc + static_cast<u64>(r) * hd;
+        for (u32 i = 0; i < hd; ++i) o[i] = a[i] * inv;
     }
 }
 
@@ -5426,7 +5550,37 @@ void Engine::attention_batch(u32 kv_slot, u32 pos0, u32 nt, const f32* sinks) {
     c.scale = 1.0f / std::sqrt(static_cast<f32>(cfg_.n_head_dim));
     c.q_dim = q_dim_;
     const u32 nkv = cfg_.n_head_kv ? cfg_.n_head_kv : cfg_.n_head;
+    const bool attn_prof = std::getenv("MOKSHA_ATTN_PROF") != nullptr;
+    const double attn_t0 = attn_prof ? now_s() : 0.0;
+    // Long prompts take the blocked kernel: one task per (query block, kv head)
+    // keeps each K/V row in cache for the whole block instead of re-reading it
+    // for every token.
+    const u32 rep = nkv ? cfg_.n_head / nkv : 1;
+    if (nt >= 32 && cfg_.n_head_dim <= 256 && rep >= 1) {
+        BlockAttnCtx bc;
+        bc.bq = bq_;
+        bc.battn = battn_;
+        bc.kv = &kv_;
+        bc.kv_slot = kv_slot;
+        bc.pos0 = pos0;
+        bc.nt = nt;
+        bc.blk = std::max(1u, 32u / (rep ? rep : 1));
+        bc.kc = 64;
+        bc.sinks = sinks;
+        bc.n_head = cfg_.n_head;
+        bc.n_head_kv = cfg_.n_head_kv;
+        bc.hd = cfg_.n_head_dim;
+        bc.n_ctx = n_ctx_;
+        bc.swa = cfg_.n_swa;
+        bc.q_dim = q_dim_;
+        bc.scale = 1.0f / std::sqrt(static_cast<f32>(cfg_.n_head_dim));
+        const u32 blocks = (nt + bc.blk - 1) / bc.blk;
+        pool_.run(attn_block_task, &bc, blocks * nkv);
+        if (attn_prof) { g_attn_prof.t_pre += now_s() - attn_t0; ++g_attn_prof.n_pre; }
+        return;
+    }
     pool_.run(attn_batch_task, &c, nt * nkv);
+    if (attn_prof) { g_attn_prof.t_pre += now_s() - attn_t0; ++g_attn_prof.n_pre; }
 }
 
 // Qwen3.5 has recurrent DeltaNet layers, so attention state must advance in

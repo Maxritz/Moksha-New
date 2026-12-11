@@ -1861,6 +1861,33 @@ MOKSHA_BOX void rmsnorm(f32* out, const f32* x, const f32* w, u32 n, f32 eps) {
     for (; i < n; ++i) out[i] = x[i] * sc[0] * w[i];
 }
 
+MOKSHA_BOX inline __m256 exp_neg8(__m256 x) {
+    x = _mm256_max_ps(x, _mm256_set1_ps(-87.33654f));
+    const __m256 n = _mm256_round_ps(_mm256_mul_ps(x, _mm256_set1_ps(1.4426950408889634f)),
+                                     _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
+    const __m256 f = _mm256_fnmadd_ps(n, _mm256_set1_ps(0.6931471805599453f), x);
+    __m256 p = _mm256_set1_ps(1.0f / 720.0f);
+    p = _mm256_fmadd_ps(p, f, _mm256_set1_ps(1.0f / 120.0f));
+    p = _mm256_fmadd_ps(p, f, _mm256_set1_ps(1.0f / 24.0f));
+    p = _mm256_fmadd_ps(p, f, _mm256_set1_ps(1.0f / 6.0f));
+    p = _mm256_fmadd_ps(p, f, _mm256_set1_ps(0.5f));
+    p = _mm256_fmadd_ps(p, f, _mm256_set1_ps(1.0f));
+    p = _mm256_fmadd_ps(p, f, _mm256_set1_ps(1.0f));
+    const __m256i e = _mm256_add_epi32(_mm256_slli_epi32(_mm256_cvtps_epi32(n), 23),
+                                       _mm256_set1_epi32(127 << 23));
+    return _mm256_mul_ps(p, _mm256_castsi256_ps(e));
+}
+
+MOKSHA_BOX void exp_neg_inplace(f32* x, u32 n) {
+    if (scalar_math()) {
+        for (u32 i = 0; i < n; ++i) x[i] = std::exp(x[i]);
+        return;
+    }
+    u32 i = 0;
+    for (; i + 8 <= n; i += 8) _mm256_storeu_ps(x + i, exp_neg8(_mm256_loadu_ps(x + i)));
+    for (; i < n; ++i) x[i] = std::exp(x[i]);
+}
+
 MOKSHA_BOX void softmax_inplace(f32* x, u32 n) {
     if (scalar_math() || scalar_norm()) {
         if (!n) return; f32 mx = x[0]; for (u32 i = 1; i < n; ++i) mx = x[i] > mx ? x[i] : mx;
@@ -1871,7 +1898,10 @@ MOKSHA_BOX void softmax_inplace(f32* x, u32 n) {
     __m256 vmax = _mm256_set1_ps(-INFINITY); u32 i = 0;
     for (; i + 8 <= n; i += 8) vmax = _mm256_max_ps(vmax, _mm256_loadu_ps(x + i));
     f32 mx = hmax256(vmax); for (; i < n; ++i) mx = x[i] > mx ? x[i] : mx;
-    for (i = 0; i < n; ++i) x[i] = std::exp(x[i] - mx);
+    const __m256 vmx = _mm256_set1_ps(mx);
+    for (i = 0; i + 8 <= n; i += 8)
+        _mm256_storeu_ps(x + i, exp_neg8(_mm256_sub_ps(_mm256_loadu_ps(x + i), vmx)));
+    for (; i < n; ++i) x[i] = std::exp(x[i] - mx);
     __m256 acc = _mm256_setzero_ps();
     for (i = 0; i + 8 <= n; i += 8) acc = _mm256_add_ps(acc, _mm256_loadu_ps(x + i));
     f32 s = hsum256(acc); for (; i < n; ++i) s += x[i];
