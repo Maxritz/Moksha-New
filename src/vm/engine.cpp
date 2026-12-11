@@ -336,11 +336,18 @@ struct GemmJob {
     u64 row_bytes = 0;
     TensorType t = TensorType::Q8_0;
 
-    const kern::avx2::Q4_0Side* side = nullptr;  // [block][token] int8 side
+    const kern::avx2::Int8Side* side = nullptr;  // [block][token] int8 side
 };
 // Every tensor type the batch branch admits must have a worker case below. The
 // batch list is gated on this table, so a type can never reach the Q8_0 reader
 // and be read as another block type.
+// The legacy 4/5-bit blocks share the int8 batched kernel and the single
+// activation quantise that feeds it.
+bool int8_family(TensorType t) {
+    return t == TensorType::Q4_0 || t == TensorType::Q4_1 || t == TensorType::Q5_0 ||
+           t == TensorType::Q5_1;
+}
+
 bool batch_has_worker(TensorType t) {
     switch (t) {
         case TensorType::Q8_0:
@@ -348,6 +355,9 @@ bool batch_has_worker(TensorType t) {
         case TensorType::PTQ1_0:
         case TensorType::Q1_0:
         case TensorType::Q4_0:
+        case TensorType::Q4_1:
+        case TensorType::Q5_0:
+        case TensorType::Q5_1:
             return true;
         default:
             return false;
@@ -404,6 +414,15 @@ void gemm_task(void* raw, u32 idx, u32) {
                               nr, j->cols, j->nt, r0, j->rows);
     else if (j->t == TensorType::Q4_0)
         kern::avx2::gemm_q4_0(j->w + static_cast<u64>(r0) * j->row_bytes, j->x, j->y,
+                              nr, j->cols, j->nt, r0, j->rows, j->side);
+    else if (j->t == TensorType::Q4_1)
+        kern::avx2::gemm_q4_1(j->w + static_cast<u64>(r0) * j->row_bytes, j->x, j->y,
+                              nr, j->cols, j->nt, r0, j->rows, j->side);
+    else if (j->t == TensorType::Q5_0)
+        kern::avx2::gemm_q5_0(j->w + static_cast<u64>(r0) * j->row_bytes, j->x, j->y,
+                              nr, j->cols, j->nt, r0, j->rows, j->side);
+    else if (j->t == TensorType::Q5_1)
+        kern::avx2::gemm_q5_1(j->w + static_cast<u64>(r0) * j->row_bytes, j->x, j->y,
                               nr, j->cols, j->nt, r0, j->rows, j->side);
     else if (j->t == TensorType::Q8_0)
         kern::box::matmul_q8_0_batch_rows(j->w + static_cast<u64>(r0) * j->row_bytes, j->x, j->y,
@@ -2340,18 +2359,18 @@ void Engine::gemm(TensorType t, const void* w, const f32* x, f32* y, u32 rows, u
                  y + static_cast<u64>(i) * rows, rows, cols);
         return;
     }
-    kern::avx2::Q4_0Side q4side;
-    // MOKSHA_NO_Q4_GEMM=1 keeps Q4_0 on the per-token GEMV, so both paths can be
+    kern::avx2::Int8Side int8side;
+    // MOKSHA_NO_Q4_GEMM=1 keeps the 4/5-bit family on the per-token GEMV, so both paths can be
     // measured on the same binary.
-    const bool q4_batch = t == TensorType::Q4_0 && cols % QK == 0 && nt >= 2 &&
-                          std::getenv("MOKSHA_NO_Q4_GEMM") == nullptr;
-    if (q4_batch) {
+    const bool int8_batch = int8_family(t) && cols % QK == 0 && nt >= 2 &&
+                             std::getenv("MOKSHA_NO_Q4_GEMM") == nullptr;
+    if (int8_batch) {
         const u32 nb4 = cols / QK;
         xq4_.resize(static_cast<u64>(nt) * cols);
         xd4_.resize(static_cast<u64>(nb4) * nt);
         xs4_.resize(static_cast<u64>(nb4) * nt);
         const f64 q_t0 = now_s();
-        kern::avx2::quantize_q4_0_side(x, xq4_.data(), xd4_.data(), xs4_.data(), cols, nt);
+        kern::avx2::quantize_int8_side(x, xq4_.data(), xd4_.data(), xs4_.data(), cols, nt);
         if (std::getenv("MOKSHA_Q4_PROF")) {
             static u32 calls = 0;
             if (calls < 24) {
@@ -2361,11 +2380,14 @@ void Engine::gemm(TensorType t, const void* w, const f32* x, f32* y, u32 rows, u
             }
             ++calls;
         }
-        q4side.q = xq4_.data();
-        q4side.d = xd4_.data();
-        q4side.sx = xs4_.data();
+        int8side.q = xq4_.data();
+        int8side.d = xd4_.data();
+        int8side.sx = xs4_.data();
     }
-    if (batch_has_worker(t) && (t != TensorType::Q4_0 || q4_batch)) {
+    // MOKSHA_NO_BATCH_GEMM=1 forces every type onto the per-token GEMV while the
+    // attention path stays batched, so both matmul paths can be compared.
+    const bool batch_off = std::getenv("MOKSHA_NO_BATCH_GEMM") != nullptr;
+    if (!batch_off && batch_has_worker(t) && (!int8_family(t) || int8_batch)) {
         const u64 row_bytes = type_row_bytes(t, cols);
         const u64 work = static_cast<u64>(rows) * cols * nt;
         if (pool_.size() <= 1 || work < (1ull << 17)) {
@@ -2383,7 +2405,13 @@ void Engine::gemm(TensorType t, const void* w, const f32* x, f32* y, u32 rows, u
             else if (t == TensorType::Q1_0)
                 kern::avx2::gemm_q1_0(w, x, y, rows, cols, nt, 0, rows);
             else if (t == TensorType::Q4_0)
-                kern::avx2::gemm_q4_0(w, x, y, rows, cols, nt, 0, rows, &q4side);
+                kern::avx2::gemm_q4_0(w, x, y, rows, cols, nt, 0, rows, &int8side);
+            else if (t == TensorType::Q4_1)
+                kern::avx2::gemm_q4_1(w, x, y, rows, cols, nt, 0, rows, &int8side);
+            else if (t == TensorType::Q5_0)
+                kern::avx2::gemm_q5_0(w, x, y, rows, cols, nt, 0, rows, &int8side);
+            else if (t == TensorType::Q5_1)
+                kern::avx2::gemm_q5_1(w, x, y, rows, cols, nt, 0, rows, &int8side);
             else if (t == TensorType::Q8_0)
                 kern::box::matmul_q8_0_batch(w, x, y, rows, cols, nt);
             else {
@@ -2403,7 +2431,7 @@ void Engine::gemm(TensorType t, const void* w, const f32* x, f32* y, u32 rows, u
         job.nt = nt;
         job.row_bytes = row_bytes;
         job.t = t;
-        if (q4_batch) job.side = &q4side;
+        if (int8_batch) job.side = &int8side;
         const u32 want = pool_.size() * 4;
         job.chunk = std::max<u32>(1, (rows + want - 1) / want);
         const u32 tasks = (rows + job.chunk - 1) / job.chunk;
@@ -2664,6 +2692,15 @@ void Engine::residual_add(f32* branch, u32 n) {
         return;
     }
     for (u32 i = 0; i < n; ++i) x_[i] += s * branch[i];
+}
+
+// Token embedding into `dst`, with the granite embedding scale (12x) applied.
+// A no-op for every other family, whose scale is 1.0.
+void Engine::embed_row(u32 token, f32* dst) {
+    const u8* row =
+        static_cast<const u8*>(tok_embd_.p) + static_cast<u64>(token) * tok_embd_.row_bytes();
+    kern::dequant_row(tok_embd_.t, row, dst, cfg_.n_embd);
+    if (cfg_.granite_embed_scale != 1.0f) kern::vec_scale(dst, cfg_.granite_embed_scale, cfg_.n_embd);
 }
 
 void Engine::logit_scale_apply() {
@@ -3281,7 +3318,7 @@ bool Engine::self_check_moe_layer_major(const u32* ids, u32 n, char* err, u64 er
     for (u32 t = 0; t < n; ++t) {
         const u8* row = static_cast<const u8*>(tok_embd_.p) +
                         static_cast<u64>(ids[t]) * tok_embd_.row_bytes();
-        kern::dequant_row(tok_embd_.t, row, x_ + static_cast<u64>(t) * eN, eN);
+        embed_row(ids[t], x_ + static_cast<u64>(t) * eN);
     }
     for (u32 l = 0; l < first; ++l) {
         if (!run_layer_chunk(l, l, x_, n, 0)) return fail("a leading dense layer declined");
@@ -3722,7 +3759,7 @@ bool Engine::forward_mla(u32 token, u32 pos) {
     const u32 nope = cfg_.head_k - cfg_.n_rot;
     const u32 hk = cfg_.head_k, hvv = cfg_.head_v, kr = cfg_.n_rot, kl = cfg_.kv_lora;
     const u8* row = static_cast<const u8*>(tok_embd_.p) + static_cast<u64>(token) * tok_embd_.row_bytes();
-    kern::dequant_row(tok_embd_.t, row, x_, cfg_.n_embd);
+    embed_row(token, x_);
 
     auto run_layer = [&](u32 l, u32 kv_slot) -> bool {
         Layer& L = layers_[l];
@@ -4202,6 +4239,7 @@ bool Engine::forward_qwen35(u32 token, u32 pos) {
     if (want_logits_) {
         const f64 head_t = trace_on() ? now_s() : 0.0;
         gemv(out_w_.t, out_w_.p, xb_, logits_, cfg_.n_vocab, cfg_.n_embd);
+        logit_scale_apply();
         if (trace_on()) { trace_stage(prefilling_).output_head += now_s() - head_t; ++trace_stage(prefilling_).output_calls; }
     }
     ++stats_.tokens;
@@ -4276,7 +4314,7 @@ void Engine::mamba2_layer(u32 l) {
 bool Engine::forward_nemotron_h(u32 token, u32 pos) {
     if (token >= cfg_.n_vocab || pos >= n_ctx_) return false;
     const u8* row = static_cast<const u8*>(tok_embd_.p) + (u64)token * tok_embd_.row_bytes();
-    kern::dequant_row(tok_embd_.t, row, x_, cfg_.n_embd);
+    embed_row(token, x_);
     const u32 hd = cfg_.n_head_dim;
 
     for (u32 l = 0; l < cfg_.n_layer; ++l) {
@@ -4304,6 +4342,7 @@ bool Engine::forward_nemotron_h(u32 token, u32 pos) {
     }
     kern::rmsnorm(xb_, x_, out_norm_, cfg_.n_embd, cfg_.rms_eps);
     if (want_logits_) gemv(out_w_.t, out_w_.p, xb_, logits_, cfg_.n_vocab, cfg_.n_embd);
+        logit_scale_apply();
     ++stats_.tokens;
     ++pos_;
     return true;
@@ -5406,7 +5445,7 @@ bool Engine::forward_qwen35_batch(const u32* ids, u32 nt, u32 pos0) {
         const u8* row = static_cast<const u8*>(tok_embd_.p) +
                         static_cast<u64>(ids[t]) * tok_embd_.row_bytes();
         f32* xt = bx_ + static_cast<u64>(t) * cfg_.n_embd;
-        kern::dequant_row(tok_embd_.t, row, xt, cfg_.n_embd);
+        embed_row(ids[t], xt);
         if (has_hadamard_) fwht_inverse(xt, cfg_.n_embd);
         dump_node(pos0 + t, 0, "embd", xt, cfg_.n_embd);
     }
@@ -5574,6 +5613,7 @@ bool Engine::forward_qwen35_batch(const u32* ids, u32 nt, u32 pos0) {
     if (want_logits_) {
         const f64 head_t = trace_on() ? now_s() : 0.0;
         gemv(out_w_.t, out_w_.p, xb_, logits_, cfg_.n_vocab, cfg_.n_embd);
+        logit_scale_apply();
         if (trace_on()) { trace_stage(prefilling_).output_head += now_s() - head_t; ++trace_stage(prefilling_).output_calls; }
     }
     stats_.tokens += nt;
@@ -5666,7 +5706,7 @@ bool Engine::forward_batch(const u32* ids, u32 nt, u32 pos0) {
     for (u32 t = 0; t < nt; ++t) {
         const u8* row = static_cast<const u8*>(tok_embd_.p) +
                         static_cast<u64>(ids[t]) * tok_embd_.row_bytes();
-        kern::dequant_row(tok_embd_.t, row, x_ + static_cast<u64>(t) * cfg_.n_embd, cfg_.n_embd);
+        embed_row(ids[t], x_ + static_cast<u64>(t) * cfg_.n_embd);
     }
 
     auto run_layer = [&](u32 l, u32 kv_slot) -> bool {
@@ -5764,7 +5804,7 @@ bool Engine::prefill_layered(const u32* ids, u32 n, char* err, u64 err_len) {
     for (u32 t = 0; t < n; ++t) {
         const u8* row = static_cast<const u8*>(tok_embd_.p) +
                         static_cast<u64>(ids[t]) * tok_embd_.row_bytes();
-        kern::dequant_row(tok_embd_.t, row, lay_rows_.data() + static_cast<u64>(t) * eN, eN);
+        embed_row(ids[t], lay_rows_.data() + static_cast<u64>(t) * eN);
     }
     for (u32 l = 0; l < cfg_.n_layer; ++l) {
         const bool routed = !layers_[l].has_dense_ffn;
@@ -5827,7 +5867,7 @@ bool Engine::forward(u32 token, u32 pos) {
 
     const u8* row =
         static_cast<const u8*>(tok_embd_.p) + static_cast<u64>(token) * tok_embd_.row_bytes();
-    kern::dequant_row(tok_embd_.t, row, x_, cfg_.n_embd);
+    embed_row(token, x_);
 
     // One layer pass. `kv_slot` picks the KV row: a looped span keeps one row
     // per (layer, pass), so a repeated layer attends to the keys that pass
@@ -5891,6 +5931,7 @@ bool Engine::forward(u32 token, u32 pos) {
 
     kern::rmsnorm(xb_, x_, out_norm_, cfg_.n_embd, cfg_.rms_eps);
     if (want_logits_) gemv(out_w_.t, out_w_.p, xb_, logits_, cfg_.n_vocab, cfg_.n_embd);
+        logit_scale_apply();
     ++stats_.tokens;
     ++pos_;
     return true;

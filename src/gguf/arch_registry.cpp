@@ -45,7 +45,7 @@ const ArchRequirement kNeeds[] = {
     {"gemma3", "the Gemma 3 block layout"},
     {"phi3", "the Phi-3 block layout (needs the qwen4 pre-tokenizer with ignore_merges)"},
     {"starcoder2", "the StarCoder2 block layout"},
-    {"granite", "the Granite graph (scales, residual and NORM rope are in; layer-wise logits still differ from the reference)"},
+    {"granite", "the Granite 4.1 graph: the four scales are in (embedding x12, residual x0.22, attention 1/64, logits /10) and the text is fluent, but the hidden state still diverges before the head: the first token after \"What is the capital of France? Answer:\" is \". The problem is\" instead of \" Paris\""},
     {"laguna", "the Laguna block layout"},
     {"spark2_5", "the Spark 2.5 block layout"},
     {"dflash", "the DFlash block layout"},

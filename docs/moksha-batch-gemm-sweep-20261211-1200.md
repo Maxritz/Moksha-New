@@ -1,74 +1,147 @@
-# Batched prefill: int8 Q4_0 GEMM, worker guard, and the family sweep (2026-12-11)
+# Batched prefill: 4/5-bit workers, equivalence evidence and the family sweep
+
+Supersedes the Q4_0-only note. Everything below is measured on this machine
+(Ryzen 9 5900XT, 16 threads, release build) unless it says otherwise.
 
 ## What changed
 
-1. `gemm_q4_0` now runs an int8 dot with a **block-major activation side**:
-   `d[b][t]` and `sx[b][t]` instead of `d[t][b]`. The tile of eight tokens loads
-   one run of scales and sums per weight block. The old stride form cost an L1
-   miss per token per block and made the kernel slower than the GEMV.
-2. `quantize_side` is vectorised. The scalar form used `std::lround` per value
-   and cost 11-42 ms per `gemm()` call; the AVX2 form costs 0.15-0.23 ms. That
-   quantise, not the dot, was the reason the first int8 GEMM lost.
-3. The batch list is gated on `batch_has_worker()`. A type that is not in the
-   table cannot enter the batch branch, and both worker switches end in
-   `abort()` with `no ... worker for tensor type N` instead of falling through
-   to the Q8_0 reader. Tested by forcing Q5_0 into the list: it printed
-   `gemm_task: no batched worker for tensor type 6` and stopped.
-4. `MOKSHA_NO_Q4_GEMM=1` keeps Q4_0 on the per-token GEMV so both paths run on
-   the same binary. `MOKSHA_Q4_PROF=1` prints the per-call quantise time.
+1. One templated batched kernel (`gemm_kind<WKind>`) serves Q4_0, Q4_1, Q5_0 and
+   Q5_1. It keeps the block-major activation side (`d[b][t]`, `sx[b][t]`), the
+   8-token tile and the single activation quantise per `gemm()` call, and adds
+   the proper 5-bit unpack: low nibble plus the `qh` high-bit plane, expanded
+   with a 256-entry 64-bit table (four loads per block instead of 32 shifts).
+2. The value each block carries is a compile-time constant of the template:
+   | type | value | correction in the kernel |
+   |---|---|---|
+   | Q4_0 | nib*d - 8d | `-8*d*dx*sum(x)` |
+   | Q4_1 | nib*d + m | `+m*dx*sum(x)` |
+   | Q5_0 | q5*d - 16d | `-16*d*dx*sum(x)` |
+   | Q5_1 | q5*d + m | `+m*dx*sum(x)` |
+3. `batch_has_worker()` lists five types: Q8_0, Q4_K, PTQ1_0, Q1_0 and the whole
+   4/5-bit family. The batch branch is gated on it, and both worker switches end
+   in `abort()` naming the tensor type. Tested by deleting the Q5_1 task case:
+   a q5_1 run stops with `gemm_task: no batched worker for tensor type 7`
+   (7 = Q5_1) instead of reading Q5_1 blocks as Q8_0. Case restored afterwards.
+4. `MOKSHA_NO_Q4_GEMM=1` forces the 4/5-bit family onto the per-token GEMV.
+   `MOKSHA_NO_BATCH_GEMM=1` forces every type onto it while attention stays
+   batched. Both measure the other path on the same binary.
 
-## Llama-3.2-1B q4_0, pp4096, 16 threads, context 4200
+## Equivalence per family
 
-| path | prefill tok/s | decode tok/s | text |
+Kernel level (`test_q4_0_gemm`, random blocks with random high bits, nt = 5 and
+13, not a multiple of the tile): worst error as a fraction of the largest output.
+
+| type | rows | cols | nt | max abs / scale |
+|---|---|---|---|---|
+| Q4_0 | 7 | 512 | 5 | 0.00448 |
+| Q4_1 | 7 | 512 | 5 | 0.00480 |
+| Q5_0 | 9 | 512 | 13 | 0.00014 |
+| Q5_1 | 9 | 512 | 13 | 0.00023 |
+
+Text level, same prompt, `--temp 0`, 14 tokens, batch on vs forced per-token:
+
+| type | prompt A ("The capital of France is") | prompt B ("The quick brown fox…") | coherent |
 |---|---|---|---|
-| batched int8 GEMM (now) | **99.48** | 19.20 | "The capital of France is Paris. Paris is a city located in the country of France. It" |
-| per-token GEMV (`MOKSHA_NO_Q4_GEMM=1`) | 94.46 | 19.23 | identical text |
-| per-token baseline before this work | 82.75 | 17.28 | same text |
+| Q4_0 | identical | identical | yes |
+| Q4_1 | identical | — | yes |
+| Q5_0 | differ (see below) | differ ("answer" vs "solution") | yes, both |
+| Q5_1 | identical | — | yes |
+| Q8_0 (Tiny-Moe) | identical | — | yes |
 
-The batched and per-token runs produce byte-identical output at `--temp 0`.
+**Q5_0 divergence, named.** Both paths quantise the activation to the same int8
+blocks (32 values, `d = max/127`); the only difference is the order of the f32
+additions over the blocks. Greedy decoding then picks different near-tie tokens:
+on prompt A the batched path says "…Paris. The Eiffel Tower is located in Paris.
+The Louvre Museum is also located in Paris…" while the per-token GEMV repeats
+"The capital of France is Paris." four times. Both are fluent. Q5_0 stays on the
+batch list because the kernel is proven against the GEMV at 1.4e-4 of scale and
+the output is coherent; `MOKSHA_NO_Q4_GEMM=1` gives the per-token text.
 
-Profile at pp4096: `batch gemm=14.7 s, attn=25.3 s`. The GEMM is no longer the
-wall; attention is.
+## pp512, 512 prompt tokens, 8 decode steps (llama.cpp: -p 512 -n 32)
 
-## Family sweep, 512 prompt tokens, 8 decode steps, 16 threads
-
-llama.cpp is `llama-bench -m <same file> -p 512 -n 32 -t 16 -r 1`, build b13146.
-
-| file | family | MOKSHA prefill | MOKSHA decode | llama.cpp prefill | llama.cpp decode | coherence |
+| file | type | batched pp | per-token pp | llama.cpp pp | batched / per-token | batched / llama |
 |---|---|---|---|---|---|---|
-| Llama-3.2-1B q4_0 | Q4_0 | 209.98 | 33.19 | 508.44 | 56.07 | "…Paris. Paris is a city located in…" |
-| Llama-3.2-1B q4_1 | Q4_1 | 172.75 | 31.58 | 282.97 | 49.21 | "…Paris. The Eiffel Tower is" |
-| Llama-3.2-1B q5_0 | Q5_0 | 77.89 | 29.25 | 220.24 | 46.20 | "…Paris." |
-| Llama-3.2-1B q5_1 | Q5_1 | 76.29 | 27.64 | 227.26 | 41.91 | "…Paris. The Eiffel Tower is" |
-| Tiny-Moe Q8_0 | Q8_0 | 581.75 | 176.64 | 2128.11 | 286.75 | "…is a place where the sun's r" |
-| TinyLLama-4x1.1B-MoE Q2_K | Q2_K (MoE) | 41.72 | 27.66 | 313.54 | 54.52 | "…Paris, France." |
-| Ternary-Bonsai-2-2B Q2_0 | PQ2_0 | 76.19 | 26.37 | not supported | — | "…Paris. The capital of Spain is Madrid" |
+| 1B q4_0 | Q4_0 | 210.37 | 182.60 | 508.44 | 1.15x | 0.41x |
+| 1B q4_1 | Q4_1 | 190.97 | 174.07 | 282.97 | 1.10x | 0.67x |
+| 1B q5_0 | Q5_0 | 200.23 | 78.10 | 220.24 | 2.56x | 0.91x |
+| 1B q5_1 | Q5_1 | 192.25 | 76.12 | 227.26 | 2.53x | 0.85x |
+| Tiny-Moe Q8_0 | Q8_0 | 529.42 | 549.28 | 2128.11 | 0.96x | 0.25x |
 
-Decode is 8 steps here and 32 in `llama-bench`, so the decode columns are not
-like for like; the prefill columns are.
+Decode, same runs (MOKSHA 8 steps, llama.cpp tg32):
 
-## Batched worker coverage
+| file | batched tg | per-token tg | llama.cpp tg |
+|---|---|---|---|
+| 1B q4_0 | 33.05 | 33.07 | 56.07 |
+| 1B q4_1 | 31.53 | 31.69 | 49.21 |
+| 1B q5_0 | 29.29 | 29.40 | 46.20 |
+| 1B q5_1 | 27.70 | 27.51 | 41.91 |
+| Tiny-Moe Q8_0 | 176.42 | 173.51 | 286.75 |
 
-| type | batched worker | note |
-|---|---|---|
-| Q8_0 | `matmul_q8_0_batch_rows` | |
-| Q4_K | `matmul_q4_K_batch_rows` | |
-| PTQ1_0 | `gemm_ptq1_0*` | |
-| Q1_0 | `gemm_q1_0` | |
-| Q4_0 | `gemm_q4_0` (int8, 8-token tile) | needs `cols % 32 == 0`, `nt >= 2` |
-| all others | none, and now gated out | per-token GEMV |
+The Tiny-Moe Q8_0 file is a very small toy model; at that size the batch path's
+setup costs more than it saves, so it is not a win there. It is still correct.
 
-## Refusals
+## pp4096, context 4200, 16 threads
 
-`Huihui-granite-4.1-3b-abliterated.Q8_0` still refuses at load with the named
-reason: `arch: 'granite' needs the Granite graph (scales, residual and NORM rope
-are in; layer-wise logits still differ from the reference)`. It is a load-time
-graph gap, not a quant or batch gap, and it is not on the batch list.
+| file | batched pp | per-token pp | batched tg | per-token tg |
+|---|---|---|---|---|
+| 1B q4_0 | 91.98 | 82.38 | 17.71 | 17.50 |
+| 1B q5_0 | 88.88 | 49.96 | 16.01 | 15.88 |
 
-## Headroom
+At 4k the wall is attention, not the matmul: profile shows `batch gemm=14.7 s,
+attn=25.3 s` of 41.2 s.
 
-- Attention is 25.3 s of the 41.2 s prefill at pp4096 (21 GFLOP/s). Prefill
-  cannot approach llama.cpp's 400 tok/s at 4k until that kernel is tiled.
-- GEMM: 14.7 s for about 8.2 TFLOP is 560 GFLOP/s against llama.cpp's ~1 TFLOP/s.
-- q5_0/q5_1 have no batched worker and run at 77 tok/s; llama.cpp gets 220.
-- Decode stuck near 19-33 tok/s against llama.cpp's 42-56.
+## Families with a worker but no file in this set
+
+Q4_K, Q1_0 and PTQ1_0 have worker cases and are gated like the rest. The local
+model set has no dense Q4_K, Q1_0 or PTQ1_0 file, so they have no batched-vs-GEMV
+text run here. Q4_K appears only inside the 19.6 GB Whittle Mixture file, whose
+tensors are mostly Q5_K.
+
+## Granite: two real bugs fixed, still not coherent
+
+Found and fixed this pass:
+
+1. The Granite embedding scale (x12) was applied only in `forward_qwen35`.
+   Granite 4.1 is a dense llama-style block, so it runs `Engine::forward`, where
+   the scale was missing. All token-embedding sites now go through
+   `Engine::embed_row`, which applies `granite_embed_scale` (a no-op for every
+   other family).
+2. The logit scale (/10) was applied only on the deepseek and qwen35 heads. The
+   four generic heads now call `logit_scale_apply()` too (also a no-op
+   elsewhere).
+
+Result: granite loads and writes fluent text instead of glyph soup, but the text
+answers the wrong question. Measured divergence: after
+`Question: What is the capital of France? Answer:` the first token is ` 3`
+(greedy 24-token run continues `3. **Implement a simple user interface** -
+Create a basic GUI…`), where the correct first token is ` Paris`. Swapping the
+rope pairing to NEOX does not change the outcome (`. The problem is that the
+given function is defined by the formula: 2x^2`), so the remaining divergence is
+in the layer stack, not the rope pairing or the four scales.
+
+Decision: granite is **not** in the supported set. It sits in the refusal table
+with that measured divergence, and the load error names it:
+`arch: 'granite' needs the Granite 4.1 graph: the four scales are in … the first
+token after "What is the capital of France? Answer:" is ". The problem is"
+instead of " Paris"`.
+
+## Granite follow-up (the missing op)
+
+Granite 4.1 3B has 40 layers, 40 heads and 8 KV heads, `head_dim` 64, ffn 8192,
+rope theta 1e7, no biases, no experts, no SSM tensors. Since the scales and the
+dense block both match, the next thing to check is the attention composition:
+whether `attention.scale` belongs to the QK product only (softmax scale) or also
+to the output, and whether the final norm is applied before or after the
+residual scale on the last layer. That needs a logit dump against a reference
+build, which is the next step.
+
+## Headroom after this sweep
+
+- Attention at 4k: 25.3 s of the 41.2 s prefill at 8.5 GFLOP/s of useful work.
+  Both q4_0 and q5_0 prefill are limited by it, not by the GEMM.
+- GEMM: 560 GFLOP/s against llama.cpp's ~1 TFLOP/s.
+- Q5_0/Q5_1 now beat their own per-token path by 2.5x at pp512 and land within
+  1.5x of llama.cpp (0.91x and 0.85x).
+- Q4_0/Q4_1 are 0.41x and 0.67x of llama.cpp at pp512: their tile is 8 tokens,
+  llama.cpp's int8 GEMM tile is wider, and the head/attention mix still differs.
+- Decode: 17-33 tok/s against llama.cpp's 42-56. Unchanged by this pass.

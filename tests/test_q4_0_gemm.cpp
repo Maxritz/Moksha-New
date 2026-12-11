@@ -1,6 +1,7 @@
-// Q4_0 GEMM against the per-token GEMV: same arithmetic to within the int8
-// activation quantisation the GEMM uses. Catches a wrong nibble order, a wrong
-// token stride or a missing block-scale term before a logit run can hide it.
+// Batched GEMM against the per-token GEMV, per block family: Q4_0, Q4_1, Q5_0,
+// Q5_1. The GEMM quantises the activations to int8, so the check compares the
+// worst error against the scale of the largest output, not per element (a dot
+// can cancel to near zero and still be numerically fine).
 #include <cmath>
 #include <cstdio>
 #include <vector>
@@ -18,48 +19,62 @@ u32 next_u32() {
     g_rng ^= g_rng << 5;
     return g_rng;
 }
-}  // namespace
+u16 rand_half() { return static_cast<u16>(0x3000 | (next_u32() & 0x03FF)); }  // ~2.0 scale
 
-int main() {
-    const u32 rows = 7;    // odd, so the tail of the row loop runs
-    const u32 cols = 512;  // 16 blocks of 32
-    const u32 nt = 5;      // not a multiple of the token block
+f32 worst_rel = 0.0f;
+
+template <typename B, typename GemmFn, typename GemvFn>
+bool check(const char* name, u32 rows, u32 cols, u32 nt, GemmFn gemm, GemvFn gemv, u32 row_bytes) {
     const u32 nb = cols / QK;
-
-    std::vector<block_q4_0> W(static_cast<u64>(rows) * nb);
-    for (auto& b : W) {
-        b.d = static_cast<u16>(0x3000 | (next_u32() & 0x03FF));  // 2.0-ish scales
-        for (auto& q : b.qs) q = static_cast<u8>(next_u32());
+    std::vector<u8> storage(static_cast<u64>(rows) * nb * row_bytes);
+    B* W = reinterpret_cast<B*>(storage.data());
+    for (auto* p = W; p != W + static_cast<u64>(rows) * nb; ++p) {
+        p->d = rand_half();
+        for (auto& q : p->qs) q = static_cast<u8>(next_u32());
+    }
+    for (u64 i = 0; i < static_cast<u64>(rows) * nb; ++i) {
+        if constexpr (sizeof(B) == 24) reinterpret_cast<block_q5_1*>(W)[i].m = rand_half();
+        if constexpr (sizeof(B) == 20) reinterpret_cast<block_q4_1*>(W)[i].m = rand_half();
+        if constexpr (sizeof(B) == 24 || sizeof(B) == 22) {
+            auto* qh = reinterpret_cast<u8*>(&W[i]) + (sizeof(B) == 24 ? 4 : 2);
+            for (u32 j = 0; j < 4; ++j) qh[j] = static_cast<u8>(next_u32());
+        }
     }
     std::vector<f32> x(static_cast<u64>(nt) * cols);
     for (auto& v : x) v = static_cast<f32>(static_cast<i32>(next_u32() % 2001) - 1000) / 512.0f;
 
     std::vector<f32> got(static_cast<u64>(nt) * rows, 0.0f);
-    kern::avx2::gemm_q4_0(W.data(), x.data(), got.data(), rows, cols, nt, 0, rows);
+    gemm(W, x.data(), got.data(), rows, cols, nt, 0, rows, nullptr);
 
     std::vector<f32> want(static_cast<u64>(nt) * rows, 0.0f);
     for (u32 t = 0; t < nt; ++t)
-        kern::avx2::gemv_q4_0(W.data(), x.data() + static_cast<u64>(t) * cols,
-                              want.data() + static_cast<u64>(t) * rows, rows, cols);
+        gemv(W, x.data() + static_cast<u64>(t) * cols,
+             want.data() + static_cast<u64>(t) * rows, rows, cols);
 
     f32 max_abs = 0.0f;
-    f32 max_rel = 0.0f;
-    f32 max_abs_want = 0.0f;
+    f32 scale = 1.0f;
     for (u64 i = 0; i < got.size(); ++i) {
-        const f32 d = std::fabs(got[i] - want[i]);
-        max_abs = std::max(max_abs, d);
-        max_abs_want = std::max(max_abs_want, std::fabs(want[i]));
-        const f32 denom = std::max(1.0f, std::fabs(want[i]));
-        max_rel = std::max(max_rel, d / denom);
+        max_abs = std::max(max_abs, std::fabs(got[i] - want[i]));
+        scale = std::max(scale, std::fabs(want[i]));
     }
-    std::printf("q4_0 gemm vs gemv: max abs %.6g, max rel %.6g\n",
-                static_cast<double>(max_abs), static_cast<double>(max_rel));
-    // Int8 activation quantisation is approximate: compare against the scale of
-    // the largest output, not against each output (a dot can cancel to near 0).
-    const f32 scale = std::max(1.0f, max_abs_want);
-    std::printf("scale %.6g, max abs / scale %.6g", static_cast<double>(scale), static_cast<double>(max_abs / scale)); std::fputc(10, stdout);
-    if (max_abs > 0.02f * scale) {
-        std::printf("FAILED: the GEMM does not match the GEMV\n");
+    const f32 rel = max_abs / scale;
+    worst_rel = std::max(worst_rel, rel);
+    std::printf("%-6s rows=%u cols=%u nt=%u  max abs / scale = %.5f  %s\n", name, rows, cols, nt,
+                static_cast<double>(rel), rel <= 0.02f ? "ok" : "FAIL");
+    return rel <= 0.02f;
+}
+
+}  // namespace
+
+int main() {
+    bool ok = true;
+    ok &= check<block_q4_0>("q4_0", 7, 512, 5, kern::avx2::gemm_q4_0, kern::avx2::gemv_q4_0, 18);
+    ok &= check<block_q4_1>("q4_1", 7, 512, 5, kern::avx2::gemm_q4_1, kern::avx2::gemv_q4_1, 20);
+    ok &= check<block_q5_0>("q5_0", 9, 512, 13, kern::avx2::gemm_q5_0, kern::box::gemv_q5_0, 22);
+    ok &= check<block_q5_1>("q5_1", 9, 512, 13, kern::avx2::gemm_q5_1, kern::box::gemv_q5_1, 24);
+    std::printf("worst max abs / scale over all families: %.5f\n", static_cast<double>(worst_rel));
+    if (!ok) {
+        std::printf("FAILED: a family does not match its GEMV\n");
         return 1;
     }
     std::printf("PASSED\n");

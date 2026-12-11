@@ -298,6 +298,7 @@ class Engine {
     void residual_add(f32* branch, u32 n);
     void gdn_group_permute(f32* x, u32 n);
     void logit_scale_apply();
+    void embed_row(u32 token, f32* dst);
     // Layer-major prefill (default; MOKSHA_PREFILL_LAYER=0 disables): the layer loop outside, the
     // chunk loop inside, so one layer's whole prompt runs before the next layer
     // starts. The routed step goes through moe_layer_major() per chunk; the
