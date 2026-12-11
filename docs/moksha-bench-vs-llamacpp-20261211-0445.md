@@ -109,3 +109,28 @@ The suite is a useful external yardstick because it fixes the prompt length
 (2048) and the generation length (128), so results are comparable across
 machines. Any future MOKSHA number should be reported at pp2048/tg128 as well
 as at 4096 so it can be placed in that table.
+
+## Q4_0 batched GEMM: tried, no gain, removed from the batch list
+
+Three forms were built and measured on Llama-3.2-1B q4_0 at pp4096, threads 16,
+context 4200:
+
+| form | prefill tok/s | output |
+|---|---|---|
+| per-token GEMV (current) | 82.75-85.00 | "Paris. Paris is a city located in the country of France" |
+| f32 4-token GEMM, serial branch | 81.80 | same text |
+| f32 4-token GEMM, worker branch | 71.44 | same text |
+| int8-dot GEMM, one quantise per call | 44.35-62.73 | same text |
+| any of the above, engine wiring bug | 98.61-102.39 | "!!!!!!!!!!" |
+
+The 102 tok/s reading was the worker branch sending Q4_0 bytes to
+`matmul_q8_0_batch_rows`: it reinterprets Q4_0 blocks as Q8_0, so it is fast and
+wrong. That path is now closed, and Q4_0 stays on the per-token GEMV until a
+GEMM beats it.
+
+`gemm_q4_0` (int8 dot, `vpmaddubsw` + `vpmaddwd`, four tokens per weight unpack)
+and `quantize_q4_0_side` are kept and checked by `test_q4_0_gemm`: the GEMM
+reproduces the GEMV to 0.45% of the output scale. It is slower than the GEMV,
+so nothing calls it. The remainders it needs: a block-major side layout
+(`d[b][t]`, `sx[b][t]`) so the four token scales load with the weights, and a
+wider tile than four tokens to pay for the nibble unpack.

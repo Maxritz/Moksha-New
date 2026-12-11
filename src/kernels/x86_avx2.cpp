@@ -12,6 +12,7 @@
 
 #include <array>
 #include <cmath>
+#include <vector>
 #include <cstring>
 
 #include "kernels/kernels.h"
@@ -695,36 +696,104 @@ MOKSHA_AVX2 void gemm_q1_0(const void* w, const f32* x, f32* y, u32 rows, u32 co
 // unpack, the int-to-float convert and the block scale multiply are done once
 // per four tokens instead of once per token. Same arithmetic as gemv_q4_0,
 // same order of accumulation per token.
+MOKSHA_AVX2 static inline i32 hsum256_i32(__m256i v) {
+    __m128i s = _mm_add_epi32(_mm256_castsi256_si128(v), _mm256_extracti128_si256(v, 1));
+    s = _mm_hadd_epi32(s, s);
+    s = _mm_hadd_epi32(s, s);
+    return _mm_cvtsi128_si32(s);
+}
+
+namespace {
+struct Q8Side {
+    std::vector<i8> q;
+    std::vector<f32> d;
+    std::vector<i32> sx;
+};
+thread_local Q8Side g_q8;
+inline void quantize_side(const f32* x, i8* q, f32* d, i32* sx, u32 cols, u32 n_tokens) {
+    const u32 nb = cols / QK;
+    for (u32 t = 0; t < n_tokens; ++t) {
+        const f32* xt = x + static_cast<u64>(t) * cols;
+        for (u32 b = 0; b < nb; ++b) {
+            const f32* xb = xt + static_cast<u64>(b) * QK;
+            f32 amax = 0.0f;
+            for (u32 j = 0; j < QK; ++j) amax = std::max(amax, std::fabs(xb[j]));
+            const f32 sc = amax / 127.0f;
+            const f32 inv = sc > 0.0f ? 1.0f / sc : 0.0f;
+            i8* out = q + static_cast<u64>(t) * cols + static_cast<u64>(b) * QK;
+            i32 sum = 0;
+            for (u32 j = 0; j < QK; ++j) {
+                i32 v = static_cast<i32>(std::lround(xb[j] * inv));
+                if (v > 127) v = 127;
+                if (v < -127) v = -127;
+                out[j] = static_cast<i8>(v);
+                sum += v;
+            }
+            d[static_cast<u64>(t) * nb + b] = sc;
+            sx[static_cast<u64>(t) * nb + b] = sum;
+        }
+    }
+}
+}  // namespace
+
+MOKSHA_AVX2 void quantize_q4_0_side(const f32* x, i8* q, f32* d, i32* sx, u32 cols,
+                                    u32 n_tokens) {
+    quantize_side(x, q, d, sx, cols, n_tokens);
+}
+
+// Q4_0 GEMM over an int8 dot: the weight nibbles stay in the file, one
+// vpmaddubsw plus one vpmaddwd covers 32 of them, and the block scale is
+// applied once per 32 weights. The f32 form needs four converts, four
+// multiplies and eight FMAs for the same 32 weights.
 MOKSHA_AVX2 void gemm_q4_0(const void* w, const f32* x, f32* y, u32 rows, u32 cols,
-                           u32 n_tokens, u32 row0, u32 y_rows) {
+                           u32 n_tokens, u32 row0, u32 y_rows, const Q4_0Side* side) {
     const block_q4_0* W = static_cast<const block_q4_0*>(w);
     const u32 nb = cols / QK;
+    const i8* xq = nullptr;
+    const f32* xd = nullptr;
+    const i32* xs = nullptr;
+    if (side) {
+        xq = side->q;
+        xd = side->d;
+        xs = side->sx;
+    } else {
+        g_q8.q.resize(static_cast<u64>(n_tokens) * cols);
+        g_q8.d.resize(static_cast<u64>(n_tokens) * nb);
+        g_q8.sx.resize(static_cast<u64>(n_tokens) * nb);
+        quantize_side(x, g_q8.q.data(), g_q8.d.data(), g_q8.sx.data(), cols, n_tokens);
+        xq = g_q8.q.data();
+        xd = g_q8.d.data();
+        xs = g_q8.sx.data();
+    }
     const __m128i mask = _mm_set1_epi8(0x0F);
+    const __m256i ones = _mm256_set1_epi16(1);
     for (u32 r = 0; r < rows; ++r) {
         const block_q4_0* row = W + static_cast<u64>(r) * nb;
         for (u32 t0 = 0; t0 < n_tokens; t0 += 4) {
             const u32 tn = std::min<u32>(4, n_tokens - t0);
-            __m256 acc[4] = {_mm256_setzero_ps(), _mm256_setzero_ps(), _mm256_setzero_ps(),
-                             _mm256_setzero_ps()};
+            // Four tokens share one unpack of the weight nibbles, which is the
+            // whole point: the nibble split and the block scale cost the same
+            // whether one token or four read them.
+            __m256 acc[4] = {_mm256_setzero_ps(), _mm256_setzero_ps(),
+                             _mm256_setzero_ps(), _mm256_setzero_ps()};
             for (u32 b = 0; b < nb; ++b) {
-                const f32 d = half_to_float(row[b].d);
-                const __m256 dv = _mm256_set1_ps(d);
-                const __m256 offset = _mm256_set1_ps(8.0f * d);
-                const f32* xb = x + static_cast<u64>(t0) * cols + static_cast<u64>(b) * QK;
-                for (u32 g = 0; g < 2; ++g) {
-                    const __m128i raw =
-                        _mm_loadl_epi64(reinterpret_cast<const __m128i*>(row[b].qs + g * 8));
-                    const __m128i lo = _mm_and_si128(raw, mask);
-                    const __m128i hi = _mm_and_si128(_mm_srli_epi16(raw, 4), mask);
-                    const __m256 lof = _mm256_sub_ps(
-                        _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(lo)), dv), offset);
-                    const __m256 hif = _mm256_sub_ps(
-                        _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(hi)), dv), offset);
-                    for (u32 q = 0; q < tn; ++q) {
-                        const f32* xj = xb + static_cast<u64>(q) * cols;
-                        acc[q] = _mm256_fmadd_ps(lof, _mm256_loadu_ps(xj + g * 8), acc[q]);
-                        acc[q] = _mm256_fmadd_ps(hif, _mm256_loadu_ps(xj + 16 + g * 8), acc[q]);
-                    }
+                const __m128i raw =
+                    _mm_loadu_si128(reinterpret_cast<const __m128i*>(row[b].qs));
+                const __m128i lo = _mm_and_si128(raw, mask);
+                const __m128i hi = _mm_and_si128(_mm_srli_epi16(raw, 4), mask);
+                const __m256i w32 = _mm256_set_m128i(hi, lo);
+                const f32 dw = half_to_float(row[b].d);
+                for (u32 q = 0; q < tn; ++q) {
+                    const i8* xqt = xq + static_cast<u64>(t0 + q) * cols;
+                    const __m256i xv = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(
+                        xqt + static_cast<u64>(b) * QK));
+                    const __m256i p = _mm256_maddubs_epi16(w32, xv);
+                    __m256i s32 = _mm256_madd_epi16(p, ones);
+                    // (nibble - 8) * x: pull the 8 out of the integer dot.
+                    const i32 corr = 8 * xs[static_cast<u64>(t0 + q) * nb + b];
+                    s32 = _mm256_sub_epi32(s32, _mm256_setr_epi32(corr, 0, 0, 0, 0, 0, 0, 0));
+                    const f32 sc = dw * xd[static_cast<u64>(t0 + q) * nb + b];
+                    acc[q] = _mm256_fmadd_ps(_mm256_set1_ps(sc), _mm256_cvtepi32_ps(s32), acc[q]);
                 }
             }
             for (u32 q = 0; q < tn; ++q)

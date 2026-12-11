@@ -63,8 +63,17 @@ void gemv_q1_0(const void* w, const f32* x, f32* y, u32 rows, u32 cols);
 void gemv_pq2_0(const void* w, const f32* x, f32* y, u32 rows, u32 cols);
 void gemm_q1_0(const void* w, const f32* x, f32* y, u32 rows, u32 cols, u32 n_tokens,
                   u32 row0, u32 y_rows);
+// Q4_0 descends to an int8 dot, so the activation side is quantised once per
+// gemm() call and shared by every worker. Without it the kernel quantises the
+// same rows in each task, which costs more than the dot it saves.
+struct Q4_0Side {
+    const i8* q = nullptr;
+    const f32* d = nullptr;
+    const i32* sx = nullptr;
+};
+void quantize_q4_0_side(const f32* x, i8* q, f32* d, i32* sx, u32 cols, u32 n_tokens);
 void gemm_q4_0(const void* w, const f32* x, f32* y, u32 rows, u32 cols, u32 n_tokens,
-               u32 row0, u32 y_rows);
+               u32 row0, u32 y_rows, const Q4_0Side* side = nullptr);
 void gemv_ptq1_0(const void* w, const f32* x, f32* y, u32 rows, u32 cols);
 void gemv_ptq1_0_avx512(const void* w, const f32* x, f32* y, u32 rows, u32 cols);
 void gemv_ptq1_0_avx512_r2(const void* w, const f32* x, f32* y, u32 rows, u32 cols);
