@@ -919,3 +919,42 @@ per byte. The tile goes back to 8; the tree stays at 3f09494.
 Box note: the machine runs cooler-window numbers now, llama pp4096 at about
 172 tok/s on the same binary that measured 196 earlier today, so any later
 campaign must re-baseline inside its own window.
+
+## RUN-026 — 2026-12-11 — two weight rows per activation load: +14.1% llama, +6.3% granite (KEPT)
+
+### WHAT CHANGED
+`gemm_kind` walked the weight rows one at a time: for every row it streamed the
+whole row and re-read every activation block. `w_row_pair` now takes two
+adjacent rows in one pass over the same activation block, so each token vector
+is loaded once and feeds both rows. Every row keeps its own accumulators,
+its own block scales and its own correction chain in the same block order, so
+the output values do not change: the token gates are byte-identical on both
+matmul paths, and the five quant families all still run on their quantized
+weights (q4_0, q4_1, q5_0, q5_1, q8_0; the sweep loads each one).
+
+The token tile stays at 8 tokens. The pair uses 16 ymm accumulators plus the
+load registers, which is the edge of the register file, and it still wins; the
+12-token single-row tile from RUN-025 spilled and lost.
+
+### SAME-WINDOW CAMPAIGN (both binaries built in this window, 16 threads)
+| | median base | base range | median cand | cand range | gain | pairs won |
+|---|---|---|---|---|---|---|
+| llama q4_0 pp4096 | 205.08 tok/s | 199.96-206.78 | 234.00 tok/s | 230.33-234.13 | +14.1% | 7 of 7 |
+| granite Q8_0 pp4096 | 74.96 tok/s | 72.88-75.21 | 79.67 tok/s | 76.10-80.09 | +6.3% | 7 of 7 |
+
+Controls: pp512 llama 249.79 -> 290.35 tok/s (+16.2%), granite 95.98 -> 102.74
+(+7.0%). Decode (512-token context): llama 29.92 -> 30.50, granite 8.65 -> 8.42
+tok/s, which is the untouched GEMV path and sits inside its own noise.
+
+### STAGE ATTRIBUTION (MOKSHA_PROFILE=1, pp4096, 16 threads)
+| stage | base llama | cand llama | base granite | cand granite |
+|---|---|---|---|---|
+| wall | 20.5 s | 18.55 s | 54.3 s | 51.60 s |
+| batch GEMM | 15.10 s | 12.65 s | 41.52 s | 33.27 s |
+| attention | 3.99 s | 4.55 s | 13.27 s | 14.21 s |
+| wo | 1.09 s | 0.96 s | 3.70 s | 3.08 s |
+| other | 0.24 s | 0.30 s | 0.66 s | 0.80 s |
+
+The batch GEMM itself falls, by 16% on llama and 20% on granite, and the wo
+GEMM (same kernel) falls with it. Nothing reappears in "other" or idle; the
+attention row moves a little in both directions and is not part of this change.

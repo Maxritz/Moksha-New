@@ -910,6 +910,121 @@ MOKSHA_AVX2 static inline void w_row_tile(const u8* rowp, u32 nb, const i8* xq, 
         y[static_cast<u64>(t0 + q) * y_rows + row0 + r] = hsum256(acc[q]) + corr[q];
 }
 
+// Two weight rows per pass over the same activation block: the token vector is
+// loaded once and feeds both rows, so the activation traffic inside the K loop
+// halves. Each row keeps its own accumulators and its own correction chain, in
+// the same block order as w_row_tile, so every output value is unchanged.
+template <u32 TN, WKind K>
+MOKSHA_AVX2 static inline void w_row_pair(const u8* r0p, const u8* r1p, u32 nb, const i8* xq,
+                                          const f32* xd, const i32* xs, const f32* prod, u32 cols,
+                                          u32 nt, u32 t0, u32 r, f32* y, u32 row0, u32 y_rows) {
+    constexpr u32 RB = kind_row_bytes(K);
+    constexpr bool has_min = (K == WKind::Q4_1) || (K == WKind::Q5_1);
+    constexpr bool is5 = (K == WKind::Q5_0) || (K == WKind::Q5_1);
+    constexpr bool is8 = (K == WKind::Q8_0);
+    constexpr f32 kOff = (K == WKind::Q4_0) ? 8.0f : 16.0f;
+    constexpr u32 qh_off = (K == WKind::Q5_0) ? 2u : 4u;
+    const __m128i mask = _mm_set1_epi8(0x0F);
+    const __m256i ones = _mm256_set1_epi16(1);
+    __m256 a0[TN], a1[TN];
+    f32 c0[TN], c1[TN];
+#pragma GCC unroll 16
+    for (u32 q = 0; q < TN; ++q) {
+        a0[q] = _mm256_setzero_ps();
+        a1[q] = _mm256_setzero_ps();
+        c0[q] = 0.0f;
+        c1[q] = 0.0f;
+    }
+    if constexpr (TN == 8 && !is8) {
+        __m256 v0 = _mm256_setzero_ps(), v1 = _mm256_setzero_ps();
+        for (u32 b = 0; b < nb; ++b) {
+            const u8* p0 = r0p + static_cast<u64>(b) * RB;
+            const u8* p1 = r1p + static_cast<u64>(b) * RB;
+            u16 d0h = 0, d1h = 0, m0h = 0, m1h = 0;
+            std::memcpy(&d0h, p0, 2);
+            std::memcpy(&d1h, p1, 2);
+            f32 k0 = -kOff * half_to_float(d0h);
+            f32 k1 = -kOff * half_to_float(d1h);
+            if constexpr (has_min) {
+                std::memcpy(&m0h, p0 + 2, 2);
+                std::memcpy(&m1h, p1 + 2, 2);
+                k0 = half_to_float(m0h);
+                k1 = half_to_float(m1h);
+            }
+            const __m256 pv = _mm256_loadu_ps(prod + static_cast<u64>(b) * nt + t0);
+            v0 = _mm256_fmadd_ps(_mm256_set1_ps(k0), pv, v0);
+            v1 = _mm256_fmadd_ps(_mm256_set1_ps(k1), pv, v1);
+        }
+        _mm256_storeu_ps(c0, v0);
+        _mm256_storeu_ps(c1, v1);
+    }
+    for (u32 b = 0; b < nb; ++b) {
+        const u8* p0 = r0p + static_cast<u64>(b) * RB;
+        const u8* p1 = r1p + static_cast<u64>(b) * RB;
+        __m256i w0, w1;
+        if constexpr (is8) {
+            w0 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(p0 + 2));
+            w1 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(p1 + 2));
+        } else {
+            const __m128i raw0 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(p0 + RB - 16));
+            const __m128i raw1 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(p1 + RB - 16));
+            w0 = _mm256_set_m128i(_mm_and_si128(_mm_srli_epi16(raw0, 4), mask),
+                                  _mm_and_si128(raw0, mask));
+            w1 = _mm256_set_m128i(_mm_and_si128(_mm_srli_epi16(raw1, 4), mask),
+                                  _mm_and_si128(raw1, mask));
+            if constexpr (is5) {
+                w0 = _mm256_or_si256(w0, _mm256_slli_epi16(q5_high_mask(p0 + qh_off), 4));
+                w1 = _mm256_or_si256(w1, _mm256_slli_epi16(q5_high_mask(p1 + qh_off), 4));
+            }
+        }
+        u16 dh0 = 0, dh1 = 0;
+        std::memcpy(&dh0, p0, 2);
+        std::memcpy(&dh1, p1, 2);
+        const f32 dw0 = half_to_float(dh0), dw1 = half_to_float(dh1);
+        f32 mw0 = 0.0f, mw1 = 0.0f;
+        if constexpr (has_min) {
+            u16 mh0 = 0, mh1 = 0;
+            std::memcpy(&mh0, p0 + 2, 2);
+            std::memcpy(&mh1, p1 + 2, 2);
+            mw0 = half_to_float(mh0);
+            mw1 = half_to_float(mh1);
+        }
+        const f32* db = xd + static_cast<u64>(b) * nt + t0;
+        const f32* pb = prod + static_cast<u64>(b) * nt + t0;
+        const f32 kOffdw0 = kOff * dw0, kOffdw1 = kOff * dw1;
+        __m256i w0u = w0, w1u = w1;
+        if constexpr (is8) {
+            w0u = _mm256_sign_epi8(w0, w0);
+            w1u = _mm256_sign_epi8(w1, w1);
+        }
+#pragma GCC unroll 16
+        for (u32 q = 0; q < TN; ++q) {
+            const __m256i xv = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(
+                xq + static_cast<u64>(t0 + q) * cols + static_cast<u64>(b) * QK));
+            const __m256i x0 = is8 ? _mm256_sign_epi8(xv, w0) : xv;
+            const __m256i x1 = is8 ? _mm256_sign_epi8(xv, w1) : xv;
+            const __m256i s0 = _mm256_madd_epi16(_mm256_maddubs_epi16(w0u, x0), ones);
+            const __m256i s1 = _mm256_madd_epi16(_mm256_maddubs_epi16(w1u, x1), ones);
+            a0[q] = _mm256_fmadd_ps(_mm256_set1_ps(dw0 * db[q]), _mm256_cvtepi32_ps(s0), a0[q]);
+            a1[q] = _mm256_fmadd_ps(_mm256_set1_ps(dw1 * db[q]), _mm256_cvtepi32_ps(s1), a1[q]);
+            if constexpr (TN != 8 && !is8) {
+                if constexpr (has_min) {
+                    c0[q] += mw0 * pb[q];
+                    c1[q] += mw1 * pb[q];
+                } else {
+                    c0[q] -= kOffdw0 * pb[q];
+                    c1[q] -= kOffdw1 * pb[q];
+                }
+            }
+        }
+    }
+#pragma GCC unroll 16
+    for (u32 q = 0; q < TN; ++q) {
+        y[static_cast<u64>(t0 + q) * y_rows + row0 + r] = hsum256(a0[q]) + c0[q];
+        y[static_cast<u64>(t0 + q) * y_rows + row0 + r + 1] = hsum256(a1[q]) + c1[q];
+    }
+}
+
 template <WKind K>
 MOKSHA_AVX2 static void gemm_kind(const void* w, const f32* x, f32* y, u32 rows, u32 cols,
                                   u32 n_tokens, u32 row0, u32 y_rows, const Int8Side* side) {
@@ -939,7 +1054,27 @@ MOKSHA_AVX2 static void gemm_kind(const void* w, const f32* x, f32* y, u32 rows,
     }
     constexpr u32 TB = 8;
 
-    for (u32 r = 0; r < rows; ++r) {
+    u32 r = 0;
+    // Pairs first: one activation load feeds two weight rows.
+    for (; r + 1 < rows; r += 2) {
+        const u8* r0p = static_cast<const u8*>(w) + static_cast<u64>(r) * nb * RB;
+        const u8* r1p = r0p + static_cast<u64>(nb) * RB;
+        u32 t0 = 0;
+        for (; t0 + TB <= n_tokens; t0 += TB)
+            w_row_pair<TB, K>(r0p, r1p, nb, xq, xd, xs, prod, cols, n_tokens, t0, r, y, row0,
+                              y_rows);
+        switch (n_tokens - t0) {
+            case 7: w_row_pair<7, K>(r0p, r1p, nb, xq, xd, xs, prod, cols, n_tokens, t0, r, y, row0, y_rows); break;
+            case 6: w_row_pair<6, K>(r0p, r1p, nb, xq, xd, xs, prod, cols, n_tokens, t0, r, y, row0, y_rows); break;
+            case 5: w_row_pair<5, K>(r0p, r1p, nb, xq, xd, xs, prod, cols, n_tokens, t0, r, y, row0, y_rows); break;
+            case 4: w_row_pair<4, K>(r0p, r1p, nb, xq, xd, xs, prod, cols, n_tokens, t0, r, y, row0, y_rows); break;
+            case 3: w_row_pair<3, K>(r0p, r1p, nb, xq, xd, xs, prod, cols, n_tokens, t0, r, y, row0, y_rows); break;
+            case 2: w_row_pair<2, K>(r0p, r1p, nb, xq, xd, xs, prod, cols, n_tokens, t0, r, y, row0, y_rows); break;
+            case 1: w_row_pair<1, K>(r0p, r1p, nb, xq, xd, xs, prod, cols, n_tokens, t0, r, y, row0, y_rows); break;
+            default: break;
+        }
+    }
+    for (; r < rows; ++r) {
         const u8* rowp = static_cast<const u8*>(w) + static_cast<u64>(r) * nb * RB;
         u32 t0 = 0;
         for (; t0 + TB <= n_tokens; t0 += TB)
