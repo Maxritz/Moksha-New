@@ -1093,3 +1093,37 @@ non-register levers here (scalar-scale restructure -9%, packed layout -12%).
 The loop is load-port and footprint bound, and it is at the point where AVX2 only
 moves through structural work. The open lever that is not register-shaped is the
 score pass in attention, which is now most of granite's attention time.
+
+## RUN-031 — 2026-12-11 — packed Q8_0 layout, per-shape A/B: loses on both granite shapes
+
+Same binary, `MOKSHA_Q8_REPACK_OFF=1` (un-packed) against the packed path,
+16 threads, interleaved per shape, one pair per shape in a fast window.
+
+| shape | un-packed | packed | delta | pairs |
+|---|---|---|---|---|
+| llama q4_0 pp4096 | 196.63 | 195.71 | -0.5% | 1 |
+| llama q4_0 pp512 | 245.04 | 247.64 | +1.1% | 1 |
+| granite Q8_0 pp4096 | 66.81 | 57.98 | -13.2% | 1 |
+| granite Q8_0 pp512 | 100.48 | 71.64 | -28.7% | 1 |
+
+Llama is q4_0, so it never enters the packed path: its two shapes are the control
+and they move by about one percent, which is the noise band for this harness. The
+granite losses are far outside that band and point the same way on both shapes.
+
+Sample size: one pair per shape. The plan was seven; the box throttled to 48 tok/s
+after round one, so round two never finished. I label these numbers unsettled as
+an estimate of the size of the loss, but settled in direction: -13% and -29% cannot
+come from the +-1% the control shows, and the packed path is slower at both
+granite shapes.
+
+Repack build cost, measured from the REPACK lines: granite packs 100 matrices,
+3.4 GB in total, at 2-12 ms each, about 0.9 s once per process. That is small, so
+the loss is in the steady-state loop, not in the build.
+
+Stage attribution is not usable from this window: this shell has no `pkill`, so the
+harness kept running through the two MOKSHA_PROFILE=1 runs and the gemm stage
+(55.91 s un-packed, 66.90 s packed) only follows the wall drift (86.0 s vs 97.6 s).
+I did not use that pair as evidence.
+
+Verdict: the layout loses on every shape it touches, so nothing ships. Tree back at
+72a4724, no weight type changed.
